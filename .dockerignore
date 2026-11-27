@@ -1,0 +1,8 @@
+**
+!Cargo.toml
+!Cargo.lock
+!vendor/**
+!migrations/**
+!templates/**
+!src/**
+!static/**

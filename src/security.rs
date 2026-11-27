@@ -7,7 +7,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use pbkdf2::pbkdf2_hmac;
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use totp_rs::{Algorithm, Secret, TOTP};
 use tower_sessions::Session;
 
@@ -71,17 +71,44 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Best-effort client IP: prefers X-Forwarded-For (set by a reverse proxy -
-/// relevant once this is behind Tailscale Funnel), falling back to the TCP
-/// peer address.
-pub fn client_ip(headers: &HeaderMap, addr: SocketAddr) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| addr.ip().to_string())
+pub fn client_ip(headers: &HeaderMap, addr: SocketAddr, trusted: &[IpAddr]) -> String {
+    let mut peer = addr.ip();
+    // Accept each hop only on the authority of the trusted hop to its right.
+    let fields: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+    for field in fields.into_iter().rev() {
+        let Ok(value) = field.to_str() else { break };
+        for hop in value.rsplit(',') {
+            if !trusted.contains(&peer) {
+                return peer.to_string();
+            }
+            let Ok(ip) = hop.trim().parse() else {
+                return peer.to_string();
+            };
+            peer = ip;
+        }
+    }
+    peer.to_string()
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    #[test]
+    fn login_ip_stops_at_the_first_untrusted_hop() {
+        let peer = "192.0.2.1:3100".parse().unwrap();
+        let trusted = ["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            "203.0.113.9, 198.51.100.4".parse().unwrap(),
+        );
+        headers.append("x-forwarded-for", "192.0.2.2".parse().unwrap());
+        assert_eq!(client_ip(&headers, peer, &[]), "192.0.2.1");
+        assert_eq!(client_ip(&headers, peer, &trusted), "198.51.100.4");
+        headers.insert("x-forwarded-for", "198.51.100.4, invalid".parse().unwrap());
+        assert_eq!(client_ip(&headers, peer, &trusted), "192.0.2.1");
+    }
 }
 
 pub async fn record_security_event(

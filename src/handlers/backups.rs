@@ -33,6 +33,10 @@ const FLAG_FILE: &str = "data/update_requested";
 /// A restore waiting for the app's next start (on a Box)
 const RESTORE_REQUEST: &str = "data/restore_requested";
 
+fn supervised_backups() -> bool {
+    crate::container_deployment() || crate::box_api::socket().is_some()
+}
+
 struct BackupRow {
     filename: String,
     size_display: String,
@@ -289,7 +293,7 @@ struct BackupsTemplate {
     external_drive_mounted: bool,
     removable_drives: Vec<RemovableDrive>,
     /// Running on a Box: no external drives, restore without root
-    on_box: bool,
+    supervised: bool,
 }
 
 async fn render_backups(success: Option<String>, error: Option<String>) -> Html<String> {
@@ -343,7 +347,7 @@ async fn render_backups(success: Option<String>, error: Option<String>) -> Html<
             external_mount: EXTERNAL_MOUNT.to_string(),
             external_drive_mounted: external_drive_mounted().await,
             removable_drives: list_removable_drives().await,
-            on_box: crate::box_api::socket().is_some(),
+            supervised: supervised_backups(),
         }
         .render()
         .unwrap(),
@@ -685,8 +689,8 @@ pub async fn format_drive(
     Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
     axum::Form(form): axum::Form<FormatDriveForm>,
 ) -> impl IntoResponse {
-    if crate::box_api::socket().is_some() {
-        let message = "The app can't use drives on a Box - nothing was formatted.";
+    if supervised_backups() {
+        let message = "External drives are not managed by this deployment.";
         return render_backups(None, Some(message.to_string()))
             .await
             .into_response();
@@ -777,8 +781,8 @@ pub async fn restore_backup(
         .into_response();
     }
 
-    if crate::box_api::socket().is_some() {
-        return restore_on_box(&state, &admin.username, &filename).await;
+    if supervised_backups() {
+        return restore_on_restart(&state, &admin.username, &filename).await;
     }
 
     let flag_content = format!("restore_backup {filename}");
@@ -801,11 +805,26 @@ pub async fn restore_backup(
     render_backups(Some(message), None).await.into_response()
 }
 
-/// On a Box: records the restore and stops the app; the Box starts it again
-/// (it restarts the app whenever it exits with an error), and
+/// Record the restore and stop the app; the container supervisor (or Box)
+/// restarts it, and
 /// `apply_pending_restore` swaps the database in before it's opened.
-async fn restore_on_box(state: &AppState, admin: &str, filename: &str) -> axum::response::Response {
-    if tokio::fs::write(RESTORE_REQUEST, filename).await.is_err() {
+async fn restore_on_restart(
+    state: &AppState,
+    admin: &str,
+    filename: &str,
+) -> axum::response::Response {
+    let pending = async {
+        use tokio::io::AsyncWriteExt;
+        let mut request = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(RESTORE_REQUEST)
+            .await?;
+        request.write_all(filename.as_bytes()).await?;
+        request.sync_all().await
+    }
+    .await;
+    if pending.is_err() {
         let message = "Couldn't record the restore - nothing was restored.".to_string();
         return render_backups(None, Some(message)).await.into_response();
     }
@@ -817,11 +836,15 @@ async fn restore_on_box(state: &AppState, admin: &str, filename: &str) -> axum::
         Some(filename),
     )
     .await;
-    tokio::spawn(async {
+    let shutdown = state.shutdown.clone();
+    tokio::spawn(async move {
         // Let this page reach the browser first
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        tracing::info!("stopping to restore a backup; the Box starts the app again");
-        std::process::exit(75);
+        if crate::container_deployment() {
+            shutdown.send_replace(true);
+        } else {
+            std::process::exit(75);
+        }
     });
     let message = "Restoring now - the app restarts with the backup's data in about a minute, \
                    and is unreachable until then. Reload this page after that."
@@ -839,16 +862,16 @@ fn database_file() -> std::path::PathBuf {
 }
 
 /// Swaps a backup's database in if a restore is waiting (see
-/// `restore_on_box`). Call before the database is opened. Keeps a copy of
+/// `restore_on_restart`). Call before the database is opened. Keeps a copy of
 /// the database it replaces in `data/backups/prerestore-<time>/`, like the
 /// root helper on a plain Pi install does.
-pub fn apply_pending_restore() {
+pub async fn apply_pending_restore() {
     let Ok(requested) = std::fs::read_to_string(RESTORE_REQUEST) else {
         return;
     };
     let _ = std::fs::remove_file(RESTORE_REQUEST);
     let filename = requested.trim();
-    match restore_database(std::path::Path::new(BACKUP_DIR), filename, &database_file()) {
+    match restore_database(std::path::Path::new(BACKUP_DIR), filename, &database_file()).await {
         Ok(()) => tracing::info!("restored the database from backup {filename}"),
         Err(e) => {
             tracing::error!("couldn't restore backup {filename:?}: {e}; kept the current database")
@@ -856,7 +879,7 @@ pub fn apply_pending_restore() {
     }
 }
 
-fn restore_database(
+async fn restore_database(
     backups: &std::path::Path,
     filename: &str,
     db: &std::path::Path,
@@ -873,13 +896,50 @@ fn restore_database(
     let mut out = std::fs::File::create(&incoming).map_err(|e| e.to_string())?;
     std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
     out.sync_all().map_err(|e| e.to_string())?;
+    drop(out);
+
+    // Reject damaged archives and incompatible migrations before touching the live DB.
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let mut candidate =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&incoming))
+            .await
+            .map_err(|e| e.to_string())?;
+    let integrity: String = sqlx::query_scalar("PRAGMA quick_check")
+        .fetch_one(&mut candidate)
+        .await
+        .map_err(|e| e.to_string())?;
+    if integrity != "ok" {
+        return Err(integrity);
+    }
+    sqlx::query("SELECT id FROM admin_users LIMIT 1")
+        .fetch_one(&mut candidate)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::migrate!("./migrations")
+        .run(&mut candidate)
+        .await
+        .map_err(|e| e.to_string())?;
+    candidate.close().await.map_err(|e| e.to_string())?;
 
     let safety = backups.join(format!(
         "prerestore-{}",
-        chrono::Local::now().format("%Y%m%d-%H%M%S")
+        chrono::Local::now().format("%Y%m%d-%H%M%S-%f")
     ));
     std::fs::create_dir_all(&safety).map_err(|e| e.to_string())?;
     if db.exists() {
+        // Recover and checkpoint any committed WAL from the previous process before
+        // copying the safety database or replacing its main file.
+        let mut live = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(db))
+            .await
+            .map_err(|e| e.to_string())?;
+        let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut live)
+            .await
+            .map_err(|e| e.to_string())?;
+        if busy != 0 {
+            return Err("another process is using the database".into());
+        }
+        live.close().await.map_err(|e| e.to_string())?;
         std::fs::copy(db, safety.join("kidphone.db")).map_err(|e| e.to_string())?;
     }
     std::fs::rename(&incoming, db).map_err(|e| e.to_string())?;
@@ -965,35 +1025,74 @@ pub async fn upload_backup(mut multipart: axum::extract::Multipart) -> impl Into
 mod tests {
     use super::*;
 
-    #[test]
-    fn restores_a_backup_and_keeps_a_safety_copy() {
+    #[tokio::test]
+    async fn restores_a_backup_and_keeps_a_safety_copy() {
         let dir = std::env::temp_dir().join(format!("kps-restore-test-{}", std::process::id()));
         let backups = dir.join("backups");
         std::fs::create_dir_all(&backups).unwrap();
         let db = dir.join("kidphone.db");
-        std::fs::write(&db, b"current").unwrap();
-        std::fs::write(dir.join("kidphone.db-wal"), b"wal").unwrap();
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO admin_users(username,password_hash) VALUES ('original','test')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let original = std::fs::read(&db).unwrap();
         {
             let file = std::fs::File::create(backups.join("backup-20261024-120000.zip")).unwrap();
             let mut zip = zip::ZipWriter::new(file);
             zip.start_file("kidphone.db", zip::write::SimpleFileOptions::default())
                 .unwrap();
-            zip.write_all(b"from the backup").unwrap();
+            zip.write_all(&original).unwrap();
             zip.finish().unwrap();
         }
         assert!(
-            restore_database(&backups, "../kidphone.db", &db).is_err(),
+            restore_database(&backups, "../kidphone.db", &db)
+                .await
+                .is_err(),
             "only backup files"
         );
-        assert!(restore_database(&backups, "backup-missing.zip", &db).is_err());
+        assert!(
+            restore_database(&backups, "backup-missing.zip", &db)
+                .await
+                .is_err()
+        );
         assert_eq!(
             std::fs::read(&db).unwrap(),
-            b"current",
+            original,
             "untouched by failed restores"
         );
 
-        restore_database(&backups, "backup-20261024-120000.zip", &db).unwrap();
-        assert_eq!(std::fs::read(&db).unwrap(), b"from the backup");
+        let pool =
+            sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&db))
+                .await
+                .unwrap();
+        sqlx::query("UPDATE admin_users SET username='later'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let later = std::fs::read(&db).unwrap();
+        restore_database(&backups, "backup-20261024-120000.zip", &db)
+            .await
+            .unwrap();
+        let pool =
+            sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&db))
+                .await
+                .unwrap();
+        let restored: String = sqlx::query_scalar("SELECT username FROM admin_users")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(restored, "original");
+        pool.close().await;
         assert!(
             !dir.join("kidphone.db-wal").exists(),
             "the old write-ahead log must not be replayed"
@@ -1005,7 +1104,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             std::fs::read(safety.path().join("kidphone.db")).unwrap(),
-            b"current"
+            later
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,0 +1,21 @@
+services:
+  server:
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set the bootstrap password}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+    expose:
+      - "3100"
+    volumes:
+      - server-data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  server-data:
+    name: ${SERVER_DATA_VOLUME:-kid-phone-server-data}

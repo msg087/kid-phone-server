@@ -25,6 +25,8 @@ use tower_sessions_sqlx_store::SqliteStore;
 #[derive(Clone)]
 pub struct AppState {
     pub db: SqlitePool,
+    trusted_proxies: Vec<std::net::IpAddr>,
+    shutdown: tokio::sync::watch::Sender<bool>,
     /// The compiled blocklist every device's on-device filter resolves its own effective list
     /// from - see `dns_engine::CompiledBlocklist`'s doc comment. This server no longer runs a
     /// live DNS server itself (Phase E of the on-device-filtering migration retired it, see
@@ -40,6 +42,10 @@ pub struct AppState {
 }
 
 pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
+fn container_deployment() -> bool {
+    std::env::var("CONTAINER_DEPLOYMENT").as_deref() == Ok("true")
+}
 
 #[tokio::main]
 async fn main() {
@@ -57,7 +63,7 @@ async fn main() {
         .expect("failed to install default rustls crypto provider");
 
     // A backup restore requested on a Box happens now, before the database is opened
-    handlers::backups::apply_pending_restore();
+    handlers::backups::apply_pending_restore().await;
 
     let database_url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://data/kidphone.db".into());
@@ -112,8 +118,21 @@ async fn main() {
         .with_secure(!insecure_cookies);
 
     let (command_notify, _) = tokio::sync::broadcast::channel(64);
+    let (shutdown, mut stopping) = tokio::sync::watch::channel(false);
+    let trusted_proxies = std::env::var("TRUSTED_PROXY_IPS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse()
+                .expect("TRUSTED_PROXY_IPS must contain IP addresses")
+        })
+        .collect();
     let state = AppState {
-        db,
+        db: db.clone(),
+        trusted_proxies,
+        shutdown: shutdown.clone(),
         dns_compiled: dns_engine::empty_compiled_blocklist(),
         command_notify,
     };
@@ -494,10 +513,38 @@ async fn main() {
 
     tracing::info!("listening on {bind_addr}");
     let listener = tokio::net::TcpListener::bind(&bind_addr).await.unwrap();
-    axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await
-    .unwrap();
+    .with_graceful_shutdown(async move {
+        let _ = stopping.changed().await;
+    });
+    let mut stopping = shutdown.subscribe();
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut term = signal(SignalKind::terminate()).expect("register SIGTERM");
+            tokio::select! {
+                _ = term.recv() => (),
+                _ = tokio::signal::ctrl_c() => (),
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+        shutdown.send_replace(true);
+    });
+    let serving = std::future::IntoFuture::into_future(server);
+    tokio::pin!(serving);
+    tokio::select! {
+        result = &mut serving => result.unwrap(),
+        _ = stopping.changed() => {
+            tracing::info!("draining HTTP connections");
+            if let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(10), serving).await {
+                result.unwrap();
+            }
+        }
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), db.close()).await;
 }

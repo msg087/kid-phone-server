@@ -1,5 +1,79 @@
 # Deploying
 
+## x86-64 VPS: Dokploy Compose
+
+Use `compose.yaml` from this repository as a **Docker Compose** project, with one
+`server` replica. Use stop-before-start redeployments: two servers must never open
+the same SQLite volume during restore or migration. Dokploy builds the image from
+source and controls updates; no Box socket, host scripts, Docker socket, Tailscale
+account or separate database service is required.
+
+1. Set `ADMIN_PASSWORD` to a unique bootstrap secret in Dokploy's environment.
+   `ADMIN_USERNAME` defaults to `admin`. Sign in over HTTPS, change the password
+   and complete TOTP setup. Bootstrap settings do not replace an existing account.
+2. In Dokploy **Domains**, select service `server`, container port `3100`, your
+   hostname, HTTPS and your existing certificate resolver. Let Dokploy attach its
+   Traefik network and configure routing. Do not add `ports:`, install another
+   proxy, or enable `INSECURE_COOKIES`. For private parent access, restrict the
+   public route to the required device API and use a separate restricted parent
+   route. The server still authenticates each protected request.
+3. Set `TRUSTED_PROXY_IPS` to the exact stable peer IP(s) of your trusted proxies
+   on the application network, comma-separated. Leave it empty until verified;
+   forwarded headers are then ignored and IP-based login limits group connections
+   from the same proxy. Do not trust an entire shared network. Ensure Traefik
+   discards untrusted incoming forwarding headers (do not enable
+   `forwardedHeaders.insecure`). Review the addresses if the network is recreated.
+4. The device's server URL is the public **HTTPS** origin. Use manual enrollment
+   for forked APKs until the factory-setup QR's upstream APK URL and certificate
+   are configured for your signer. A reverse proxy must support streaming device
+   command responses. TLS is terminated by Traefik, not by the server.
+
+`SERVER_DATA_VOLUME` defaults to the stable Docker volume `kid-phone-server-data`.
+Keep the same name and VPS across redeployments. The non-root UID 10001 owns
+`/app/data` on a new volume. It holds SQLite and its WAL, backup ZIPs, schedules,
+cached APKs and other runtime files. For a complete disaster-recovery copy, stop
+the service and back up the whole volume off-host. Keep the previous image and a
+pre-upgrade volume copy before migrations; reverting an image does not revert a
+database migration. Never use `docker compose down -v` on persistent data.
+
+The Backups page creates a **database** snapshot, not an archive of that volume.
+Restore requires filename confirmation and restarts the service. Before opening
+SQLite, the server checks the staged backup, applies migrations, checkpoints the
+old database and retains a `data/backups/prerestore-*` copy. Cached APKs and other
+non-database files stay in place. Host drive formatting and Box self-updates are
+not available inside the container. Use Dokploy to redeploy new images.
+
+### Local checks, without Dokploy
+
+Native development (`cargo run --locked`, see README) is unchanged. To test the
+production image on a local Docker engine, use a **separate volume** and project:
+
+```sh
+export SERVER_DATA_VOLUME=kid-phone-local-check ADMIN_PASSWORD="$(openssl rand -hex 24)"
+docker compose -p kid-local up --build -d
+docker compose -p kid-local logs server
+```
+
+No host port is published. Probe from the Compose network, for example
+`docker run --rm --network kid-local_default curlimages/curl -fsS http://server:3100/login`.
+For a browser login route a local HTTPS reverse proxy to `server:3100`; keep
+secure cookies enabled. Create a backup, change a device record, then run
+`docker compose -p kid-local up -d --force-recreate`. Verify the change and the
+backup survived, restore the backup in the UI, and verify the earlier record
+and a cached APK. Stop the local project with `docker compose -p kid-local down`.
+
+**Local baseline (amd64, 2026-11-27):** The locked build and 30 Rust tests
+passed. With a local Traefik HTTPS endpoint, admin password change and TOTP,
+device API enrollment, policy fetch and command streaming worked without
+Tailscale. With a stream open, SIGTERM exited with status 0 in 10.7 seconds.
+Container recreation retained the admin session, device records, backup ZIP and
+a test file under `data/tracked_apps/`. UI restore reverted the database and
+kept the cache; an invalid SQLite payload left the current database usable.
+A separate test restored a migration-28 database into the migration-29 image
+and verified that the pre-restore safety copy included a committed WAL-only
+change after an unclean exit. These were local server/API tests, not a live
+Dokploy deployment or Android device tests.
+
 ## Recommended: on a Box
 
 A [Box](https://github.com/siesta5787/pi2zeroserver) is a ready-made system image for a Raspberry Pi Zero 2 W that runs one app, puts it on your Tailscale network over HTTPS, and keeps the app, its own system and Tailscale updated (signed updates that roll back by themselves if something goes wrong). No SSH needed at any point.
