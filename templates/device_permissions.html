@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>{% include "partials/head.html" %}</head>
+<body>
+{% include "partials/app_header.html" %}
+<main class="container">
+    <div class="page-header">
+        <h1>App permissions</h1>
+        <a href="/devices/{{ device.id }}" class="button-small button-secondary">Back to {{ device.name }}</a>
+    </div>
+    <p class="subtitle">Choose the defaults this phone receives. “Inherit” leaves the next level in control; only permissions declared by an app and supported by the launcher can be changed. “Android default” releases this policy’s lock; it does not reset a permission Android previously granted.</p>
+    <form method="post" action="/devices/{{ device.id }}/permissions/settings" class="card">
+        <h2>Device-wide defaults</h2>
+        <label for="default_state">Default for supported runtime permissions</label>
+        <select id="default_state" name="default_state">
+            <option value="default"{% if default_state == "default" %} selected{% endif %}>Android default</option>
+            <option value="granted"{% if default_state == "granted" %} selected{% endif %}>Grant</option>
+            <option value="denied"{% if default_state == "denied" %} selected{% endif %}>Deny</option>
+        </select>
+        <label class="checkbox-row"><input type="checkbox" name="camera_disabled" value="true"{% if camera_disabled %} checked{% endif %}> Disable every app’s camera</label>
+        <label class="checkbox-row"><input type="checkbox" name="microphone_disabled" value="true"{% if microphone_disabled %} checked{% endif %}> Disable every app’s microphone</label>
+        <p class="subtitle">Camera and microphone switches are device-wide safety controls, stronger than an individual app choice.</p>
+        <button type="submit">Save device defaults</button>
+    </form>
+    <div class="card">
+        <h2>Named defaults</h2>
+        {% for permission in named_defaults %}
+        <form method="post" action="/devices/{{ device.id }}/permissions/default" class="inline-controls">
+            <input type="hidden" name="permission" value="{{ permission.permission }}">
+            <label>{{ permission.permission }}</label>
+            <select name="state" onchange="this.form.submit()">
+                <option value="inherit"{% if permission.state == "inherit" %} selected{% endif %}>Inherit device default</option>
+                <option value="default"{% if permission.state == "default" %} selected{% endif %}>Android default</option>
+                <option value="granted"{% if permission.state == "granted" %} selected{% endif %}>Grant</option>
+                <option value="denied"{% if permission.state == "denied" %} selected{% endif %}>Deny</option>
+            </select>
+        </form>
+        {% endfor %}
+    </div>
+    <div class="card">
+        <h2>Per-app exceptions on this device</h2>
+        <p class="subtitle">Only declared, supported runtime permissions have controls. Other declarations are classified for reference and are not enforced by this server.</p>
+        {% for app in apps %}
+        <h3>{{ app.name }}</h3>
+        {% if app.permissions.is_empty() %}<p class="subtitle">No permissions have been read from this app’s published APK yet.</p>{% endif %}
+        {% for permission in app.permissions %}
+        {% if permission.runtime_supported %}
+        <form method="post" action="/devices/{{ device.id }}/permissions/app" class="inline-controls">
+            <input type="hidden" name="tracked_app_id" value="{{ app.id }}">
+            <input type="hidden" name="permission" value="{{ permission.permission }}">
+            <label>{{ permission.permission }} <span class="subtitle">catalog: {{ permission.global_state }}</span></label>
+            <select name="state" onchange="this.form.submit()">
+                <option value="inherit"{% if permission.device_state == "inherit" %} selected{% endif %}>Inherit</option>
+                <option value="default"{% if permission.device_state == "default" %} selected{% endif %}>Android default</option>
+                <option value="granted"{% if permission.device_state == "granted" %} selected{% endif %}>Grant</option>
+                <option value="denied"{% if permission.device_state == "denied" %} selected{% endif %}>Deny</option>
+            </select>
+        </form>
+        {% else %}
+        <p class="subtitle">{{ permission.permission }} — {{ permission.information_label }}</p>
+        {% endif %}
+        {% endfor %}
+        {% endfor %}
+    </div>
+    <div class="card">
+        <h2>What the phone reported</h2>
+        {% if let Some(reported_at) = results_reported_at %}<p class="subtitle">Reported {{ reported_at }}</p>{% endif %}
+        {% if results.is_empty() %}<p class="subtitle">No permission-application result has arrived yet. Changes are pending until this device syncs; an older launcher may not support reporting them.</p>{% endif %}
+        {% if results_may_be_truncated %}<p class="error">This result snapshot has reached the device’s 200-item limit and may be truncated. Some newer results may be missing.</p>{% endif %}
+        {% for result in results %}
+        <p{% if result.refused %} class="error"{% else if result.pending %} class="subtitle"{% endif %}><strong>{% if result.hardware_global %}Hardware/global control · {% endif %}{{ result.subject }}:</strong> desired {{ result.desired_state }}; device outcome {{ result.outcome }}{% if !result.detail.is_empty() %} — {{ result.detail }}{% endif %}</p>
+        {% endfor %}
+    </div>
+</main>
+</body>
+</html>

@@ -5,6 +5,7 @@ mod disk;
 mod dns_engine;
 mod handlers;
 mod models;
+mod permissions;
 mod play;
 mod security;
 
@@ -193,6 +194,22 @@ async fn main() {
         )
         .route("/devices/{id}", get(handlers::devices::view_device))
         .route(
+            "/devices/{id}/permissions",
+            get(handlers::permissions::show_device_permissions),
+        )
+        .route(
+            "/devices/{id}/permissions/settings",
+            post(handlers::permissions::save_device_settings),
+        )
+        .route(
+            "/devices/{id}/permissions/default",
+            post(handlers::permissions::save_named_default),
+        )
+        .route(
+            "/devices/{id}/permissions/app",
+            post(handlers::permissions::save_device_app_override),
+        )
+        .route(
             "/devices/{id}/install-status",
             get(handlers::devices::install_status),
         )
@@ -253,6 +270,11 @@ async fn main() {
         .route(
             "/apps/tracked/{id}",
             get(handlers::tracked_apps::view_tracked_app),
+        )
+        .route(
+            "/apps/tracked/{id}/permissions",
+            get(handlers::permissions::show_tracked_app_permissions)
+                .post(handlers::permissions::save_tracked_app_override),
         )
         .route(
             "/apps/tracked/{id}/edit",

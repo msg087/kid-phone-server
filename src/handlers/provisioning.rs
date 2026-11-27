@@ -53,7 +53,9 @@ pub(super) fn https_url(value: &str) -> bool {
 async fn hosted_launcher(db: &sqlx::SqlitePool) -> Result<Option<String>, sqlx::Error> {
     let apps = sqlx::query_as::<_, TrackedApp>(
         "SELECT a.* FROM tracked_apps a JOIN provisioning_settings s ON s.id = 1
-         WHERE a.is_launcher AND a.enabled AND a.source_type = 'manual'
+         WHERE a.is_launcher AND a.enabled AND (a.source_type = 'manual'
+           OR (a.source_type = 'github' AND lower(a.github_repo) = 'msg087/kids-launcher-mdm'
+               AND a.latest_release_tag GLOB 'prd-v*'))
          AND s.launcher_apk_url = '' AND length(s.launcher_cert_sha256) = 64
          AND a.signing_cert_sha256 = s.launcher_cert_sha256
          AND json_extract(a.latest_apk_json, '$.package_name') = 'com.kidslauncher.mdm'

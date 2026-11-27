@@ -118,6 +118,12 @@
         {% endif %}
     </div>
 
+    <div class="card">
+        <h2>Permissions</h2>
+        <p class="subtitle">Set catalog-wide defaults for runtime permissions declared by this app. Individual devices can use their own exceptions.</p>
+        <a href="/apps/tracked/{{ app.id }}/permissions" class="button-small">Manage permissions</a>
+    </div>
+
     {% if app.source_type == "github" || app.source_type == "play" %}
     <div class="card">
         <form method="post" action="/apps/tracked/{{ app.id }}/check">

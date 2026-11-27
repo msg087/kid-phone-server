@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::{Extension, Json};
@@ -16,9 +16,11 @@ use crate::models::{
     AppGroupPolicy, BrowserHistoryUpload, CommandResultRequest, Device, DeviceCommand,
     DevicePolicy, DnsBlocklistCategory, DnsEventReport, DnsFilterSettings, EnrollRequest,
     EnrollResponse, GlobalSchedule, InstallProgressReport, InstalledApp, JournalEntryUpload,
-    LockedReportRequest, PendingCommand, PlaySigninRequest, PlaySigninResponse, PolicyResponse,
-    StatusReportRequest, TrackedApp, TrackedAppSplit, TrackedAppUpdate,
+    LockedReportRequest, PendingCommand, PermissionResultReport, PlaySigninRequest,
+    PlaySigninResponse, PolicyResponse, StatusReportRequest, TrackedApp, TrackedAppSplit,
+    TrackedAppUpdate,
 };
+use crate::permissions::{self, PermissionState};
 use crate::security::{self, AuthedDevice};
 
 /// First launcher build that installs split APKs (v0.55.0) - see `tracked_app_updates`.
@@ -70,6 +72,20 @@ pub async fn policy(
     State(state): State<AppState>,
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
 ) -> impl IntoResponse {
+    // Read this privacy-sensitive policy first. If its database read fails,
+    // don't consume a pending command or send the client an invented empty
+    // policy; it will retain its cached safe policy and retry.
+    let permission_policy = match permission_policy_for_device(&state, device.id).await {
+        Ok(policy) => policy,
+        Err(error) => {
+            tracing::error!(
+                "could not read permission policy for device {}: {error}",
+                device.id
+            );
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
     let policy =
         sqlx::query_as::<_, DevicePolicy>("SELECT * FROM device_policy WHERE device_id = ?")
             .bind(device.id)
@@ -186,7 +202,6 @@ pub async fn policy(
         .iter()
         .map(|g| AppGroupPolicy::from_group(g, now_ms))
         .collect();
-
     Json(PolicyResponse {
         allowlist,
         weekday_start_minutes,
@@ -209,8 +224,107 @@ pub async fn policy(
         lock_override_until_ms,
         app_groups,
         vpn_bypass_packages,
+        permission_policy,
     })
     .into_response()
+}
+
+/// Resolves the policy layers the device needs without exposing the persistence
+/// hierarchy on the wire: catalog app rows first, then per-device app rows.
+/// This is also the callable server API for an admin handler to preview a
+/// device's effective permission policy.
+pub async fn permission_policy_for_device(
+    state: &AppState,
+    device_id: i64,
+) -> Result<crate::permissions::PermissionPolicy, sqlx::Error> {
+    let mut transaction = state.db.begin().await?;
+    let policy = permission_policy_for_device_transaction(&mut transaction, device_id).await?;
+    transaction.commit().await?;
+    Ok(policy)
+}
+
+async fn permission_policy_for_device_transaction(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    device_id: i64,
+) -> Result<crate::permissions::PermissionPolicy, sqlx::Error> {
+    let settings: Option<(String, bool, bool)> = sqlx::query_as(
+        "SELECT default_state, camera_disabled, microphone_disabled \
+         FROM device_permission_settings WHERE device_id = ?",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let (default_state, camera_disabled, microphone_disabled) = settings
+        .map(|(state, camera, microphone)| {
+            (
+                PermissionState::parse(&state).unwrap_or_default(),
+                camera,
+                microphone,
+            )
+        })
+        .unwrap_or((PermissionState::Default, false, false));
+
+    let defaults: Vec<(String, PermissionState)> = sqlx::query_as::<_, (String, String)>(
+        "SELECT permission, state FROM device_permission_defaults WHERE device_id = ?",
+    )
+    .bind(device_id)
+    .fetch_all(&mut **transaction)
+    .await?
+    .into_iter()
+    .filter_map(|(permission, state)| {
+        permissions::is_valid_permission_name(&permission)
+            .then(|| PermissionState::parse(&state))
+            .flatten()
+            .map(|state| (permission, state))
+    })
+    .collect();
+
+    let catalog: Vec<(String, String, PermissionState)> =
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT ta.package_name, apo.permission, apo.state \
+              FROM app_permission_overrides apo \
+              JOIN tracked_apps ta ON ta.id = apo.tracked_app_id \
+              WHERE ta.package_name <> '' \
+              ORDER BY ta.package_name ASC, apo.permission ASC, ta.id ASC",
+        )
+        .fetch_all(&mut **transaction)
+        .await?
+        .into_iter()
+        .filter_map(valid_app_permission_row)
+        .collect();
+    let device: Vec<(String, String, PermissionState)> =
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT ta.package_name, dapo.permission, dapo.state \
+             FROM device_app_permission_overrides dapo \
+             JOIN tracked_apps ta ON ta.id = dapo.tracked_app_id \
+             WHERE dapo.device_id = ? AND ta.package_name <> '' \
+             ORDER BY ta.package_name ASC, dapo.permission ASC, ta.id ASC",
+        )
+        .bind(device_id)
+        .fetch_all(&mut **transaction)
+        .await?
+        .into_iter()
+        .filter_map(valid_app_permission_row)
+        .collect();
+
+    Ok(permissions::compose_policy(
+        default_state,
+        camera_disabled,
+        microphone_disabled,
+        defaults,
+        catalog,
+        device,
+    ))
+}
+
+fn valid_app_permission_row(
+    (package, permission, state): (String, String, String),
+) -> Option<(String, String, PermissionState)> {
+    (permissions::is_valid_package_name(&package)
+        && permissions::is_valid_permission_name(&permission))
+    .then(|| PermissionState::parse(&state))
+    .flatten()
+    .map(|state| (package, permission, state))
 }
 
 /// Opaque per-device token combining the global compiled blocklist's content
@@ -419,6 +533,25 @@ pub async fn status(
         .ok();
     }
 
+    // Older launchers omit this field entirely. Preserve their last known
+    // snapshot rather than treating absence as an empty current result set.
+    let permission_results = validated_permission_results(report.permission_results);
+    if let Some(results) = permission_results.results {
+        if let Ok(results_json) = serde_json::to_string(&results) {
+            sqlx::query(
+                "INSERT INTO device_permission_results (device_id, results_json, reported_at) \
+                 VALUES (?, ?, datetime('now')) \
+                 ON CONFLICT(device_id) DO UPDATE SET \
+                 results_json = excluded.results_json, reported_at = excluded.reported_at",
+            )
+            .bind(device.id)
+            .bind(results_json)
+            .execute(&state.db)
+            .await
+            .ok();
+        }
+    }
+
     sqlx::query("UPDATE devices SET last_seen_at = datetime('now') WHERE id = ?")
         .bind(device.id)
         .execute(&state.db)
@@ -576,7 +709,144 @@ pub async fn status(
         .ok();
     }
 
-    StatusCode::NO_CONTENT
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if permission_results.truncated {
+        // A launcher can retry/report the remainder rather than silently
+        // believing every result made it into this snapshot.
+        response.headers_mut().insert(
+            "x-permission-results-truncated",
+            HeaderValue::from_static("true"),
+        );
+    }
+    response
+}
+
+pub const MAX_PERMISSION_RESULTS: usize = 200;
+
+/// Keeps status payloads bounded before they are persisted. An explicitly empty
+/// array is a legitimate current snapshot; a non-empty array with no valid rows
+/// is ignored so malformed input cannot erase a prior useful report.
+struct ValidatedPermissionResults {
+    results: Option<Vec<PermissionResultReport>>,
+    truncated: bool,
+}
+
+fn validated_permission_results(
+    results: Option<Vec<PermissionResultReport>>,
+) -> ValidatedPermissionResults {
+    let Some(results) = results else {
+        return ValidatedPermissionResults {
+            results: None,
+            truncated: false,
+        };
+    };
+    let truncated = results.len() > MAX_PERMISSION_RESULTS;
+    if results.is_empty() {
+        return ValidatedPermissionResults {
+            results: Some(results),
+            truncated,
+        };
+    }
+    let valid: Vec<_> = results
+        .into_iter()
+        .take(MAX_PERMISSION_RESULTS)
+        .filter(|result| {
+            permissions::is_valid_package_name(&result.package_name)
+                && permissions::is_valid_permission_name(&result.permission)
+                && is_bounded_report_text(&result.state, 32, false)
+                && is_bounded_report_text(&result.outcome, 64, false)
+                && result
+                    .detail
+                    .as_deref()
+                    .is_none_or(|detail| is_bounded_report_text(detail, 1_000, true))
+        })
+        .collect();
+    ValidatedPermissionResults {
+        results: (!valid.is_empty()).then_some(valid),
+        truncated,
+    }
+}
+
+fn is_bounded_report_text(value: &str, max_len: usize, allow_empty: bool) -> bool {
+    (allow_empty || !value.is_empty())
+        && value.len() <= max_len
+        && !value.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+mod permission_result_tests {
+    use super::validated_permission_results;
+    use crate::models::PermissionResultReport;
+
+    #[test]
+    fn omitted_permission_results_do_not_request_a_snapshot_replacement() {
+        assert!(validated_permission_results(None).results.is_none());
+    }
+
+    #[test]
+    fn accepts_a_bounded_runtime_permission_result() {
+        let results = validated_permission_results(Some(vec![PermissionResultReport {
+            package_name: "com.example.game".into(),
+            permission: "com.example.game.permission.SPECIAL".into(),
+            state: "denied".into(),
+            outcome: "applied".into(),
+            detail: None,
+        }]))
+        .results
+        .unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn accepts_android_global_and_hardware_sentinels() {
+        let results = validated_permission_results(Some(vec![PermissionResultReport {
+            package_name: "*".into(),
+            permission: "*".into(),
+            state: "denied".into(),
+            outcome: "hardware_disabled".into(),
+            detail: None,
+        }]))
+        .results
+        .unwrap();
+        assert_eq!(results[0].package_name, "*");
+    }
+
+    #[test]
+    fn reports_when_the_device_sent_more_than_the_stored_limit() {
+        let report = PermissionResultReport {
+            package_name: "com.example.game".into(),
+            permission: "android.permission.CAMERA".into(),
+            state: "denied".into(),
+            outcome: "applied".into(),
+            detail: None,
+        };
+        let results =
+            validated_permission_results(Some(vec![report; super::MAX_PERMISSION_RESULTS + 1]));
+        assert!(results.truncated);
+        assert_eq!(
+            results.results.unwrap().len(),
+            super::MAX_PERMISSION_RESULTS
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_policy_database_error_is_returned() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let (command_notify, _) = tokio::sync::broadcast::channel(1);
+        let state = crate::AppState {
+            db,
+            trusted_proxies: vec![],
+            shutdown,
+            dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
+            command_notify,
+        };
+        assert!(
+            super::permission_policy_for_device(&state, 1)
+                .await
+                .is_err()
+        );
+    }
 }
 
 /// See [LockedReportRequest] - only proves the phone is alive (`last_seen_at`) and adds a point to

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>{% include "partials/head.html" %}</head>
+<body>
+{% include "partials/app_header.html" %}
+<main class="container">
+    <div class="page-header">
+        <h1>{{ app.name }} permissions</h1>
+        <a href="/apps/tracked/{{ app.id }}" class="button-small button-secondary">Back to app</a>
+    </div>
+    <div class="card">
+        <p class="subtitle">These are catalog-wide defaults for every device that uses this app. A device-specific exception can override them. “Android default” releases this policy’s lock; it does not reset a permission Android previously granted. Only permissions found in the current published APK are listed.</p>
+        {% if permissions.is_empty() %}<p class="subtitle">No published APK metadata is available yet.</p>{% endif %}
+        {% for permission in permissions %}
+        {% if permission.runtime_supported %}
+        <form method="post" action="/apps/tracked/{{ app.id }}/permissions" class="inline-controls">
+            <input type="hidden" name="permission" value="{{ permission.permission }}">
+            <label>{{ permission.permission }}</label>
+            <select name="state" onchange="this.form.submit()">
+                <option value="inherit"{% if permission.global_state == "inherit" %} selected{% endif %}>Inherit device default</option>
+                <option value="default"{% if permission.global_state == "default" %} selected{% endif %}>Android default</option>
+                <option value="granted"{% if permission.global_state == "granted" %} selected{% endif %}>Grant</option>
+                <option value="denied"{% if permission.global_state == "denied" %} selected{% endif %}>Deny</option>
+            </select>
+        </form>
+        {% else %}
+        <p class="subtitle">{{ permission.permission }} — {{ permission.information_label }}</p>
+        {% endif %}
+        {% endfor %}
+    </div>
+</main>
+</body>
+</html>

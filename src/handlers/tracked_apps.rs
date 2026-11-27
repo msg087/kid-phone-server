@@ -26,6 +26,24 @@ use crate::models::{ReleaseSplit, TrackedApp};
 use crate::security::{CurrentAdmin, generate_device_token};
 
 const TRACKED_APPS_DIR: &str = "data/tracked_apps";
+const PRD_CERT: &str = "7212a57fc358f304fe775f3b227737355afb3f8a08969685e9fb571e6cbb5d8e";
+
+fn prd_package(repo: &str) -> Option<(&'static str, i64)> {
+    match repo.to_ascii_lowercase().as_str() {
+        "msg087/kids-launcher-mdm" => Some(("com.kidslauncher.mdm", 144)),
+        "msg087/kids-mdm-browser" => Some(("com.kidsmdm.browser", 4)),
+        _ => None,
+    }
+}
+
+fn prd_version(tag: &str) -> Option<&str> {
+    tag.strip_prefix("prd-v").filter(|version| {
+        version.contains('.')
+            && version
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
 
 #[derive(Deserialize)]
 struct GithubAsset {
@@ -69,7 +87,14 @@ async fn fetch_latest_release(
 
     releases
         .into_iter()
-        .find(|r| !r.draft && (include_prereleases || !r.prerelease))
+        .find(|r| {
+            !r.draft
+                && if prd_package(github_repo).is_some() {
+                    !r.prerelease && prd_version(&r.tag_name).is_some()
+                } else {
+                    include_prereleases || !r.prerelease
+                }
+        })
         .ok_or_else(|| "no matching release found".to_string())
 }
 
@@ -240,12 +265,6 @@ async fn stage_release(
         app.hold_days.max(0)
     };
 
-    if let Some(old) = &app.pending_release_file_path {
-        if old != &release.file_path {
-            remove_release_files(old, &app.pending_splits()).await;
-        }
-    }
-
     if reasons.is_empty() && hold_days == 0 {
         return publish(state, app, release).await;
     }
@@ -276,6 +295,28 @@ async fn stage_release(
     .await
     .map_err(|e| e.to_string())?;
 
+    if let Some(old) = &app.pending_release_file_path {
+        if old != &release.file_path {
+            remove_release_files(old, &app.pending_splits()).await;
+        }
+    }
+    Ok(())
+}
+
+fn validate_prd_manifest(
+    apk: &ApkInfo,
+    tag: &str,
+    package: &str,
+    baseline: i64,
+) -> Result<(), String> {
+    let version = prd_version(tag).ok_or("Invalid prd tag")?;
+    if apk.package_name != package
+        || apk.version_name.as_deref() != Some(version)
+        || apk.cert_sha256.as_deref() != Some(PRD_CERT)
+        || apk.version_code <= baseline
+    {
+        return Err("prd APK package, release version, versionCode or signing certificate does not match policy".into());
+    }
     Ok(())
 }
 
@@ -283,11 +324,42 @@ async fn stage_release(
 /// file and clearing any pending release. A release signed with a new key moves the pin to that
 /// key - reaching here with one means the parent approved it.
 async fn publish(state: &AppState, app: &TrackedApp, release: StagedRelease) -> Result<(), String> {
-    let apk = release.apk.ok();
-    sqlx::query(&format!(
+    let prd = (app.source_type == "github")
+        .then(|| prd_package(&app.github_repo))
+        .flatten();
+    let apk = if let Some((package, baseline)) = prd {
+        // Check the bytes again at promotion, including after an admin review or timed hold.
+        let apk = analyze_file(&release.file_path).await?;
+        if release.asset_id.is_none() || !release.splits.is_empty() {
+            return Err("prd requires a standalone GitHub release APK".into());
+        }
+        validate_prd_manifest(&apk, &release.tag, package, baseline)?;
+        let output = tokio::process::Command::new("apksigner")
+            .args(["verify", "--print-certs", &release.file_path])
+            .output()
+            .await
+            .map_err(|e| format!("Cannot run apksigner: {e}"))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let digests: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with("Signer #"))
+            .filter_map(|l| {
+                l.split_once(" certificate SHA-256 digest: ")
+                    .map(|(_, d)| d)
+            })
+            .collect();
+        if !output.status.success() || digests != [PRD_CERT] {
+            return Err("prd APK signature verification failed".into());
+        }
+        Some(apk)
+    } else {
+        release.apk.ok()
+    };
+    let changed = sqlx::query(&format!(
         "UPDATE tracked_apps SET latest_release_tag = ?, latest_release_asset_id = ?, \
          latest_release_file_path = ?, latest_apk_json = ?, latest_release_splits_json = ?, \
-         signing_cert_sha256 = COALESCE(?, signing_cert_sha256), {CLEAR_PENDING} WHERE id = ?"
+         signing_cert_sha256 = COALESCE(?, signing_cert_sha256), {CLEAR_PENDING} WHERE id = ?
+         AND (? IS NULL OR latest_release_file_path IS NULL OR json_extract(latest_apk_json, '$.version_code') < ?)"
     ))
     .bind(&release.tag)
     .bind(release.asset_id)
@@ -296,10 +368,20 @@ async fn publish(state: &AppState, app: &TrackedApp, release: StagedRelease) -> 
     .bind(splits_json(&release.splits))
     .bind(apk.as_ref().and_then(|a| a.cert_sha256.clone()))
     .bind(app.id)
+    .bind(prd.map(|_| true))
+    .bind(apk.as_ref().map(|a| a.version_code))
     .execute(&state.db)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?.rows_affected();
+    if changed != 1 {
+        return Err("prd versionCode must increase over the current published release".into());
+    }
 
+    if let Some(old) = &app.pending_release_file_path {
+        if old != &release.file_path {
+            remove_release_files(old, &app.pending_splits()).await;
+        }
+    }
     if let Some(old) = &app.latest_release_file_path {
         if old != &release.file_path {
             remove_release_files(old, &app.latest_splits()).await;
@@ -462,8 +544,15 @@ async fn sync_github_app(state: &AppState, app: &TrackedApp) -> Result<(), Strin
         .await
         .ok();
 
-    let asset = pick_asset(&release, app.asset_pattern.as_deref())
-        .ok_or_else(|| "no matching .apk asset in the latest release".to_string())?;
+    let asset = if prd_package(&app.github_repo).is_some() {
+        release
+            .assets
+            .iter()
+            .find(|asset| asset.name == "app-prd.apk")
+    } else {
+        pick_asset(&release, app.asset_pattern.as_deref())
+    }
+    .ok_or_else(|| "no matching .apk asset in the latest release".to_string())?;
 
     // Compared as a (tag, asset id) pair, not just the tag - a rolling tag (e.g. this project's
     // own "pre-release") never changes name between pushes, but GitHub gives the replaced asset a
@@ -1480,6 +1569,32 @@ mod tests {
         let live = apk(1, &["android.permission.INTERNET"], "aa");
         let new = Ok(apk(2, &["android.permission.INTERNET"], "aa"));
         assert!(review_reasons(Some(&live), Some("aa"), true, &new, false).is_empty());
+    }
+
+    #[test]
+    fn prd_checks_the_independent_identity_and_version_before_promotion() {
+        let (package, baseline) = prd_package("msg087/kids-launcher-mdm").unwrap();
+        let mut candidate = apk(baseline + 1, &[], PRD_CERT);
+        candidate.package_name = package.to_string();
+        candidate.version_name = Some("0.58.3".into());
+        let check = |apk: &ApkInfo, tag| validate_prd_manifest(apk, tag, package, baseline);
+        assert!(check(&candidate, "prd-v0.58.3").is_ok());
+        for tag in ["v0.58.3", "prd-v../0", "prd-v0.58.2"] {
+            assert!(check(&candidate, tag).is_err());
+        }
+        let changed = |apk| assert!(check(&apk, "prd-v0.58.3").is_err());
+        changed(ApkInfo {
+            version_code: baseline,
+            ..candidate.clone()
+        });
+        changed(ApkInfo {
+            cert_sha256: Some("bad".into()),
+            ..candidate.clone()
+        });
+        changed(ApkInfo {
+            package_name: "com.kidsmdm.browser".into(),
+            ..candidate
+        });
     }
 
     #[test]

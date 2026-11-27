@@ -10,7 +10,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked && cp target/release/kid_phone_server /usr/local/bin/
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates apksigner default-jre-headless \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 10001 -g 10001 /app/data
 WORKDIR /app

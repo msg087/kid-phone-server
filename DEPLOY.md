@@ -48,7 +48,8 @@ not available inside the container. Use Dokploy to redeploy new images.
 After deploying migration 0030, existing enrolled devices keep their tokens and
 assignments. Regenerate setup codes: new QRs no longer default to upstream's APK.
 
-1. Under **Apps**, add a **Manual** app, upload the universal production launcher
+1. For automatic fork updates see [prd releases](PRD-RELEASES.md); use the seeded
+   GitHub launcher row. Alternatively, under **Apps**, add a **Manual** app, upload the universal launcher
    with a unique release label, review any warnings and publish it. Check **This
    is the launcher app** and leave the row enabled. Exactly one row should have
    that flag. Marking an app offers it to every enrolled device, so verify the

@@ -8,6 +8,7 @@ Designed to run on very light hardware (a Raspberry Pi Zero 2 W is the reference
 
 - **Device enrollment** via a short, one-shot, human-typeable code - no QR scanning or manually typing server URLs/tokens on the phone.
 - **App allowlist**, built from the phone's own self-reported installed-app list (real checkboxes, not hand-typed Android package names).
+- **Android permissions** for Device Owner launchers: choose the device's policy for new runtime requests, device-wide rules for individual permissions, catalog app rules, and per-device app exceptions. A more specific rule wins. **Inherit** uses the broader rule; **Default** releases that permission's policy lock and does not undo a grant the user already had. The device reports what Android actually applied. Independent camera and microphone restrictions continue during screen-time overrides. Ordinary permissions such as `INTERNET`, advertising IDs and special access are not runtime grants.
 - **Kiosk (lock-task) mode** with per-device control over which system chrome stays available while pinned - status bar, notifications, home button, recents, power menu, lock screen.
 - **Bedtime / screen-time schedule**, separate weekday and weekend windows.
 - **WiFi / Bluetooth restriction levels** (open / restricted / disabled).

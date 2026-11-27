@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::apk::ApkInfo;
+use crate::permissions::PermissionPolicy;
 
 #[derive(sqlx::FromRow, Clone)]
 pub struct AdminUser {
@@ -450,6 +451,9 @@ pub struct PolicyResponse {
     /// Apps the launcher leaves out of its content-filter VPN (launcher v0.57.0+) - for apps that
     /// refuse to work while a VPN is running. See migrations/0029_vpn_bypass.sql.
     pub vpn_bypass_packages: Vec<String>,
+    /// Resolved runtime-permission policy. New clients apply it; old clients
+    /// simply ignore this added JSON field.
+    pub permission_policy: PermissionPolicy,
 }
 
 /// One [AppGroup] as the phone needs it. Already-expired overrides are never sent, same as
@@ -510,6 +514,22 @@ pub struct StatusReportRequest {
     pub usage_access_granted: Option<bool>,
     #[serde(default)]
     pub app_group_usage: Option<Vec<AppGroupUsageReport>>,
+    /// Absent from older launchers. Its absence must not replace the most
+    /// recent permission-result snapshot.
+    #[serde(default)]
+    pub permission_results: Option<Vec<PermissionResultReport>>,
+}
+
+/// One runtime-permission application result reported by the launcher.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PermissionResultReport {
+    pub package_name: String,
+    pub permission: String,
+    pub state: String,
+    pub outcome: String,
+    /// Older clients may omit this; a device may also have no useful detail.
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 /// From the launcher's "Sign in to Google Play" screen: the one-time `oauth_token` cookie Google's
@@ -753,7 +773,7 @@ pub struct DeviceBrowserHistoryEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppGroup, DevicePolicy};
+    use super::{AppGroup, DevicePolicy, StatusReportRequest};
 
     #[test]
     fn app_group_override_expires_and_ignores_unknown_modes() {
@@ -808,5 +828,14 @@ mod tests {
             with_override(Some("bogus"), None).active_lock_override(0),
             None
         );
+    }
+
+    #[test]
+    fn old_status_clients_leave_permission_results_absent() {
+        let report: StatusReportRequest = serde_json::from_str(
+            r#"{"lock_reason":"NONE","kiosk_engaged":true,"installed_apps":null,"app_version":null,"app_version_code":null,"location":null}"#,
+        )
+        .unwrap();
+        assert!(report.permission_results.is_none());
     }
 }

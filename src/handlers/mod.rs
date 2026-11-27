@@ -9,6 +9,7 @@ pub mod dns_filter;
 pub mod google_play;
 pub mod journal;
 pub mod locate;
+pub mod permissions;
 pub mod provisioning;
 pub mod schedules;
 pub mod settings;

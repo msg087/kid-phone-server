@@ -23,7 +23,7 @@
             {% if factory_ready %}
             <li><strong>Factory setup:</strong> on a supported setup wizard, tap the Welcome screen six times and scan. Android downloads the configured launcher and verifies its signing certificate.</li>
             {% else %}
-            <li><strong>In-app scan only. Factory provisioning is not ready.</strong> Check the HTTPS server URL and certificate pin in Provisioning settings. For self-hosting, mark exactly one enabled manual catalog app as the launcher and publish a matching signed standalone release. No upstream APK is substituted.</li>
+            <li><strong>In-app scan only. Factory provisioning is not ready.</strong> Check the HTTPS server URL and certificate pin in Provisioning settings. Mark exactly one enabled manual launcher or prd launcher feed and publish a matching signed standalone release.</li>
             {% endif %}
             <li><strong>GrapheneOS, or anywhere the flow above isn't available:</strong> set up the device and grant Device Owner via <code>adb shell dpm set-device-owner</code> as usual, then open the launcher's Settings and use "Scan setup QR" - same code, same result, just triggered from inside the app instead of Android's own setup wizard.</li>
         </ol>
