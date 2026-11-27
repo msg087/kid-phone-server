@@ -1,6 +1,7 @@
-name: CI
+name: Kids MDM Web Server CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [master]
   pull_request:

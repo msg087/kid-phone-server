@@ -143,6 +143,10 @@ async fn main() {
     // load does, so it can't sit behind require_full_auth.
     let public_routes = Router::new()
         .route(
+            handlers::provisioning::LAUNCHER_PATH,
+            get(handlers::provisioning::download_launcher),
+        )
+        .route(
             "/login",
             get(handlers::auth::login_form).post(handlers::auth::login),
         )

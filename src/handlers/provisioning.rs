@@ -1,12 +1,14 @@
 use askama::Template;
 use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use qrcode::QrCode;
 use qrcode::render::svg;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::models::{Device, ProvisioningSettings};
+use crate::models::{Device, ProvisioningSettings, TrackedApp};
 
 /// Android's standard zero-touch Device Owner provisioning flow: on a
 /// factory-reset device, tap the Welcome screen 6 times in the same spot,
@@ -30,29 +32,61 @@ use crate::models::{Device, ProvisioningSettings};
 /// `DeviceAdminReceiver.onProfileProvisioningComplete` - see
 /// `MdmDeviceAdminReceiver.kt` on the client for that side.
 ///
-/// The admin component and signature checksum are effectively constant -
-/// they only change if the receiver class is renamed or the signing key is
-/// ever rotated, not per release. The download location is GitHub's
-/// `releases/latest/download/` redirect for the `kids-launcher-mdm` repo, which
-/// always resolves to the newest non-prerelease release - every `master` build
-/// is published as one since launcher v0.52.5 (see that repo's CLAUDE.md) - so
-/// this QR code stays valid across every new build with nothing to regenerate.
-/// (Before that it pointed at a rolling `pre-release` prerelease tag.)
 const ADMIN_COMPONENT: &str =
     "com.kidslauncher.mdm/com.kidslauncher.mdm.server.MdmDeviceAdminReceiver";
 
-/// SHA-256 digest of the shared Kids MDM release key's certificate (the launcher
-/// repo's `RELEASE_KEYSTORE` CI secret, since launcher v0.50.0 - the debug
-/// keystore before that), base64url-encoded with no padding - the format
-/// `PROVISIONING_DEVICE_ADMIN_SIGNATURE_CHECKSUM` requires. Computed via:
-///   apksigner verify --print-certs app-release.apk   # gives the SHA-256 digest as hex
-/// then hex -> raw bytes -> base64 -> replace + with -, / with _, strip
-/// trailing =. Hex form: C101C6F44B7ECC27AF0CE8B42A81647F15A61A267433B8459B8B954FD4CB4DAB.
-/// Recompute and update this constant if the signing key is ever rotated.
-const SIGNATURE_CHECKSUM: &str = "wQHG9Et-zCevDOi0KoFkfxWmGiZ0M7hFm4uVT9TLTas";
+pub const LAUNCHER_PATH: &str = "/provisioning/launcher.apk";
 
-const APK_DOWNLOAD_URL: &str =
-    "https://github.com/siesta5787/kids-launcher-mdm/releases/latest/download/app-release.apk";
+pub(super) fn https_url(value: &str) -> bool {
+    reqwest::Url::parse(value).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.has_host()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.fragment().is_none()
+    })
+}
+
+// The public URL takes no app ID, path, enrollment code or release tag from a request.
+// Match the independently configured factory pin to the *published APK metadata*,
+// not the editable catalog package name or a pending upload.
+async fn hosted_launcher(db: &sqlx::SqlitePool) -> Result<Option<String>, sqlx::Error> {
+    let apps = sqlx::query_as::<_, TrackedApp>(
+        "SELECT a.* FROM tracked_apps a JOIN provisioning_settings s ON s.id = 1
+         WHERE a.is_launcher AND a.enabled AND a.source_type = 'manual'
+         AND s.launcher_apk_url = '' AND length(s.launcher_cert_sha256) = 64
+         AND a.signing_cert_sha256 = s.launcher_cert_sha256
+         AND json_extract(a.latest_apk_json, '$.package_name') = 'com.kidslauncher.mdm'
+         AND json_extract(a.latest_apk_json, '$.cert_sha256') = s.launcher_cert_sha256
+         AND (SELECT count(*) FROM tracked_apps WHERE is_launcher) = 1",
+    )
+    .fetch_optional(db)
+    .await?;
+    let Some(app) = apps else { return Ok(None) };
+    if !app.latest_splits().is_empty() {
+        return Ok(None);
+    }
+    let Some(file) = app.latest_release_file_path else {
+        return Ok(None);
+    };
+    let path = std::path::Path::new(&file);
+    let directory = format!("data/tracked_apps/{}", app.id);
+    Ok((path.parent() == Some(std::path::Path::new(&directory))
+        && path.extension().is_some_and(|s| s == "apk"))
+    .then_some(file))
+}
+
+pub async fn download_launcher(State(state): State<AppState>) -> impl IntoResponse {
+    let mut response = match hosted_launcher(&state.db).await {
+        Ok(Some(path)) => super::device_api::send_apk(&path).await,
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+}
 
 /// android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE's contents - Android's own
 /// documented mechanism for passing arbitrary DPC-defined data through zero-touch/QR/NFC
@@ -68,12 +102,26 @@ struct AdminExtras {
 
 #[derive(Serialize)]
 struct ProvisioningPayload {
+    #[serde(flatten)]
+    factory: Option<FactoryDownload>,
+    #[serde(rename = "android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE")]
+    admin_extras: AdminExtras,
+    #[serde(flatten)]
+    wifi: WifiSettings,
+}
+
+#[derive(Serialize)]
+struct FactoryDownload {
     #[serde(rename = "android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME")]
     admin_component: &'static str,
     #[serde(rename = "android.app.extra.PROVISIONING_DEVICE_ADMIN_SIGNATURE_CHECKSUM")]
-    signature_checksum: &'static str,
+    signature_checksum: String,
     #[serde(rename = "android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_LOCATION")]
-    download_location: &'static str,
+    download_location: String,
+}
+
+#[derive(Serialize)]
+struct WifiSettings {
     #[serde(
         rename = "android.app.extra.PROVISIONING_WIFI_SSID",
         skip_serializing_if = "Option::is_none"
@@ -89,8 +137,6 @@ struct ProvisioningPayload {
         skip_serializing_if = "Option::is_none"
     )]
     wifi_security_type: Option<&'static str>,
-    #[serde(rename = "android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE")]
-    admin_extras: AdminExtras,
 }
 
 #[derive(Template)]
@@ -100,6 +146,7 @@ struct ProvisionQrTemplate {
     device: Device,
     qr_svg: String,
     missing_server_url: bool,
+    factory_ready: bool,
     wifi_ssid: String,
 }
 
@@ -150,24 +197,48 @@ pub async fn provision_form(
     let ssid = params.wifi_ssid.trim();
     let password = params.wifi_password.trim();
 
+    let location = if settings.launcher_apk_url.is_empty() {
+        match hosted_launcher(&state.db).await {
+            Ok(Some(path)) if tokio::fs::metadata(&path).await.is_ok() => Some(format!(
+                "{}{LAUNCHER_PATH}",
+                settings.server_url.trim_end_matches('/')
+            )),
+            _ => None,
+        }
+    } else {
+        Some(settings.launcher_apk_url.clone())
+    };
+    let factory = location
+        .filter(|url| https_url(url) && https_url(&settings.server_url))
+        .zip(
+            hex::decode(&settings.launcher_cert_sha256)
+                .ok()
+                .filter(|pin| pin.len() == 32),
+        )
+        .map(|(download_location, digest)| FactoryDownload {
+            admin_component: ADMIN_COMPONENT,
+            signature_checksum: URL_SAFE_NO_PAD.encode(digest),
+            download_location,
+        });
+    let factory_ready = factory.is_some();
     let payload = ProvisioningPayload {
-        admin_component: ADMIN_COMPONENT,
-        signature_checksum: SIGNATURE_CHECKSUM,
-        download_location: APK_DOWNLOAD_URL,
-        wifi_ssid: if ssid.is_empty() {
-            None
-        } else {
-            Some(ssid.to_string())
-        },
-        wifi_password: if ssid.is_empty() || password.is_empty() {
-            None
-        } else {
-            Some(password.to_string())
-        },
-        wifi_security_type: if ssid.is_empty() || password.is_empty() {
-            None
-        } else {
-            Some("WPA")
+        factory,
+        wifi: WifiSettings {
+            wifi_ssid: if ssid.is_empty() {
+                None
+            } else {
+                Some(ssid.to_string())
+            },
+            wifi_password: if ssid.is_empty() || password.is_empty() {
+                None
+            } else {
+                Some(password.to_string())
+            },
+            wifi_security_type: if ssid.is_empty() || password.is_empty() {
+                None
+            } else {
+                Some("WPA")
+            },
         },
         admin_extras: AdminExtras {
             server_url: settings.server_url.clone(),
@@ -189,6 +260,7 @@ pub async fn provision_form(
         ProvisionQrTemplate {
             title: format!("Provision {}", device.name),
             missing_server_url: settings.server_url.is_empty(),
+            factory_ready,
             wifi_ssid: ssid.to_string(),
             device,
             qr_svg,

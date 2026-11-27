@@ -835,14 +835,9 @@ pub async fn tracked_app_updates(
 pub async fn tracked_app_download(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Extension(AuthedDevice(_device)): Extension<AuthedDevice>,
+    Extension(AuthedDevice(device)): Extension<AuthedDevice>,
 ) -> impl IntoResponse {
-    let app = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
+    let app = assigned_app(&state, device.id, id).await;
 
     let Some(file_path) = app.and_then(|a| a.latest_release_file_path) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -855,14 +850,9 @@ pub async fn tracked_app_download(
 pub async fn tracked_app_split_download(
     State(state): State<AppState>,
     Path((id, index)): Path<(i64, usize)>,
-    Extension(AuthedDevice(_device)): Extension<AuthedDevice>,
+    Extension(AuthedDevice(device)): Extension<AuthedDevice>,
 ) -> impl IntoResponse {
-    let app = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
+    let app = assigned_app(&state, device.id, id).await;
 
     let Some(split) = app.and_then(|a| a.latest_splits().into_iter().nth(index)) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -879,21 +869,7 @@ pub async fn tracked_app_direct(
     Path(id): Path<i64>,
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
 ) -> impl IntoResponse {
-    // Same scoping as tracked_app_updates: only apps this device is meant to install.
-    let app = sqlx::query_as::<_, TrackedApp>(
-        "SELECT ta.* FROM tracked_apps ta \
-         WHERE ta.id = ? AND ta.enabled = 1 \
-         AND (ta.is_launcher = 1 OR EXISTS ( \
-             SELECT 1 FROM device_tracked_apps dta \
-             WHERE dta.device_id = ? AND dta.tracked_app_id = ta.id))",
-    )
-    .bind(id)
-    .bind(device.id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-    let Some(app) = app else {
+    let Some(app) = assigned_app(&state, device.id, id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     match crate::direct::direct_links(&state, &app).await {
@@ -909,13 +885,29 @@ pub async fn tracked_app_direct(
     }
 }
 
+async fn assigned_app(state: &AppState, device_id: i64, id: i64) -> Option<TrackedApp> {
+    sqlx::query_as::<_, TrackedApp>(
+        "SELECT ta.* FROM tracked_apps ta \
+         WHERE ta.id = ? AND ta.enabled = 1 \
+         AND (ta.is_launcher = 1 OR EXISTS ( \
+             SELECT 1 FROM device_tracked_apps dta \
+             WHERE dta.device_id = ? AND dta.tracked_app_id = ta.id))",
+    )
+    .bind(id)
+    .bind(device_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn file_size(path: &str) -> Option<u64> {
     tokio::fs::metadata(path).await.ok().map(|m| m.len())
 }
 
 /// Streams an APK from disk with its length set, so the phone can show download progress and the
 /// Pi never holds a whole (possibly several-hundred-MB) file in memory.
-async fn send_apk(path: &str) -> axum::response::Response {
+pub(super) async fn send_apk(path: &str) -> axum::response::Response {
     let Ok(file) = tokio::fs::File::open(path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };

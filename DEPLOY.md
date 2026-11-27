@@ -23,9 +23,9 @@ account or separate database service is required.
    from the same proxy. Do not trust an entire shared network. Ensure Traefik
    discards untrusted incoming forwarding headers (do not enable
    `forwardedHeaders.insecure`). Review the addresses if the network is recreated.
-4. The device's server URL is the public **HTTPS** origin. Use manual enrollment
-   for forked APKs until the factory-setup QR's upstream APK URL and certificate
-   are configured for your signer. A reverse proxy must support streaming device
+4. The device's server URL is the public **HTTPS** origin. For factory enrollment
+   also allow `GET /provisioning/launcher.apk` through Traefik without proxy login.
+   A reverse proxy must support streaming device
    command responses. TLS is terminated by Traefik, not by the server.
 
 `SERVER_DATA_VOLUME` defaults to the stable Docker volume `kid-phone-server-data`.
@@ -42,6 +42,33 @@ SQLite, the server checks the staged backup, applies migrations, checkpoints the
 old database and retains a `data/backups/prerestore-*` copy. Cached APKs and other
 non-database files stay in place. Host drive formatting and Box self-updates are
 not available inside the container. Use Dokploy to redeploy new images.
+
+### Factory provisioning and launcher updates
+
+After deploying migration 0030, existing enrolled devices keep their tokens and
+assignments. Regenerate setup codes: new QRs no longer default to upstream's APK.
+
+1. Under **Apps**, add a **Manual** app, upload the universal production launcher
+   with a unique release label, review any warnings and publish it. Check **This
+   is the launcher app** and leave the row enabled. Exactly one row should have
+   that flag. Marking an app offers it to every enrolled device, so verify the
+   package name and signing certificate first.
+2. Under **Settings → Provisioning**, keep the public HTTPS server URL, set
+   **Launcher signing certificate SHA-256** from `apksigner verify --print-certs`
+   and leave **External launcher APK URL** empty. Tailscale is optional.
+3. From outside the admin session check that `/provisioning/launcher.apk` serves
+   the expected bytes (`sha256sum`) and certificate. The public path has no app
+   selector and serves no pending or split release. A blank pin, a signer or
+   package mismatch, disabling the row, or multiple launcher flags disables it.
+   Only the APK is public; it contains no enrollment code. Use the per-device QR
+   from the authenticated Devices page. Unsupported setup wizards still need
+   ADB Device Owner provisioning followed by launcher enrollment.
+4. For updates, keep the same key, package ID and catalog row; increment Android
+   `versionCode` and use a new release label. The device checks the authenticated
+   catalog, installs the launcher last and Android checks signature continuity.
+   An upstream- or development-signed install cannot update in place to this key.
+   The launcher flag is catalog assignment/deletion protection, not Device Owner
+   provisioning by itself. Only distribute applications you have rights to ship.
 
 ### Local checks, without Dokploy
 

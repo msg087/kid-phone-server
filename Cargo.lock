@@ -1178,6 +1178,7 @@ dependencies = [
  "argon2",
  "askama",
  "axum",
+ "base64",
  "chrono",
  "dotenvy",
  "form_urlencoded",

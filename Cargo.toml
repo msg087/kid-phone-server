@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 argon2 = "0.5.3"
+base64 = "0.22"
 askama = "0.16.0"
 axum = { version = "0.8.9", features = ["multipart"] }
 chrono = { version = "0.4.45", features = ["serde"] }

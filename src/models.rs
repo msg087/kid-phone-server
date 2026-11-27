@@ -281,6 +281,8 @@ pub struct ProvisioningSettings {
     pub id: i64,
     pub server_url: String,
     pub tailscale_auth_key: String,
+    pub launcher_cert_sha256: String,
+    pub launcher_apk_url: String,
     pub updated_at: String,
 }
 

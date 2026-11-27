@@ -6,6 +6,7 @@
 use askama::Template;
 use axum::Form;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect};
 use std::collections::HashMap;
 
@@ -64,20 +65,44 @@ pub async fn update_provisioning_settings(
     Form(form): Form<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let server_url = form.get("server_url").map(|s| s.trim()).unwrap_or("");
+    let apk_url = form.get("launcher_apk_url").map(|s| s.trim()).unwrap_or("");
+    if !apk_url.is_empty() && !super::provisioning::https_url(apk_url) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Launcher APK URL must be HTTPS with no embedded credentials or fragment.",
+        )
+            .into_response();
+    }
+    let pin = form
+        .get("launcher_cert_sha256")
+        .map(|s| s.trim().replace(':', "").to_ascii_lowercase())
+        .unwrap_or_default();
+    if !pin.is_empty() && (pin.len() != 64 || !pin.bytes().all(|c| c.is_ascii_hexdigit())) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Use the release certificate SHA-256: 64 hexadecimal digits.",
+        )
+            .into_response();
+    }
     let tailscale_auth_key = form
         .get("tailscale_auth_key")
         .map(|s| s.trim())
         .unwrap_or("");
 
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE provisioning_settings SET server_url = ?, tailscale_auth_key = ?, \
+         launcher_cert_sha256 = ?, launcher_apk_url = ?, \
          updated_at = datetime('now') WHERE id = 1",
     )
     .bind(server_url)
     .bind(tailscale_auth_key)
+    .bind(pin)
+    .bind(apk_url)
     .execute(&state.db)
-    .await
-    .ok();
+    .await;
+    if result.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
 
-    Redirect::to("/settings/provisioning")
+    Redirect::to("/settings/provisioning").into_response()
 }

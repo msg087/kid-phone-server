@@ -18,9 +18,13 @@
     {% endif %}
 
     <div class="card">
-        <h2>Two ways to scan it</h2>
+        <h2>Using this code</h2>
         <ol>
-            <li><strong>Stock Android / most custom ROMs (not GrapheneOS):</strong> factory reset (or use a device fresh out of the box), tap the same spot on the Welcome screen 6 times, then scan. Setup downloads and installs the launcher, sets it as device owner, and applies the server URL/Tailscale key/enrollment code automatically - no other steps.</li>
+            {% if factory_ready %}
+            <li><strong>Factory setup:</strong> on a supported setup wizard, tap the Welcome screen six times and scan. Android downloads the configured launcher and verifies its signing certificate.</li>
+            {% else %}
+            <li><strong>In-app scan only. Factory provisioning is not ready.</strong> Check the HTTPS server URL and certificate pin in Provisioning settings. For self-hosting, mark exactly one enabled manual catalog app as the launcher and publish a matching signed standalone release. No upstream APK is substituted.</li>
+            {% endif %}
             <li><strong>GrapheneOS, or anywhere the flow above isn't available:</strong> set up the device and grant Device Owner via <code>adb shell dpm set-device-owner</code> as usual, then open the launcher's Settings and use "Scan setup QR" - same code, same result, just triggered from inside the app instead of Android's own setup wizard.</li>
         </ol>
     </div>
