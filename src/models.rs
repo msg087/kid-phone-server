@@ -178,6 +178,7 @@ pub struct BannedIp {
 #[derive(sqlx::FromRow, Clone)]
 pub struct TrackedApp {
     pub id: i64,
+    pub family_catalog: bool,
     pub name: String,
     pub package_name: String,
     /// "github" or "manual" - see migrations/0008_tracked_apps_source_type.sql.

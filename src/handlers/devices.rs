@@ -148,6 +148,7 @@ pub async fn regenerate_code(
 /// for yet - it can never be matched against a real installed app by name, so it always shows as
 /// `NotInstalled` until an admin adds one (see `tracked_apps.rs`).
 struct UnifiedAppRow {
+    catalog_blocked: bool,
     package_name: String,
     label: String,
     tracked_app_id: Option<i64>,
@@ -419,6 +420,14 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
         .and_then(|j| serde_json::from_str(j).ok())
         .unwrap_or_default();
 
+    let catalog_blocks: std::collections::HashSet<String> =
+        sqlx::query_scalar("SELECT package_name FROM device_catalog_blocks WHERE device_id = ?")
+            .bind(id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
     let all_tracked = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps ORDER BY name")
         .fetch_all(&state.db)
         .await
@@ -497,6 +506,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
                 None => "Installed".to_string(),
             },
             is_update: true,
+            catalog_blocked: catalog_blocks.contains(&app.package_name),
             is_installing: updating.is_some(),
             install_failed: false,
             failure_text: String::new(),
@@ -516,6 +526,12 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     // own row is handled separately below, it never belongs here.
     for t in &all_tracked {
         if t.is_launcher {
+            continue;
+        }
+        if !t.family_catalog
+            && !selected_app_ids.contains(&t.id)
+            && !catalog_blocks.contains(&t.package_name)
+        {
             continue;
         }
         if !t.package_name.is_empty() && seen_packages.contains(&t.package_name) {
@@ -541,6 +557,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
         };
         apps.push(UnifiedAppRow {
             status_label,
+            catalog_blocked: catalog_blocks.contains(&t.package_name),
             is_installing,
             install_failed,
             failure_text,
@@ -565,6 +582,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
         apps.insert(
             0,
             UnifiedAppRow {
+                catalog_blocked: false,
                 status_label: "Installed".to_string(),
                 is_update: true,
                 is_installing: false,
@@ -687,19 +705,53 @@ pub async fn toggle_app(
         .to_string();
     let tracked_app_id: Option<i64> = form.get("tracked_app_id").and_then(|s| s.parse().ok());
 
-    if checked {
-        if let Some(tid) = tracked_app_id {
+    if let Err(e) = save_app_selection(&state.db, id, checked, tracked_app_id, &package_name).await
+    {
+        tracing::error!("saving app selection on device {id}: {e}");
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save the app selection",
+        )
+            .into_response();
+    }
+    let _ = state.command_notify.send(id);
+    Redirect::to(&format!("/devices/{id}")).into_response()
+}
+
+async fn save_app_selection(
+    db: &sqlx::SqlitePool,
+    id: i64,
+    checked: bool,
+    tracked_app_id: Option<i64>,
+    package_name: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if !package_name.is_empty() {
+        if checked {
             sqlx::query(
-                "INSERT OR IGNORE INTO device_tracked_apps (device_id, tracked_app_id) VALUES (?, ?)",
+                "DELETE FROM device_catalog_blocks WHERE device_id = ? AND package_name = ?",
             )
             .bind(id)
-            .bind(tid)
-            .execute(&state.db)
-            .await
-            .ok();
+            .bind(&package_name)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "DELETE FROM device_pending_uninstalls WHERE device_id = ? AND package_name = ?",
+            )
+            .bind(id)
+            .bind(&package_name)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query("INSERT OR IGNORE INTO device_catalog_blocks(device_id, package_name) VALUES (?, ?)")
+                    .bind(id).bind(&package_name).execute(&mut *tx).await?;
         }
-        if !package_name.is_empty() {
-            add_to_allowlist(&state, id, &package_name).await;
+    }
+    if checked {
+        if let Some(tid) = tracked_app_id {
+            assign_tracked_app(&mut tx, id, tid, &package_name).await?;
+        } else if !package_name.is_empty() {
+            allow_package(&mut tx, id, &package_name).await?;
         }
     } else {
         if let Some(tid) = tracked_app_id {
@@ -708,13 +760,14 @@ pub async fn toggle_app(
             )
             .bind(id)
             .bind(tid)
-            .execute(&state.db)
-            .await
-            .ok();
+            .execute(&mut *tx)
+            .await?;
         }
         if !package_name.is_empty() {
-            remove_from_allowlist(&state, id, &package_name).await;
-            let (installed, preinstalled) = installed_app_status(&state, id, &package_name).await;
+            sqlx::query("UPDATE device_policy SET allowlist_json = (SELECT json_group_array(value) FROM json_each(allowlist_json) WHERE value != ?), updated_at = datetime('now') WHERE device_id = ? AND EXISTS (SELECT 1 FROM json_each(allowlist_json) WHERE value = ?)")
+                .bind(&package_name).bind(id).bind(&package_name).execute(&mut *tx).await?;
+            let (installed, preinstalled) =
+                installed_app_status(&mut tx, id, &package_name).await?;
             if installed && !preinstalled {
                 sqlx::query(
                     "INSERT OR IGNORE INTO device_pending_uninstalls (device_id, package_name) \
@@ -722,15 +775,13 @@ pub async fn toggle_app(
                 )
                 .bind(id)
                 .bind(&package_name)
-                .execute(&state.db)
-                .await
-                .ok();
+                .execute(&mut *tx)
+                .await?;
             }
         }
     }
 
-    let _ = state.command_notify.send(id);
-    Redirect::to(&format!("/devices/{id}"))
+    tx.commit().await
 }
 
 /// Whether the device's most recent status report lists this package as installed, and if so,
@@ -738,100 +789,71 @@ pub async fn toggle_app(
 /// whether [toggle_app] has anything to uninstall at all, and whether it should even try (a
 /// preinstalled app can only ever be suspended/hidden, never actually removed).
 async fn installed_app_status(
-    state: &AppState,
+    db: &mut sqlx::SqliteConnection,
     device_id: i64,
     package_name: &str,
-) -> (bool, bool) {
+) -> Result<(bool, bool), sqlx::Error> {
     let json: Option<String> = sqlx::query_scalar(
         "SELECT installed_apps_json FROM device_status WHERE device_id = ? \
          ORDER BY reported_at DESC LIMIT 1",
     )
     .bind(device_id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
+    .fetch_optional(db)
+    .await?
     .flatten();
     let installed: Vec<InstalledApp> = json
         .as_deref()
         .and_then(|j| serde_json::from_str(j).ok())
         .unwrap_or_default();
-    match installed.iter().find(|a| a.package_name == package_name) {
-        Some(a) => (true, a.preinstalled),
-        None => (false, false),
-    }
+    Ok(
+        match installed.iter().find(|a| a.package_name == package_name) {
+            Some(a) => (true, a.preinstalled),
+            None => (false, false),
+        },
+    )
 }
 
-/// Adds one package to a device's allowlist if it isn't already there. Used by
-/// [toggle_app] - see its own doc comment for why. `updated_at` is bumped like every other
-/// `device_policy` write, so the "changed since last sync" nudge story stays consistent even though
-/// this isn't going through the normal `update_policy` form save.
+pub(crate) async fn assign_tracked_app(
+    conn: &mut sqlx::SqliteConnection,
+    device_id: i64,
+    tracked_app_id: i64,
+    package: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO device_tracked_apps(device_id, tracked_app_id) VALUES (?, ?)",
+    )
+    .bind(device_id)
+    .bind(tracked_app_id)
+    .execute(&mut *conn)
+    .await?;
+    if !package.is_empty() {
+        allow_package(conn, device_id, package).await?;
+    }
+    Ok(())
+}
+
+/// Modify the JSON array in SQLite so a heartbeat cannot lose a concurrent selection.
+async fn allow_package(
+    conn: &mut sqlx::SqliteConnection,
+    id: i64,
+    package: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE device_policy SET allowlist_json = json_insert(coalesce(allowlist_json, '[]'), '$[#]', ?), updated_at = datetime('now')
+        WHERE device_id = ? AND NOT EXISTS (SELECT 1 FROM json_each(allowlist_json) WHERE value = ?)
+        AND NOT EXISTS (SELECT 1 FROM device_catalog_blocks WHERE device_id = ? AND package_name = ?)")
+        .bind(package).bind(id).bind(package).bind(id).bind(package).execute(conn).await?;
+    Ok(())
+}
+
 pub(crate) async fn add_to_allowlist(state: &AppState, device_id: i64, package_name: &str) {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT allowlist_json FROM device_policy WHERE device_id = ?")
-            .bind(device_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-
-    let mut packages: Vec<String> = current
-        .as_deref()
-        .and_then(|j| serde_json::from_str(j).ok())
-        .unwrap_or_default();
-
-    if packages.iter().any(|p| p == package_name) {
-        return;
+    let result: Result<(), sqlx::Error> = async {
+        let mut conn = state.db.acquire().await?;
+        allow_package(&mut conn, device_id, package_name).await
     }
-    packages.push(package_name.to_string());
-
-    let Ok(json) = serde_json::to_string(&packages) else {
-        return;
-    };
-    sqlx::query(
-        "UPDATE device_policy SET allowlist_json = ?, updated_at = datetime('now') \
-         WHERE device_id = ?",
-    )
-    .bind(&json)
-    .bind(device_id)
-    .execute(&state.db)
-    .await
-    .ok();
-}
-
-/// Removes one package from a device's allowlist if present - the uncheck-side counterpart to
-/// [add_to_allowlist], used by [toggle_app].
-async fn remove_from_allowlist(state: &AppState, device_id: i64, package_name: &str) {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT allowlist_json FROM device_policy WHERE device_id = ?")
-            .bind(device_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-
-    let mut packages: Vec<String> = current
-        .as_deref()
-        .and_then(|j| serde_json::from_str(j).ok())
-        .unwrap_or_default();
-
-    let original_len = packages.len();
-    packages.retain(|p| p != package_name);
-    if packages.len() == original_len {
-        return;
+    .await;
+    if let Err(e) = result {
+        tracing::error!("allowlist update for device {device_id}: {e}");
     }
-
-    let Ok(json) = serde_json::to_string(&packages) else {
-        return;
-    };
-    sqlx::query(
-        "UPDATE device_policy SET allowlist_json = ?, updated_at = datetime('now') \
-         WHERE device_id = ?",
-    )
-    .bind(&json)
-    .bind(device_id)
-    .execute(&state.db)
-    .await
-    .ok();
 }
 
 /// Handles everything on a device's page *except* the Apps list, which is now its own set of

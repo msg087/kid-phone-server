@@ -35,9 +35,18 @@
             </div>
         </div>
         <p class="subtitle">Version {{ app.version_name }}{% if !size_label.is_empty() %} · about {{ size_label }}{% endif %} · <code>{{ app.package_name }}</code></p>
-        {% if let Some(id) = existing_id %}
+        {% if let Some(existing) = existing %}
+        {% if existing.1 %}
         <p>Already in your catalog.</p>
-        <a href="/apps/tracked/{{ id }}" class="button-small">Open it</a>
+        {% else %}
+        <p>This app is currently approved only for one phone.</p>
+        <form method="post" action="/apps/play/new">
+            <input type="hidden" name="package_name" value="{{ app.package_name }}">
+            <input type="hidden" name="name" value="{{ app.title }}">
+            <button type="submit">Add to family catalog</button>
+        </form>
+        {% endif %}
+        <a href="/apps/tracked/{{ existing.0 }}" class="button-small">Open it</a>
         {% else %}
         <form method="post" action="/apps/play/new">
             <input type="hidden" name="package_name" value="{{ app.package_name }}">

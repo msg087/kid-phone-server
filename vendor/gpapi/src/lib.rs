@@ -97,6 +97,7 @@
 //! specified in the section header.  You can reference the default [device properties file](https://github.com/EFForg/rs-google-play/blob/master/gpapi/device.properties).
 
 mod consts;
+mod search_page;
 pub mod error;
 
 use std::collections::HashMap;
@@ -491,6 +492,15 @@ impl Gpapi {
         }
     }
 
+
+    /// The Play app-search endpoint can return shelves in the payload or inside
+    /// prefetched response wrappers. Preserve repeated shelves (the general
+    /// protobuf model used by details only keeps one list item).
+    pub async fn search_apps(&self, query: &str) -> Result<Vec<googleplay_protobuf::Item>, Box<dyn Error>> {
+        let params = HashMap::from([("q", query.to_owned()), ("c", "3".into()), ("ksm", "1".into())]);
+        let bytes = self.execute_request_helper("search", Some(params), None, self.get_default_headers()?, true).await?;
+        search_page::items(&bytes)
+    }
 
     /// Play Store bulk detail request for multiple apps.
     ///

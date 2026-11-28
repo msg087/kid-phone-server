@@ -3,72 +3,146 @@
 <head>{% include "partials/head.html" %}</head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container">
+<main class="container permissions-page">
     <div class="page-header">
         <h1>App permissions</h1>
         <a href="/devices/{{ device.id }}" class="button-small button-secondary">Back to {{ device.name }}</a>
     </div>
-    <p class="subtitle">Choose the defaults this phone receives. “Inherit” leaves the next level in control; only permissions declared by an app and supported by the launcher can be changed. “Android default” releases this policy’s lock; it does not reset a permission Android previously granted.</p>
+    <p class="subtitle">Choose what apps can use on {{ device.name }}. “Let Android decide” removes the rule for that permission. It won’t take away access the app already has.</p>
+
+    <section id="profiles" class="card">
+        <h2>Permission profiles</h2>
+        <p>Save a set of defaults to use again, on this phone or another. Applying a profile replaces the default for new requests and the defaults for each permission. Camera and microphone safety switches and app-specific rules stay as they are.</p>
+        {% for profile in profiles %}
+        <details class="permission-details">
+            <summary>{{ profile.name }}</summary>
+            <p>New requests: <strong>{{ profile.request_policy }}</strong>.</p>
+            {% if !profile.rules.is_empty() %}
+            <ul>{% for (permission, rule) in profile.rules %}<li>{{ permission }}: {{ rule }}</li>{% endfor %}</ul>
+            {% endif %}
+            <p>Permissions not listed here will use the new-request default unless an app has its own rule.</p>
+            <form method="post" action="/devices/{{ device.id }}/permissions/profiles/{{ profile.id }}/apply">
+                <button type="submit">Apply {{ profile.name }} to {{ device.name }}</button>
+            </form>
+            <details><summary>Remove saved profile</summary>
+                <p>Removes this profile from the list for all phones. Settings already applied stay in place.</p>
+                <form method="post" action="/devices/{{ device.id }}/permissions/profiles/{{ profile.id }}/delete"><button type="submit">Remove {{ profile.name }}</button></form>
+            </details>
+        </details>
+        {% endfor %}
+        <form method="post" action="/devices/{{ device.id }}/permissions/profiles">
+            <label for="permission-profile-name">Save this phone’s current defaults as a profile</label>
+            <input type="text" id="permission-profile-name" name="name" placeholder="For example, School" required maxlength="60">
+            <button type="submit">Save new profile</button>
+        </form>
+    </section>
+
     <form method="post" action="/devices/{{ device.id }}/permissions/settings" class="card">
-        <h2>Device-wide defaults</h2>
-        <label for="default_state">Default for supported runtime permissions</label>
+        <h2>Device-wide safety controls</h2>
+        <label for="default_state">When an app asks for a permission with no rule of its own</label>
         <select id="default_state" name="default_state">
-            <option value="default"{% if default_state == "default" %} selected{% endif %}>Android default</option>
-            <option value="granted"{% if default_state == "granted" %} selected{% endif %}>Grant</option>
-            <option value="denied"{% if default_state == "denied" %} selected{% endif %}>Deny</option>
+            <option value="default"{% if default_state == "default" %} selected{% endif %}>Ask normally</option>
+            <option value="granted"{% if default_state == "granted" %} selected{% endif %}>Allow</option>
+            <option value="denied"{% if default_state == "denied" %} selected{% endif %}>Block</option>
         </select>
         <label class="checkbox-row"><input type="checkbox" name="camera_disabled" value="true"{% if camera_disabled %} checked{% endif %}> Disable every app’s camera</label>
         <label class="checkbox-row"><input type="checkbox" name="microphone_disabled" value="true"{% if microphone_disabled %} checked{% endif %}> Disable every app’s microphone</label>
-        <p class="subtitle">Camera and microphone switches are device-wide safety controls, stronger than an individual app choice.</p>
+        <p class="subtitle">These hardware switches override individual app rules: an app can never use hardware switched off here.</p>
         <button type="submit">Save device defaults</button>
     </form>
+
     <div class="card">
-        <h2>Named defaults</h2>
-        {% for permission in named_defaults %}
-        <form method="post" action="/devices/{{ device.id }}/permissions/default" class="inline-controls">
-            <input type="hidden" name="permission" value="{{ permission.permission }}">
-            <label>{{ permission.permission }}</label>
-            <select name="state" onchange="this.form.submit()">
-                <option value="inherit"{% if permission.state == "inherit" %} selected{% endif %}>Inherit device default</option>
-                <option value="default"{% if permission.state == "default" %} selected{% endif %}>Android default</option>
-                <option value="granted"{% if permission.state == "granted" %} selected{% endif %}>Grant</option>
-                <option value="denied"{% if permission.state == "denied" %} selected{% endif %}>Deny</option>
+        <h2>Defaults for each permission</h2>
+        {% for category in named_categories %}
+        <h3>{{ category.name }}</h3>
+        {% for permission in category.permissions %}
+        <form method="post" action="/devices/{{ device.id }}/permissions/default" class="permission-row">
+            <input type="hidden" name="permission" value="{{ permission.id }}">
+            <div>
+                <strong>{{ permission.name }}</strong>
+                <p class="subtitle">{{ permission.description }}</p>
+                <p class="permission-effective">Currently resolves to <strong>{{ permission.effective_label }}</strong> · {{ permission.effective_source }}</p>
+                <details><summary>Technical details</summary><code>{{ permission.id }}</code></details>
+            </div>
+            <select name="state" onchange="this.form.submit()" aria-label="{{ permission.name }} policy">
+                <option value="inherit"{% if permission.named_state == "inherit" %} selected{% endif %}>Use device runtime default</option>
+                <option value="default"{% if permission.named_state == "default" %} selected{% endif %}>Let Android decide</option>
+                <option value="granted"{% if permission.named_state == "granted" %} selected{% endif %}>Allow</option>
+                <option value="denied"{% if permission.named_state == "denied" %} selected{% endif %}>Block</option>
             </select>
         </form>
         {% endfor %}
+        {% endfor %}
     </div>
+
     <div class="card">
-        <h2>Per-app exceptions on this device</h2>
-        <p class="subtitle">Only declared, supported runtime permissions have controls. Other declarations are classified for reference and are not enforced by this server.</p>
+        <h2>App exceptions on this device</h2>
+        <p class="subtitle">Each app shows which rule applies and what the phone last reported. The two can differ while the phone syncs or if Android refuses a change.</p>
         {% for app in apps %}
-        <h3>{{ app.name }}</h3>
-        {% if app.permissions.is_empty() %}<p class="subtitle">No permissions have been read from this app’s published APK yet.</p>{% endif %}
-        {% for permission in app.permissions %}
-        {% if permission.runtime_supported %}
-        <form method="post" action="/devices/{{ device.id }}/permissions/app" class="inline-controls">
-            <input type="hidden" name="tracked_app_id" value="{{ app.id }}">
-            <input type="hidden" name="permission" value="{{ permission.permission }}">
-            <label>{{ permission.permission }} <span class="subtitle">catalog: {{ permission.global_state }}</span></label>
-            <select name="state" onchange="this.form.submit()">
-                <option value="inherit"{% if permission.device_state == "inherit" %} selected{% endif %}>Inherit</option>
-                <option value="default"{% if permission.device_state == "default" %} selected{% endif %}>Android default</option>
-                <option value="granted"{% if permission.device_state == "granted" %} selected{% endif %}>Grant</option>
-                <option value="denied"{% if permission.device_state == "denied" %} selected{% endif %}>Deny</option>
-            </select>
-        </form>
-        {% else %}
-        <p class="subtitle">{{ permission.permission }} — {{ permission.information_label }}</p>
-        {% endif %}
-        {% endfor %}
+        <section class="permission-app">
+            <h3>{{ app.name }}</h3>
+            {% if app.manageable_categories.is_empty() %}<p class="subtitle">No manageable runtime permissions in this app’s published APK.</p>{% endif %}
+            {% for category in app.manageable_categories %}
+            <h4>{{ category.name }}</h4>
+            {% for permission in category.permissions %}
+            <form method="post" action="/devices/{{ device.id }}/permissions/app" class="permission-row">
+                <input type="hidden" name="tracked_app_id" value="{{ app.id }}">
+                <input type="hidden" name="permission" value="{{ permission.id }}">
+                <div>
+                    <strong>{{ permission.name }}</strong>
+                    <p class="subtitle">{{ permission.description }}</p>
+                    <p class="permission-effective">Effective: <strong>{{ permission.effective_label }}</strong> · {{ permission.effective_source }}</p>
+                    <details><summary>Technical details</summary><code>{{ permission.id }}</code>{% if let Some(observation) = permission.observation %}<p>{{ observation.detail }}</p>{% endif %}</details>
+                    {% if let Some(observation) = permission.observation %}
+                    <p class="subtitle">Last phone observation ({{ observation.reported_at }}): {{ observation.outcome }} for {{ observation.state_label }}.</p>
+                    {% if permission.waiting_confirmation %}<p class="subtitle">Waiting for confirmation of the current setting.</p>{% endif %}
+                    {% else if !permission.requests_only %}
+                    <p class="subtitle">Waiting for confirmation from this phone.</p>
+                    {% endif %}
+                    {% if permission.requests_only %}<p class="subtitle">This default applies when the app next asks. It does not tell us whether the app already has access.</p>{% endif %}
+                </div>
+                <select name="state" onchange="this.form.submit()" aria-label="{{ app.name }} {{ permission.name }} exception">
+                    <option value="inherit"{% if permission.device_state == "inherit" %} selected{% endif %}>Inherit resolved policy</option>
+                    <option value="default"{% if permission.device_state == "default" %} selected{% endif %}>Let Android decide</option>
+                    <option value="granted"{% if permission.device_state == "granted" %} selected{% endif %}>Allow</option>
+                    <option value="denied"{% if permission.device_state == "denied" %} selected{% endif %}>Block</option>
+                </select>
+            </form>
+            {% endfor %}
+            {% endfor %}
+            {% if !app.informational_categories.is_empty() %}
+            <details class="permission-details">
+                <summary>Other permissions declared by {{ app.name }}</summary>
+                <p class="subtitle">These are visible for reference only. No manageability is inferred.</p>
+                {% for category in app.informational_categories %}
+                <h4>{{ category.name }}</h4>
+                {% for permission in category.permissions %}
+                <div class="permission-info">
+                    <strong>{{ permission.name }}</strong> <span class="subtitle">({{ permission.classification }})</span>
+                    <p class="subtitle">{{ permission.description }}</p>
+                    <details><summary>Technical ID</summary><code>{{ permission.id }}</code></details>
+                </div>
+                {% endfor %}
+                {% endfor %}
+            </details>
+            {% endif %}
+        </section>
         {% endfor %}
     </div>
+
     <div class="card">
-        <h2>What the phone reported</h2>
-        {% if let Some(reported_at) = results_reported_at %}<p class="subtitle">Reported {{ reported_at }}</p>{% endif %}
-        {% if results.is_empty() %}<p class="subtitle">No permission-application result has arrived yet. Changes are pending until this device syncs; an older launcher may not support reporting them.</p>{% endif %}
-        {% if results_may_be_truncated %}<p class="error">This result snapshot has reached the device’s 200-item limit and may be truncated. Some newer results may be missing.</p>{% endif %}
+        <h2>Last result reported by the phone</h2>
+        {% if let Some(reported_at) = results_reported_at %}
+        <p class="subtitle">Snapshot reported {{ reported_at }}. It may describe an earlier policy, not the settings currently selected above.</p>
+        {% else %}
+        <p class="subtitle">No result snapshot has arrived. New settings remain pending until the phone syncs; older launchers may not report permission application.</p>
+        {% endif %}
+        {% if results_may_be_truncated %}<p class="error">This snapshot reached the device’s 200-item limit and may be incomplete.</p>{% endif %}
         {% for result in results %}
-        <p{% if result.refused %} class="error"{% else if result.pending %} class="subtitle"{% endif %}><strong>{% if result.hardware_global %}Hardware/global control · {% endif %}{{ result.subject }}:</strong> desired {{ result.desired_state }}; device outcome {{ result.outcome }}{% if !result.detail.is_empty() %} — {{ result.detail }}{% endif %}</p>
+        <div class="permission-info">
+            <p{% if result.refused %} class="error"{% else if result.pending %} class="subtitle"{% endif %}><strong>{% if result.hardware_global %}Device-wide · {% endif %}{{ result.heading }}:</strong> {{ result.outcome }} for {{ result.requested_state }}.</p>
+            <details><summary>Technical details</summary><code>{{ result.technical_subject }}</code><p>{{ result.detail }}</p></details>
+        </div>
         {% endfor %}
     </div>
 </main>

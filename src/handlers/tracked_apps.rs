@@ -1051,6 +1051,7 @@ fn random_label() -> String {
 #[template(path = "apps_list.html")]
 struct AppsListTemplate {
     title: String,
+    pending_requests: Option<i64>,
     review_count: usize,
     tracked: Vec<TrackedApp>,
 }
@@ -1066,6 +1067,12 @@ pub async fn list_apps(State(state): State<AppState>) -> impl IntoResponse {
     Html(
         AppsListTemplate {
             title: "Apps".to_string(),
+            pending_requests: sqlx::query_scalar(
+                "SELECT count(*) FROM app_requests WHERE status = 'pending'",
+            )
+            .fetch_one(&state.db)
+            .await
+            .ok(),
             review_count: tracked.iter().filter(|a| a.needs_review()).count(),
             tracked,
         }

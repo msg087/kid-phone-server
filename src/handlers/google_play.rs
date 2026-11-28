@@ -168,8 +168,8 @@ struct PlayAppAddTemplate {
     found: Option<PlayApp>,
     /// Human-readable download size, e.g. "48 MB" - empty if Play didn't say.
     size_label: String,
-    /// Catalog id if this package is already in the catalog.
-    existing_id: Option<i64>,
+    /// Catalog id and visibility if this package is already being tracked.
+    existing: Option<(i64, bool)>,
     error: String,
 }
 
@@ -191,7 +191,7 @@ pub async fn add_form(
         query: query.q.trim().to_string(),
         found: None,
         size_label: String::new(),
-        existing_id: None,
+        existing: None,
         error: String::new(),
     };
     if signed_in && !template.query.is_empty() {
@@ -202,8 +202,8 @@ pub async fn add_form(
                     .to_string()
             }
             Some(package) => {
-                template.existing_id = sqlx::query_scalar(
-                    "SELECT id FROM tracked_apps WHERE package_name = ? LIMIT 1",
+                template.existing = sqlx::query_as(
+                    "SELECT id, family_catalog FROM tracked_apps WHERE package_name = ? LIMIT 1",
                 )
                 .bind(&package)
                 .fetch_optional(&state.db)
@@ -240,38 +240,55 @@ pub async fn add_app(
     Form(form): Form<AddPlayAppForm>,
 ) -> impl IntoResponse {
     let Some(package) = play::parse_package(&form.package_name) else {
-        return Redirect::to("/apps/play/new");
+        return Redirect::to("/apps/play/new").into_response();
     };
-    if let Some(id) =
-        sqlx::query_scalar::<_, i64>("SELECT id FROM tracked_apps WHERE package_name = ? LIMIT 1")
-            .bind(&package)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-    {
-        return Redirect::to(&format!("/apps/tracked/{id}"));
-    }
     let name = match form.name.trim() {
         "" => package.clone(),
         n => n.to_string(),
     };
-    // hold_days 0: Play updates have already been through Google's own review, and a parent who
-    // wants a buffer can still set one on the app's page.
-    let id: Option<i64> = sqlx::query_scalar(
+    match add_family_play_app(&state.db, &package, &name).await {
+        Ok((id, created)) => {
+            if created {
+                crate::handlers::tracked_apps::start_check(&state, id);
+            }
+            Redirect::to(&format!("/apps/tracked/{id}")).into_response()
+        }
+        Err(error) => {
+            tracing::error!("adding family Play app: {error}");
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save this catalog app.",
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn add_family_play_app(
+    db: &sqlx::SqlitePool,
+    package: &str,
+    name: &str,
+) -> Result<(i64, bool), sqlx::Error> {
+    // Serialize with request approvals so a simultaneous phone-only approval cannot
+    // create another track with the same identity and conflicting catalog visibility.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some((id, family, launcher)) = sqlx::query_as::<_, (i64,bool,bool)>(
+        "SELECT id, family_catalog, is_launcher FROM tracked_apps WHERE package_name = ? ORDER BY is_launcher DESC, id LIMIT 1"
+    ).bind(package).fetch_optional(&mut *tx).await? {
+        if !family && !launcher {
+            sqlx::query("UPDATE tracked_apps SET family_catalog = 1 WHERE id = ?").bind(id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        return Ok((id,false));
+    }
+    let id = sqlx::query_scalar(
         "INSERT INTO tracked_apps (name, package_name, source_type, github_repo, hold_days) \
          VALUES (?, ?, 'play', '', 0) RETURNING id",
     )
-    .bind(&name)
-    .bind(&package)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-    let Some(id) = id else {
-        return Redirect::to("/apps/play/new");
-    };
-
-    crate::handlers::tracked_apps::start_check(&state, id);
-    Redirect::to(&format!("/apps/tracked/{id}"))
+    .bind(name)
+    .bind(package)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((id, true))
 }

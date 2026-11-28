@@ -13,8 +13,7 @@
         {% endif %}
 
         <form method="post" action="/auth/verify-2fa">
-            <label for="code">6-digit code</label>
-            <input type="text" id="code" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required autofocus>
+            {% include "partials/totp_field.html" %}
 
             <button type="submit">Verify</button>
         </form>

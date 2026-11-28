@@ -127,7 +127,7 @@
 
     <div class="card">
         <h2>Apps</h2>
-        <p class="subtitle">Every app currently on this device, plus anything from the <a href="/apps">Apps</a> catalog it doesn't have yet. Checking a preinstalled or already-installed app allows it; checking one that isn't installed installs and allows it. Unchecking disallows it - and uninstalls it too, unless it's preinstalled and can't be removed. Each checkbox saves itself immediately - no separate Save button.</p>
+        <p class="subtitle">Children can install published family catalog apps themselves. Check an app to allow it and install it now. Uncheck it to remove it and block self-install on this phone (preinstalled apps stay on the phone). Each change saves immediately.</p>
         {% if apps.is_empty() %}
         <p class="subtitle">Nothing to show yet - the phone hasn't reported its installed apps, and nothing's been added to the <a href="/apps">Apps</a> catalog either.</p>
         {% else %}
@@ -148,9 +148,13 @@
                 <label class="checkbox-row">
                     <input type="checkbox" name="selected" {% if app.checked %}checked{% endif %} onchange="this.form.submit()">
                     {{ app.label }}
+                    {% if app.catalog_blocked %}<strong>Blocked on this phone</strong>{% endif %}
                     <span class="app-status" data-installing="{{ app.is_installing }}" data-failed="{{ app.install_failed }}" data-awaiting="{{ app.awaiting_install }}" data-update="{{ app.is_update }}"{% if let Some(tid) = app.tracked_app_id %} data-tracked-app-id="{{ tid }}"{% endif %}>{{ app.status_label }}</span>
                     {% if app.show_no_release_hint %} <span class="subtitle">(no release yet - won't install until one's added)</span>{% endif %}
                 </label>
+                {% if !app.checked && !app.catalog_blocked && app.tracked_app_id.is_some() && !app.package_name.is_empty() %}
+                <button type="submit" class="button-small button-secondary">Block on this phone</button>
+                {% endif %}
                 {% if !app.failure_text.is_empty() %}
                 <p class="subtitle" style="margin:-8px 0 12px 28px; color:var(--color-danger);">Why: {{ app.failure_text }}</p>
                 {% endif %}

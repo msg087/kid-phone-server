@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+{% include "partials/head.html" %}
+</head>
+<body>
+{% include "partials/app_header.html" %}
+<main class="container">
+    <div class="page-header">
+        <h1>App requests</h1>
+        <a href="/apps" class="button-small button-secondary">Back to apps</a>
+    </div>
+    {% if requests.is_empty() %}
+    <p class="empty-state">No app requests waiting for your decision.</p>
+    {% else %}
+    <div class="device-list">
+        {% for request in requests %}
+        <section class="device-card">
+            <span class="device-name">{{ request.title }}</span>
+            <span class="device-status">{{ request.developer }} · <code>{{ request.package_name }}</code> · requested for {{ request.device_name }}</span>
+            <form method="post" action="/apps/requests/{{ request.id }}" class="inline-controls" style="margin-top:12px;">
+                <button type="submit" name="decision" value="approve" class="button-small">Approve for this phone</button>
+                <button type="submit" name="decision" value="family" class="button-small button-secondary">Approve and add to family catalog</button>
+                <button type="submit" name="decision" value="deny" class="button-small button-secondary">Deny</button>
+            </form>
+        </section>
+        {% endfor %}
+    </div>
+    {% endif %}
+</main>
+</body>
+</html>

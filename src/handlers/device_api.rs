@@ -13,12 +13,11 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::AppState;
 use crate::models::now_epoch_ms;
 use crate::models::{
-    AppGroupPolicy, BrowserHistoryUpload, CommandResultRequest, Device, DeviceCommand,
-    DevicePolicy, DnsBlocklistCategory, DnsEventReport, DnsFilterSettings, EnrollRequest,
-    EnrollResponse, GlobalSchedule, InstallProgressReport, InstalledApp, JournalEntryUpload,
-    LockedReportRequest, PendingCommand, PermissionResultReport, PlaySigninRequest,
-    PlaySigninResponse, PolicyResponse, StatusReportRequest, TrackedApp, TrackedAppSplit,
-    TrackedAppUpdate,
+    AppGroupPolicy, BrowserHistoryUpload, CommandResultRequest, DeviceCommand, DevicePolicy,
+    DnsBlocklistCategory, DnsEventReport, DnsFilterSettings, EnrollRequest, EnrollResponse,
+    GlobalSchedule, InstallProgressReport, InstalledApp, JournalEntryUpload, LockedReportRequest,
+    PendingCommand, PermissionResultReport, PlaySigninRequest, PlaySigninResponse, PolicyResponse,
+    StatusReportRequest, TrackedApp, TrackedAppSplit, TrackedAppUpdate,
 };
 use crate::permissions::{self, PermissionState};
 use crate::security::{self, AuthedDevice};
@@ -30,39 +29,37 @@ pub async fn enroll(
     State(state): State<AppState>,
     Json(req): Json<EnrollRequest>,
 ) -> impl IntoResponse {
-    let device = sqlx::query_as::<_, Device>(
-        "SELECT * FROM devices WHERE enrollment_code = ? \
-         AND enrollment_code_expires_at > datetime('now')",
-    )
-    .bind(&req.enrollment_code)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-
-    let Some(device) = device else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "invalid or expired enrollment code",
-        )
-            .into_response();
-    };
-
     let token = security::generate_device_token();
     let token_hash = security::hash_token(&token);
-
-    sqlx::query(
+    // Consume the one-shot code and persist its token together. Only report success
+    // after SQLite has accepted the change. Never include either credential in logs.
+    let device_id = sqlx::query_scalar::<_, i64>(
         "UPDATE devices SET token_hash = ?, enrollment_code = NULL, \
-         enrollment_code_expires_at = NULL, enrolled_at = datetime('now') WHERE id = ?",
+         enrollment_code_expires_at = NULL, enrolled_at = datetime('now') \
+         WHERE enrollment_code = ? AND enrollment_code_expires_at > datetime('now') RETURNING id",
     )
     .bind(&token_hash)
-    .bind(device.id)
-    .execute(&state.db)
-    .await
-    .ok();
-
+    .bind(&req.enrollment_code)
+    .fetch_optional(&state.db)
+    .await;
+    let device_id = match device_id {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            tracing::warn!(target: "provisioning_events", "device enrollment rejected: invalid or expired code");
+            return (
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired enrollment code",
+            )
+                .into_response();
+        }
+        Err(error) => {
+            tracing::error!("could not persist device enrollment: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    tracing::info!(target: "provisioning_events", device_id, "device enrollment accepted");
     Json(EnrollResponse {
-        device_id: device.id,
+        device_id,
         device_token: token,
     })
     .into_response()
@@ -612,10 +609,14 @@ pub async fn status(
                     installed.iter().map(|a| a.package_name.as_str()).collect();
                 if let Ok(json) = serde_json::to_string(&package_names) {
                     sqlx::query(
-                        "UPDATE device_policy SET allowlist_json = ?, updated_at = datetime('now') \
-                         WHERE device_id = ?",
+                        "UPDATE device_policy SET allowlist_json = (
+                            SELECT json_group_array(value) FROM json_each(?)
+                            WHERE value NOT IN (SELECT package_name FROM device_catalog_blocks WHERE device_id = ?)
+                         ), updated_at = datetime('now')
+                         WHERE device_id = ? AND allowlist_json IS NULL",
                     )
                     .bind(&json)
+                    .bind(device.id)
                     .bind(device.id)
                     .execute(&state.db)
                     .await

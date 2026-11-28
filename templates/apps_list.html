@@ -10,6 +10,7 @@
         <h1>Apps</h1>
         <a href="/apps/tracked/new" class="button-small">Add an app</a>
         <a href="/apps/play/new" class="button-small button-secondary">Add from Google Play</a>
+        <a href="/apps/requests" class="button-small button-secondary">App requests{% if let Some(count) = pending_requests %}{% if *count > 0 %} ({{ count }} waiting){% endif %}{% endif %}</a>
     </div>
 
     {% if review_count > 0 %}
@@ -22,7 +23,7 @@
     <div class="device-list">
         {% for app in tracked %}
         <a class="device-card" href="/apps/tracked/{{ app.id }}">
-            <span class="device-name">{{ app.name }}{% if app.is_launcher %} &middot; Launcher{% endif %}</span>
+            <span class="device-name">{{ app.name }}{% if app.is_launcher %} &middot; Launcher{% else if !app.family_catalog %} &middot; Approved devices only{% endif %}</span>
             <span class="device-status">
                 {% if app.needs_review() %}
                 <strong>Needs your review</strong> &middot;

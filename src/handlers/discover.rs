@@ -1,0 +1,520 @@
+//! Kid-facing app discovery. Catalog entries are safe, already-reviewed
+//! releases; Google Play results are only requests for a parent's approval.
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use serde::{Deserialize, Serialize};
+
+use crate::AppState;
+use crate::security::AuthedDevice;
+
+const MAX_QUERY_LENGTH: usize = 100;
+const MAX_PENDING_REQUESTS: i64 = 10;
+
+#[derive(Deserialize)]
+pub struct DiscoverQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_source")]
+    source: String,
+}
+
+fn default_source() -> String {
+    "catalog".to_string()
+}
+
+#[derive(Deserialize)]
+pub struct SelectRequest {
+    package_name: String,
+}
+
+#[derive(Serialize)]
+pub struct DiscoverApp {
+    package_name: String,
+    title: String,
+    developer: String,
+    action: &'static str,
+}
+
+#[derive(sqlx::FromRow)]
+struct CatalogApp {
+    id: i64,
+    package_name: String,
+    title: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct RequestStatus {
+    package_name: String,
+    status: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct CatalogMatch {
+    id: i64,
+    package_name: String,
+    eligible: bool,
+}
+
+/// Searches either the parent's approved family catalog or Google Play.
+/// `play` results never make an app installable directly: they become a
+/// request, whose metadata is looked up again on POST before persistence.
+pub async fn search(
+    State(state): State<AppState>,
+    Extension(AuthedDevice(device)): Extension<AuthedDevice>,
+    Query(query): Query<DiscoverQuery>,
+) -> Response {
+    let q = query.q.trim();
+    if q.len() > MAX_QUERY_LENGTH || q.chars().any(char::is_control) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    match query.source.as_str() {
+        "catalog" => catalog_search(&state, device.id, q).await,
+        "play" => play_search(&state, device.id, q).await,
+        "requests" => {
+            // A decision is history, not permission to install or proof of delivery.
+            // Device identity comes only from the bearer token.
+            let rows = sqlx::query_as::<_, (String, String, String, String)>(
+                "SELECT package_name, title, developer, status FROM app_requests
+                 WHERE device_id = ? ORDER BY (status = 'pending') DESC, id DESC LIMIT 50",
+            )
+            .bind(device.id)
+            .fetch_all(&state.db)
+            .await;
+            match rows {
+                Ok(rows) => Json(
+                    rows.into_iter()
+                        .map(|(package_name, title, developer, status)| DiscoverApp {
+                            package_name,
+                            title,
+                            developer,
+                            action: match status.as_str() {
+                                "pending" => "asked",
+                                "approved" => "approved",
+                                _ => "denied",
+                            },
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .into_response(),
+                Err(e) => {
+                    tracing::error!("loading device app requests: {e}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        _ => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+async fn catalog_search(state: &AppState, device_id: i64, q: &str) -> Response {
+    let like = format!("%{}%", escape_like(q));
+    let apps = sqlx::query_as::<_, CatalogApp>(
+        "SELECT id, package_name, title FROM child_catalog_releases
+         WHERE package_name NOT IN (SELECT package_name FROM device_self_install_blocks WHERE device_id = ?)
+           AND (title LIKE ? ESCAPE '\\' OR package_name LIKE ? ESCAPE '\\')
+         ORDER BY title COLLATE NOCASE
+         LIMIT 50",
+    )
+    .bind(device_id)
+    .bind(&like)
+    .bind(&like)
+    .fetch_all(&state.db)
+    .await;
+
+    let Ok(apps) = apps else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let selected: Result<Vec<i64>, _> =
+        sqlx::query_scalar("SELECT tracked_app_id FROM device_tracked_apps WHERE device_id = ?")
+            .bind(device_id)
+            .fetch_all(&state.db)
+            .await;
+    let Ok(selected) = selected else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    Json(
+        apps.into_iter()
+            .map(|app| DiscoverApp {
+                package_name: app.package_name,
+                title: app.title,
+                developer: String::new(),
+                action: if selected.contains(&app.id) {
+                    "installing"
+                } else {
+                    "install"
+                },
+            })
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
+}
+
+async fn play_search(state: &AppState, device_id: i64, q: &str) -> Response {
+    if q.is_empty() {
+        return Json(Vec::<DiscoverApp>::new()).into_response();
+    }
+    let apps = match crate::play::search(state, q).await {
+        Ok(apps) => apps,
+        Err(error) => {
+            tracing::info!("Discover Play search for device {device_id} failed: {error}");
+            return (StatusCode::BAD_GATEWAY, "Google Play search failed").into_response();
+        }
+    };
+    let statuses: Result<Vec<RequestStatus>, _> =
+        sqlx::query_as("SELECT package_name, status FROM app_requests WHERE device_id = ?")
+            .bind(device_id)
+            .fetch_all(&state.db)
+            .await;
+    let blocks: Result<Vec<String>, _> = sqlx::query_scalar(
+        "SELECT package_name FROM device_self_install_blocks WHERE device_id = ?",
+    )
+    .bind(device_id)
+    .fetch_all(&state.db)
+    .await;
+    // Keep this small catalog lookup separate from Play's untrusted search
+    // cards: a matching catalog item follows its real selection state, while
+    // hidden/device-only rows are never made requestable.
+    let catalog: Result<Vec<CatalogMatch>, _> = sqlx::query_as(
+        "SELECT t.id, t.package_name, r.id IS NOT NULL AS eligible
+         FROM tracked_apps t LEFT JOIN child_catalog_releases r ON t.id = r.id
+         WHERE t.family_catalog OR NOT t.enabled OR t.is_launcher ORDER BY eligible DESC, t.id",
+    )
+    .fetch_all(&state.db)
+    .await;
+    let selected: Result<Vec<i64>, _> =
+        sqlx::query_scalar("SELECT tracked_app_id FROM device_tracked_apps WHERE device_id = ?")
+            .bind(device_id)
+            .fetch_all(&state.db)
+            .await;
+    let (Ok(statuses), Ok(blocks), Ok(catalog), Ok(selected)) =
+        (statuses, blocks, catalog, selected)
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    Json(
+        apps.into_iter()
+            .take(50)
+            .map(|app| DiscoverApp {
+                action: if blocks.contains(&app.package_name)
+                    || app.package_name == "com.kidslauncher.mdm"
+                {
+                    "denied"
+                } else if let Some(catalog) = catalog
+                    .iter()
+                    .find(|catalog| catalog.package_name == app.package_name)
+                {
+                    if catalog.eligible {
+                        if selected.contains(&catalog.id) {
+                            "installing"
+                        } else {
+                            "install"
+                        }
+                    } else {
+                        "denied"
+                    }
+                } else {
+                    request_action(
+                        statuses
+                            .iter()
+                            .find(|request| request.package_name == app.package_name)
+                            .map(|request| request.status.as_str()),
+                    )
+                },
+                package_name: app.package_name,
+                title: app.title,
+                developer: app.developer,
+            })
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
+}
+
+/// Selects an eligible catalog app immediately. Everything else must be
+/// confirmed by a fresh server-side Play lookup and becomes a parent request.
+pub async fn select(
+    State(state): State<AppState>,
+    Extension(AuthedDevice(device)): Extension<AuthedDevice>,
+    Json(request): Json<SelectRequest>,
+) -> Response {
+    let Some(package_name) = crate::play::parse_package(&request.package_name) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if package_name != request.package_name
+        || package_name.len() > 255
+        || package_name == "com.kidslauncher.mdm"
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let mut metadata = None;
+    loop {
+        match select_or_request(&state, device.id, &package_name, metadata.as_ref()).await {
+            Ok(Some(status)) => return status.into_response(),
+            Err(error) => {
+                tracing::error!("processing app selection: {error}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            Ok(None) => {
+                // Lookup outside the transaction. Recheck the same rules before writing:
+                // a parent may have published or blocked the package in the meantime.
+                match crate::play::lookup(&state, &package_name).await {
+                    Ok(app) => metadata = Some(app),
+                    Err(_) => {
+                        return (StatusCode::BAD_GATEWAY, "Google Play lookup failed")
+                            .into_response();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// None means Play metadata is needed; otherwise the operation is complete.
+async fn select_or_request(
+    state: &AppState,
+    device_id: i64,
+    package: &str,
+    listing: Option<&crate::play::PlayApp>,
+) -> Result<Option<StatusCode>, sqlx::Error> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_self_install_blocks WHERE device_id = ? AND package_name = ?)")
+        .bind(device_id).bind(package).fetch_one(&mut *tx).await?;
+    if blocked {
+        return Ok(Some(StatusCode::FORBIDDEN));
+    }
+    let release =
+        sqlx::query_scalar("SELECT id FROM child_catalog_releases WHERE package_name = ?")
+            .bind(package)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(id) = release {
+        crate::handlers::devices::assign_tracked_app(&mut tx, device_id, id, package).await?;
+        tx.commit().await?;
+        let _ = state.command_notify.send(device_id);
+        return Ok(Some(StatusCode::NO_CONTENT));
+    }
+    let unavailable: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tracked_apps WHERE package_name = ? AND (family_catalog OR NOT enabled OR is_launcher))")
+        .bind(package).fetch_one(&mut *tx).await?;
+    if unavailable {
+        return Ok(Some(StatusCode::FORBIDDEN));
+    }
+    let existing: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM app_requests WHERE device_id = ? AND package_name = ?)",
+    )
+    .bind(device_id)
+    .bind(package)
+    .fetch_one(&mut *tx)
+    .await?;
+    if existing {
+        return Ok(Some(StatusCode::NO_CONTENT));
+    }
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM app_requests WHERE device_id = ? AND status = 'pending'",
+    )
+    .bind(device_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if pending >= MAX_PENDING_REQUESTS {
+        return Ok(Some(StatusCode::TOO_MANY_REQUESTS));
+    }
+    let Some(app) = listing else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "INSERT INTO app_requests (device_id, package_name, title, developer)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(device_id)
+    .bind(package)
+    .bind(&app.title)
+    .bind(&app.developer)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(StatusCode::NO_CONTENT))
+}
+
+fn escape_like(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn request_action(status: Option<&str>) -> &'static str {
+    match status {
+        Some("pending") => "asked",
+        Some("approved") => "installing",
+        Some("denied") => "denied",
+        _ => "ask",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SelectRequest, escape_like, request_action, select};
+    use crate::models::Device;
+    use crate::security::AuthedDevice;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::{Extension, Json};
+
+    #[test]
+    fn request_actions_never_treat_unknown_states_as_approved() {
+        assert_eq!(request_action(None), "ask");
+        assert_eq!(request_action(Some("pending")), "asked");
+        assert_eq!(request_action(Some("approved")), "installing");
+        assert_eq!(request_action(Some("denied")), "denied");
+        assert_eq!(request_action(Some("bogus")), "ask");
+    }
+
+    #[test]
+    fn catalog_query_escapes_sql_like_metacharacters() {
+        assert_eq!(escape_like(r"a%b_c\d"), r"a\%b\_c\\d");
+    }
+
+    #[tokio::test]
+    async fn migrated_database_allows_catalog_selection_but_refuses_a_device_block() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query("INSERT INTO devices (id, name) VALUES (1, 'A'), (2, 'B')")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO device_policy (device_id) VALUES (1), (2)")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tracked_apps
+             (name, package_name, github_repo, latest_release_tag, latest_release_file_path)
+             VALUES ('Safe app', 'com.example.safe', 'owner/repo', 'v1', '/tmp/safe.apk')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let app_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM tracked_apps WHERE package_name = 'com.example.safe'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO device_catalog_blocks (device_id, package_name) VALUES (2, 'com.example.safe')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let (command_notify, _) = tokio::sync::broadcast::channel(1);
+        let state = crate::AppState {
+            db: db.clone(),
+            trusted_proxies: vec![],
+            shutdown,
+            dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
+            command_notify,
+        };
+        let device = |id: i64, name: &str| {
+            AuthedDevice(Device {
+                id,
+                name: name.into(),
+                enrollment_code: None,
+                enrollment_code_expires_at: None,
+                token_hash: None,
+                enrolled_at: None,
+                last_seen_at: None,
+            })
+        };
+
+        let installed = select(
+            State(state.clone()),
+            Extension(device(1, "A")),
+            Json(SelectRequest {
+                package_name: "com.example.safe".into(),
+            }),
+        )
+        .await;
+        assert_eq!(installed.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM device_tracked_apps WHERE device_id = 1 AND tracked_app_id = ?",
+            )
+            .bind(app_id)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            1
+        );
+        let retry = select(
+            State(state.clone()),
+            Extension(device(1, "A")),
+            Json(SelectRequest {
+                package_name: "com.example.safe".into(),
+            }),
+        )
+        .await;
+        assert_eq!(retry.status(), StatusCode::NO_CONTENT);
+
+        let blocked = select(
+            State(state.clone()),
+            Extension(device(2, "B")),
+            Json(SelectRequest {
+                package_name: "com.example.safe".into(),
+            }),
+        )
+        .await;
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        // A phone-only approval creates a private track. Its publisher and
+        // title can be requested by a sibling, but that POST must never assign it.
+        let package = "org.example.private";
+        sqlx::query("INSERT INTO tracked_apps(name,package_name,github_repo,source_type,family_catalog) VALUES ('Art',?,'','play',0)")
+            .bind(package).execute(&db).await.unwrap();
+        let listing = crate::play::PlayApp {
+            package_name: package.into(),
+            title: "Art".into(),
+            developer: "Studio".into(),
+            version_code: 1,
+            version_name: "1".into(),
+            icon_url: None,
+            download_size: None,
+        };
+        assert_eq!(
+            super::select_or_request(&state, 2, package, None)
+                .await
+                .unwrap(),
+            None
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                super::select_or_request(&state, 2, package, Some(&listing))
+                    .await
+                    .unwrap(),
+                Some(StatusCode::NO_CONTENT)
+            );
+        }
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT title,developer,status FROM app_requests WHERE device_id=2 AND package_name=?",
+        )
+        .bind(package)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![("Art".into(), "Studio".into(), "pending".into())]
+        );
+        let assignments: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM device_tracked_apps WHERE device_id=2")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(assignments, 0);
+    }
+}

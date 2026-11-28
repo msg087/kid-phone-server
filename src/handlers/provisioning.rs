@@ -82,8 +82,12 @@ pub async fn download_launcher(State(state): State<AppState>) -> impl IntoRespon
     let mut response = match hosted_launcher(&state.db).await {
         Ok(Some(path)) => super::device_api::send_apk(&path).await,
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(error) => {
+            tracing::error!("could not resolve factory launcher: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     };
+    tracing::info!(target: "provisioning_events", status = response.status().as_u16(), "factory launcher download response");
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());

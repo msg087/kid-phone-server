@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use crate::AppState;
 use crate::models::{Device, PermissionResultReport, TrackedApp};
+use crate::permission_labels::{CATEGORIES, lookup};
 use crate::permissions::RUNTIME_PERMISSIONS;
 use askama::Template;
 use axum::Form;
@@ -27,7 +28,8 @@ struct DevicePermissionsTemplate {
     default_state: String,
     camera_disabled: bool,
     microphone_disabled: bool,
-    named_defaults: Vec<PermissionChoice>,
+    named_categories: Vec<PermissionCategory>,
+    profiles: Vec<PermissionProfile>,
     apps: Vec<DeviceAppPermissions>,
     results: Vec<ResultLine>,
     results_reported_at: Option<String>,
@@ -39,33 +41,168 @@ struct DevicePermissionsTemplate {
 struct TrackedAppPermissionsTemplate {
     title: String,
     app: TrackedApp,
-    permissions: Vec<AppPermission>,
+    manageable_categories: Vec<PermissionCategory>,
+    informational_categories: Vec<PermissionCategory>,
+    devices: Vec<Device>,
 }
 
-struct PermissionChoice {
-    permission: String,
-    state: String,
+struct PermissionCategory {
+    name: String,
+    permissions: Vec<PermissionRow>,
+}
+
+struct PermissionProfile {
+    id: i64,
+    name: String,
+    request_policy: &'static str,
+    rules: Vec<(String, &'static str)>,
+}
+
+#[derive(Deserialize)]
+pub struct ProfileName {
+    name: String,
+}
+
+fn profile_error(error: sqlx::Error) -> axum::response::Response {
+    tracing::error!("permission profiles: {error}");
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "Could not access permission profiles",
+    )
+        .into_response()
+}
+
+pub async fn save_profile(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(form): Form<ProfileName>,
+) -> axum::response::Response {
+    let name = form.name.trim();
+    if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            "Choose a profile name between 1 and 60 characters",
+        )
+            .into_response();
+    }
+    let result = sqlx::query(
+        "INSERT INTO permission_profiles(name, default_state, rules)
+         SELECT ?, COALESCE(s.default_state, 'default'),
+             (SELECT json_group_object(permission, state) FROM device_permission_defaults WHERE device_id = d.id)
+         FROM devices d LEFT JOIN device_permission_settings s ON s.device_id = d.id WHERE d.id = ?"
+    ).bind(name).bind(id).execute(&state.db).await;
+    match result {
+        Ok(done) if done.rows_affected() == 0 => {
+            (axum::http::StatusCode::NOT_FOUND, "Device not found").into_response()
+        }
+        Ok(_) => Redirect::to(&format!("/devices/{id}/permissions#profiles")).into_response(),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => (
+            axum::http::StatusCode::CONFLICT,
+            "A profile already uses that name",
+        )
+            .into_response(),
+        Err(e) => profile_error(e),
+    }
+}
+
+async fn copy_profile(db: &sqlx::SqlitePool, id: i64, profile: i64) -> Result<bool, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let result = sqlx::query(
+        "INSERT INTO device_permission_settings(device_id, default_state)
+         SELECT d.id, p.default_state FROM devices d, permission_profiles p WHERE d.id = ? AND p.id = ?
+         ON CONFLICT(device_id) DO UPDATE SET default_state = excluded.default_state"
+    ).bind(id).bind(profile).execute(&mut *tx).await?;
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM device_permission_defaults WHERE device_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO device_permission_defaults(device_id, permission, state)
+        SELECT ?, j.key, j.value FROM permission_profiles p, json_each(p.rules) j WHERE p.id = ?",
+    )
+    .bind(id)
+    .bind(profile)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn apply_profile(
+    State(state): State<AppState>,
+    Path((id, profile)): Path<(i64, i64)>,
+) -> axum::response::Response {
+    match copy_profile(&state.db, id, profile).await {
+        Ok(true) => {
+            nudge_device(&state, id);
+            Redirect::to(&format!("/devices/{id}/permissions")).into_response()
+        }
+        Ok(false) => (
+            axum::http::StatusCode::NOT_FOUND,
+            "Device or profile not found",
+        )
+            .into_response(),
+        Err(e) => profile_error(e),
+    }
+}
+
+pub async fn delete_profile(
+    State(state): State<AppState>,
+    Path((id, profile)): Path<(i64, i64)>,
+) -> axum::response::Response {
+    match sqlx::query("DELETE FROM permission_profiles WHERE id = ? AND EXISTS (SELECT 1 FROM devices WHERE id = ?)")
+        .bind(profile).bind(id).execute(&state.db).await {
+        Ok(done) if done.rows_affected() == 0 => (axum::http::StatusCode::NOT_FOUND, "Device or profile not found").into_response(),
+        Ok(_) => Redirect::to(&format!("/devices/{id}/permissions#profiles")).into_response(),
+        Err(e) => profile_error(e),
+    }
 }
 
 struct DeviceAppPermissions {
     id: i64,
     name: String,
-    permissions: Vec<AppPermission>,
+    manageable_categories: Vec<PermissionCategory>,
+    informational_categories: Vec<PermissionCategory>,
 }
 
-struct AppPermission {
-    permission: String,
-    runtime_supported: bool,
-    information_label: String,
+struct PermissionRow {
+    id: String,
+    name: String,
+    description: String,
+    classification: String,
     global_state: String,
     device_state: String,
+    named_state: String,
+    requests_only: bool,
+    effective_label: String,
+    effective_source: String,
+    observation: Option<Observation>,
+    waiting_confirmation: bool,
 }
 
+#[derive(Clone)]
+struct Observation {
+    outcome: String,
+    state: String,
+    state_label: String,
+    detail: String,
+    reported_at: String,
+}
+
+#[derive(Clone)]
 struct ResultLine {
-    subject: String,
-    desired_state: String,
+    heading: String,
+    technical_subject: String,
+    package_name: String,
+    permission: String,
+    requested_state: String,
+    raw_state: String,
     outcome: String,
     detail: String,
+    reported_at: String,
     refused: bool,
     pending: bool,
     hardware_global: bool,
@@ -101,53 +238,96 @@ fn runtime_permission(permission: &str) -> bool {
     RUNTIME_PERMISSIONS.contains(&permission)
 }
 
-/// Classifies declarations we recognize without ever inferring manageability
-/// for an arbitrary app-defined permission. The launcher only receives
-/// controls for `RUNTIME_PERMISSIONS`; every other category is display-only.
-fn informational_label(permission: &str) -> String {
-    let label = match permission {
-        "android.permission.INTERNET"
-        | "android.permission.ACCESS_NETWORK_STATE"
-        | "android.permission.ACCESS_WIFI_STATE"
-        | "android.permission.CHANGE_WIFI_STATE"
-        | "android.permission.VIBRATE"
-        | "android.permission.WAKE_LOCK"
-        | "android.permission.FOREGROUND_SERVICE"
-        | "android.permission.FOREGROUND_SERVICE_DATA_SYNC"
-        | "android.permission.FOREGROUND_SERVICE_LOCATION"
-        | "android.permission.RECEIVE_BOOT_COMPLETED" => {
-            "Known normal permission — informational; Android grants this at install."
+fn policy_label(state: &str) -> &'static str {
+    match state {
+        GRANTED => "Allow",
+        DENIED => "Block",
+        DEFAULT => "Let Android decide",
+        _ => "Inherit",
+    }
+}
+
+fn outcome_label(outcome: &str) -> String {
+    match outcome.to_ascii_lowercase().as_str() {
+        "applied" => "Applied".to_string(),
+        "pending" => "Waiting".to_string(),
+        "unsupported" => "Not supported by this phone".to_string(),
+        "refused" | "denied" => "Refused by Android".to_string(),
+        "failed" | "error" => "Could not apply".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn category_rows(mut rows: Vec<(String, PermissionRow)>) -> Vec<PermissionCategory> {
+    rows.sort_by_key(|(category, row)| {
+        (
+            CATEGORIES
+                .iter()
+                .position(|known| *known == category)
+                .unwrap_or(usize::MAX),
+            row.name.to_lowercase(),
+        )
+    });
+    let mut categories: Vec<PermissionCategory> = Vec::new();
+    for (category, row) in rows {
+        match categories.last_mut() {
+            Some(existing) if existing.name == category => existing.permissions.push(row),
+            _ => categories.push(PermissionCategory {
+                name: category,
+                permissions: vec![row],
+            }),
         }
-        "com.google.android.gms.permission.AD_ID" => {
-            "Advertising ID — informational; not an Android runtime permission."
-        }
-        "android.permission.SYSTEM_ALERT_WINDOW"
-        | "android.permission.MANAGE_EXTERNAL_STORAGE"
-        | "android.permission.REQUEST_INSTALL_PACKAGES"
-        | "android.permission.PACKAGE_USAGE_STATS"
-        | "android.permission.SCHEDULE_EXACT_ALARM"
-        | "android.permission.WRITE_SETTINGS"
-        | "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" => {
-            "Special access — informational; Android manages this outside the runtime-permission policy."
-        }
-        "android.permission.READ_EXTERNAL_STORAGE"
-        | "android.permission.WRITE_EXTERNAL_STORAGE"
-        | "android.permission.READ_MEDIA_VISUAL_USER_SELECTED" => {
-            "Legacy/media compatibility permission — informational; no policy control is guessed."
-        }
-        "android.permission.BIND_ACCESSIBILITY_SERVICE"
-        | "android.permission.BIND_DEVICE_ADMIN"
-        | "android.permission.MANAGE_USERS"
-        | "android.permission.INTERACT_ACROSS_USERS"
-        | "android.permission.DUMP"
-        | "android.permission.INSTALL_PACKAGES"
-        | "android.permission.DELETE_PACKAGES"
-        | "android.permission.MANAGE_DEVICE_ADMINS" => {
-            "Signature/privileged permission — informational; ordinary apps cannot be granted this by the launcher."
-        }
-        _ => "Unknown or app-defined permission — informational; manageability is not assumed.",
+    }
+    categories
+}
+
+fn permission_row(
+    id: String,
+    global_state: String,
+    device_state: String,
+    named_state: &str,
+    device_default: &str,
+    observation: Option<Observation>,
+) -> (String, PermissionRow) {
+    let label = lookup(&id);
+    let (effective_state, effective_source) = if device_state != INHERIT {
+        (
+            device_state.clone(),
+            "This device’s app exception".to_string(),
+        )
+    } else if global_state != INHERIT {
+        (global_state.clone(), "Catalog app rule".to_string())
+    } else if named_state != INHERIT {
+        (named_state.to_string(), "Named device default".to_string())
+    } else {
+        (
+            device_default.to_string(),
+            "Device default for new requests".to_string(),
+        )
     };
-    label.to_string()
+    let requests_only =
+        device_state == INHERIT && global_state == INHERIT && named_state == INHERIT;
+    let waiting_confirmation = !requests_only
+        && observation
+            .as_ref()
+            .is_some_and(|report| report.state != effective_state);
+    (
+        label.category.to_string(),
+        PermissionRow {
+            id,
+            name: label.name.to_string(),
+            description: label.description.to_string(),
+            classification: label.classification.to_string(),
+            global_state,
+            device_state,
+            named_state: named_state.to_string(),
+            requests_only,
+            effective_label: policy_label(&effective_state).to_string(),
+            effective_source,
+            waiting_confirmation,
+            observation,
+        },
+    )
 }
 
 fn declared_permissions(app: &TrackedApp) -> Vec<String> {
@@ -211,14 +391,82 @@ pub async fn show_device_permissions(
     .unwrap_or_default()
     .into_iter()
     .collect();
-    let named_defaults = RUNTIME_PERMISSIONS
+    let saved = match sqlx::query_as::<_, (i64, String, String, String)>(
+        "SELECT id, name, default_state, rules FROM permission_profiles ORDER BY name",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(saved) => saved,
+        Err(e) => return profile_error(e),
+    };
+    let mut profiles = Vec::new();
+    for (id, name, default_state, json) in saved {
+        let rules = match serde_json::from_str::<HashMap<String, String>>(&json) {
+            Ok(rules) => rules,
+            Err(e) => return profile_error(sqlx::Error::Decode(Box::new(e))),
+        };
+        let mut rules: Vec<_> = rules
+            .iter()
+            .map(|(id, state)| (lookup(id).name, policy_label(state)))
+            .collect();
+        rules.sort();
+        profiles.push(PermissionProfile {
+            id,
+            name,
+            rules,
+            request_policy: if default_state == DEFAULT {
+                "Ask normally"
+            } else {
+                policy_label(&default_state)
+            },
+        });
+    }
+    let named_categories = category_rows(
+        RUNTIME_PERMISSIONS
+            .iter()
+            .map(|permission| {
+                let state = named
+                    .get(*permission)
+                    .cloned()
+                    .unwrap_or_else(|| INHERIT.to_string());
+                permission_row(
+                    (*permission).to_string(),
+                    INHERIT.to_string(),
+                    INHERIT.to_string(),
+                    &state,
+                    &default_state,
+                    None,
+                )
+            })
+            .collect(),
+    );
+
+    let result: Option<(String, String)> = sqlx::query_as(
+        "SELECT results_json, reported_at FROM device_permission_results WHERE device_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    let (results, results_reported_at) = result
+        .map(|(json, reported_at)| (result_lines(&json, &reported_at), Some(reported_at)))
+        .unwrap_or_default();
+    let observations: HashMap<(String, String), Observation> = results
         .iter()
-        .map(|permission| PermissionChoice {
-            permission: (*permission).to_string(),
-            state: named
-                .get(*permission)
-                .cloned()
-                .unwrap_or_else(|| INHERIT.to_string()),
+        .filter(|result| !result.hardware_global)
+        .map(|result| {
+            (
+                (result.package_name.clone(), result.permission.clone()),
+                Observation {
+                    outcome: result.outcome.clone(),
+                    state: result.raw_state.clone(),
+                    state_label: result.requested_state.clone(),
+                    detail: result.detail.clone(),
+                    reported_at: result.reported_at.clone(),
+                },
+            )
         })
         .collect();
 
@@ -249,41 +497,45 @@ pub async fn show_device_permissions(
     let apps = apps
         .into_iter()
         .map(|app| {
-            let permissions = declared_permissions(&app)
+            let rows: Vec<_> = declared_permissions(&app)
                 .into_iter()
-                .map(|permission| AppPermission {
-                    runtime_supported: runtime_permission(&permission),
-                    information_label: informational_label(&permission),
-                    global_state: global
+                .map(|permission| {
+                    let global_state = global
                         .get(&(app.id, permission.clone()))
                         .cloned()
-                        .unwrap_or_else(|| INHERIT.to_string()),
-                    device_state: per_device
+                        .unwrap_or_else(|| INHERIT.to_string());
+                    let device_state = per_device
                         .get(&(app.id, permission.clone()))
                         .cloned()
-                        .unwrap_or_else(|| INHERIT.to_string()),
-                    permission,
+                        .unwrap_or_else(|| INHERIT.to_string());
+                    let named_state = named
+                        .get(&permission)
+                        .map(String::as_str)
+                        .unwrap_or(INHERIT);
+                    permission_row(
+                        permission.clone(),
+                        global_state,
+                        device_state,
+                        named_state,
+                        &default_state,
+                        observations
+                            .get(&(app.package_name.clone(), permission))
+                            .cloned(),
+                    )
                 })
                 .collect();
+            let (manageable, informational): (Vec<_>, Vec<_>) = rows
+                .into_iter()
+                .partition(|(_, row)| runtime_permission(&row.id));
             DeviceAppPermissions {
                 id: app.id,
                 name: app.name,
-                permissions,
+                manageable_categories: category_rows(manageable),
+                informational_categories: category_rows(informational),
             }
         })
         .collect();
 
-    let result: Option<(String, String)> = sqlx::query_as(
-        "SELECT results_json, reported_at FROM device_permission_results WHERE device_id = ?",
-    )
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-    let (results, results_reported_at) = result
-        .map(|(json, reported_at)| (result_lines(&json), Some(reported_at)))
-        .unwrap_or_default();
     // The device API caps a snapshot at 200 entries and signals truncation to
     // the caller. The persisted snapshot has no separate marker, so exactly
     // 200 entries are honestly labelled as potentially incomplete.
@@ -296,7 +548,8 @@ pub async fn show_device_permissions(
             default_state,
             camera_disabled,
             microphone_disabled,
-            named_defaults,
+            named_categories,
+            profiles,
             apps,
             results,
             results_reported_at,
@@ -510,24 +763,47 @@ pub async fn show_tracked_app_permissions(
     .unwrap_or_default()
     .into_iter()
     .collect();
-    let permissions = declared_permissions(&app)
+    let rows: Vec<_> = declared_permissions(&app)
         .into_iter()
-        .map(|permission| AppPermission {
-            runtime_supported: runtime_permission(&permission),
-            information_label: informational_label(&permission),
-            global_state: overrides
+        .map(|permission| {
+            let global_state = overrides
                 .get(&permission)
                 .cloned()
-                .unwrap_or_else(|| INHERIT.to_string()),
-            device_state: INHERIT.to_string(),
-            permission,
+                .unwrap_or_else(|| INHERIT.to_string());
+            permission_row(
+                permission,
+                global_state,
+                INHERIT.to_string(),
+                INHERIT,
+                DEFAULT,
+                None,
+            )
         })
         .collect();
+    let (manageable, informational): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|(_, row)| runtime_permission(&row.id));
+    let devices = match sqlx::query_as::<_, Device>("SELECT * FROM devices ORDER BY name")
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(devices) => devices,
+        Err(error) => {
+            tracing::error!("loading devices for catalog permission app {id}: {error}");
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load devices",
+            )
+                .into_response();
+        }
+    };
     Html(
         TrackedAppPermissionsTemplate {
             title: format!("Permissions · {}", app.name),
             app,
-            permissions,
+            manageable_categories: category_rows(manageable),
+            informational_categories: category_rows(informational),
+            devices,
         }
         .render()
         .unwrap(),
@@ -598,9 +874,10 @@ pub async fn save_tracked_app_override(
             .into_response();
     }
     let device_ids = match sqlx::query_scalar::<_, i64>(
-        "SELECT device_id FROM device_tracked_apps WHERE tracked_app_id = ?",
+        // A package can already be installed without being assigned through the catalog.
+        // The global permission policy also applies to those phones.
+        "SELECT id FROM devices",
     )
-    .bind(id)
     .fetch_all(&state.db)
     .await
     {
@@ -620,13 +897,18 @@ pub async fn save_tracked_app_override(
     Redirect::to(&format!("/apps/tracked/{id}/permissions")).into_response()
 }
 
-fn result_lines(json: &str) -> Vec<ResultLine> {
+fn result_lines(json: &str, reported_at: &str) -> Vec<ResultLine> {
     let Ok(reports) = serde_json::from_str::<Vec<PermissionResultReport>>(json) else {
         return vec![ResultLine {
-            subject: "Device report".to_string(),
-            desired_state: "Unknown".to_string(),
+            heading: "Permission report".to_string(),
+            technical_subject: "Unreadable report".to_string(),
+            package_name: String::new(),
+            permission: String::new(),
+            requested_state: "Unknown".to_string(),
+            raw_state: "unknown".to_string(),
             outcome: "Unsupported report".to_string(),
             detail: "The device sent an unreadable permission result.".to_string(),
+            reported_at: reported_at.to_string(),
             refused: false,
             pending: true,
             hardware_global: false,
@@ -636,17 +918,191 @@ fn result_lines(json: &str) -> Vec<ResultLine> {
         .into_iter()
         .map(|report| {
             let outcome_lower = report.outcome.to_ascii_lowercase();
+            let label = lookup(&report.permission);
+            let hardware_global = report.package_name == "*";
             ResultLine {
-                subject: format!("{} · {}", report.package_name, report.permission),
-                desired_state: report.state,
-                outcome: report.outcome,
+                heading: if hardware_global && report.permission == "*" {
+                    "New permission requests".to_string()
+                } else if hardware_global {
+                    label.name
+                } else {
+                    format!("{} · {}", label.name, report.package_name)
+                },
+                technical_subject: format!("{} · {}", report.package_name, report.permission),
+                package_name: report.package_name.clone(),
+                permission: report.permission,
+                requested_state: policy_label(&report.state).to_string(),
+                raw_state: report.state,
+                outcome: outcome_label(&report.outcome),
                 detail: report.detail.unwrap_or_default(),
-                refused: outcome_lower.contains("refus")
+                reported_at: reported_at.to_string(),
+                refused: outcome_lower == "failed"
+                    || outcome_lower.contains("refus")
                     || outcome_lower.contains("denied")
                     || outcome_lower.contains("error"),
                 pending: outcome_lower.contains("pending") || outcome_lower.contains("unsupported"),
-                hardware_global: report.package_name == "*",
+                hardware_global,
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn profile_copies_defaults_between_devices_without_copying_hardware_locks() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::raw_sql("INSERT INTO devices(id,name) VALUES (101,'Source'),(102,'Target');
+            INSERT INTO device_permission_settings VALUES (101,'denied',0,1),(102,'granted',1,0);
+            INSERT INTO device_permission_defaults VALUES (101,'android.permission.CAMERA','default'),(102,'android.permission.RECORD_AUDIO','denied');")
+            .execute(&db).await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            trusted_proxies: vec![],
+            shutdown: tokio::sync::watch::channel(false).0,
+            dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
+            command_notify: tokio::sync::broadcast::channel(1).0,
+        };
+        let response = save_profile(
+            State(state),
+            Path(101),
+            Form(ProfileName {
+                name: "School".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::SEE_OTHER);
+        assert!(!copy_profile(&db, 102, 999).await.unwrap());
+        assert!(copy_profile(&db, 102, 1).await.unwrap());
+        let settings: (String,bool,bool) = sqlx::query_as("SELECT default_state,camera_disabled,microphone_disabled FROM device_permission_settings WHERE device_id=102").fetch_one(&db).await.unwrap();
+        assert_eq!(settings, ("denied".into(), true, false));
+        let rules: Vec<(String, String)> = sqlx::query_as(
+            "SELECT permission,state FROM device_permission_defaults WHERE device_id=102",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            rules,
+            vec![("android.permission.CAMERA".into(), "default".into())]
+        );
+    }
+
+    #[test]
+    fn device_settings_post_body_parses_checked_and_unchecked_boxes() {
+        let checked: DeviceSettingsForm = serde_urlencoded::from_str(
+            "default_state=denied&camera_disabled=true&microphone_disabled=true",
+        )
+        .unwrap();
+        assert_eq!(checked.default_state, "denied");
+        assert!(checked.camera_disabled);
+        assert!(checked.microphone_disabled);
+
+        let unchecked: DeviceSettingsForm =
+            serde_urlencoded::from_str("default_state=default").unwrap();
+        assert!(!unchecked.camera_disabled);
+        assert!(!unchecked.microphone_disabled);
+    }
+
+    #[test]
+    fn device_template_renders_resolved_policy_and_stale_report_separately() {
+        let html = DevicePermissionsTemplate {
+            title: "Permissions · Sam’s phone".into(),
+            device: Device {
+                id: 7,
+                name: "Sam’s phone".into(),
+                enrollment_code: None,
+                enrollment_code_expires_at: None,
+                token_hash: None,
+                enrolled_at: Some("2026-11-01".into()),
+                last_seen_at: Some("2026-11-02".into()),
+            },
+            default_state: DEFAULT.into(),
+            camera_disabled: false,
+            microphone_disabled: false,
+            profiles: vec![],
+            named_categories: vec![PermissionCategory {
+                name: "Camera and microphone".into(),
+                permissions: vec![PermissionRow {
+                    id: "android.permission.CAMERA".into(),
+                    name: "Camera".into(),
+                    description: "Take photos and video.".into(),
+                    classification: "Runtime".into(),
+                    global_state: INHERIT.into(),
+                    device_state: INHERIT.into(),
+                    named_state: INHERIT.into(),
+                    requests_only: true,
+                    effective_label: "Let Android decide".into(),
+                    effective_source: "Device runtime default".into(),
+                    observation: None,
+                    waiting_confirmation: false,
+                }],
+            }],
+            apps: vec![DeviceAppPermissions {
+                id: 2,
+                name: "Camera app".into(),
+                manageable_categories: vec![PermissionCategory {
+                    name: "Camera and microphone".into(),
+                    permissions: vec![PermissionRow {
+                        id: "android.permission.CAMERA".into(),
+                        name: "Camera".into(),
+                        description: "Take photos and video.".into(),
+                        classification: "Runtime".into(),
+                        global_state: DENIED.into(),
+                        device_state: INHERIT.into(),
+                        named_state: INHERIT.into(),
+                        requests_only: false,
+                        effective_label: "Block".into(),
+                        effective_source: "Catalog app rule".into(),
+                        observation: None,
+                        waiting_confirmation: false,
+                    }],
+                }],
+                informational_categories: vec![PermissionCategory {
+                    name: "Other".into(),
+                    permissions: vec![PermissionRow {
+                        id: "android.permission.INTERNET".into(),
+                        name: "Internet access".into(),
+                        description: "Access the internet.".into(),
+                        classification: "Normal".into(),
+                        global_state: INHERIT.into(),
+                        device_state: INHERIT.into(),
+                        named_state: INHERIT.into(),
+                        requests_only: true,
+                        effective_label: "Let Android decide".into(),
+                        effective_source: "Device runtime default".into(),
+                        observation: None,
+                        waiting_confirmation: false,
+                    }],
+                }],
+            }],
+            results: vec![ResultLine {
+                heading: "Camera · com.example.camera".into(),
+                technical_subject: "com.example.camera · android.permission.CAMERA".into(),
+                package_name: "com.example.camera".into(),
+                permission: "android.permission.CAMERA".into(),
+                requested_state: "Allow".into(),
+                raw_state: GRANTED.into(),
+                outcome: "Applied".into(),
+                detail: String::new(),
+                reported_at: "2026-11-01 10:00:00".into(),
+                refused: false,
+                pending: false,
+                hardware_global: false,
+            }],
+            results_reported_at: Some("2026-11-01 10:00:00".into()),
+            results_may_be_truncated: false,
+        }
+        .render()
+        .unwrap();
+
+        assert!(html.contains("Effective: <strong>Block</strong> · Catalog app rule"));
+        assert!(html.contains("Snapshot reported 2026-11-01 10:00:00"));
+        assert!(html.contains("may describe an earlier policy"));
+        assert!(html.contains("Other permissions declared by Camera app"));
+        assert!(html.contains("Use device runtime default"));
+    }
 }

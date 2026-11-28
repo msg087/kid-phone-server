@@ -174,6 +174,7 @@ pub async fn verify_2fa_form(session: Session) -> impl IntoResponse {
 
 #[derive(Deserialize)]
 pub struct Verify2faForm {
+    #[serde(alias = "totp")]
     code: String,
 }
 
@@ -401,6 +402,7 @@ pub async fn setup_2fa_form(
 
 #[derive(Deserialize)]
 pub struct Setup2faForm {
+    #[serde(alias = "totp")]
     code: String,
 }
 

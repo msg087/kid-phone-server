@@ -1,10 +1,12 @@
 pub mod admin;
 pub mod app_groups;
+pub mod app_requests;
 pub mod auth;
 pub mod backups;
 pub mod browser_history;
 pub mod device_api;
 pub mod devices;
+pub mod discover;
 pub mod dns_filter;
 pub mod google_play;
 pub mod journal;

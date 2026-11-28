@@ -3,30 +3,52 @@
 <head>{% include "partials/head.html" %}</head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container">
+<main class="container permissions-page">
     <div class="page-header">
         <h1>{{ app.name }} permissions</h1>
         <a href="/apps/tracked/{{ app.id }}" class="button-small button-secondary">Back to app</a>
     </div>
     <div class="card">
-        <p class="subtitle">These are catalog-wide defaults for every device that uses this app. A device-specific exception can override them. “Android default” releases this policy’s lock; it does not reset a permission Android previously granted. Only permissions found in the current published APK are listed.</p>
-        {% if permissions.is_empty() %}<p class="subtitle">No published APK metadata is available yet.</p>{% endif %}
-        {% for permission in permissions %}
-        {% if permission.runtime_supported %}
-        <form method="post" action="/apps/tracked/{{ app.id }}/permissions" class="inline-controls">
-            <input type="hidden" name="permission" value="{{ permission.permission }}">
-            <label>{{ permission.permission }}</label>
-            <select name="state" onchange="this.form.submit()">
-                <option value="inherit"{% if permission.global_state == "inherit" %} selected{% endif %}>Inherit device default</option>
-                <option value="default"{% if permission.global_state == "default" %} selected{% endif %}>Android default</option>
-                <option value="granted"{% if permission.global_state == "granted" %} selected{% endif %}>Grant</option>
-                <option value="denied"{% if permission.global_state == "denied" %} selected{% endif %}>Deny</option>
+        <p class="subtitle">Set rules for this app across devices. Choose “Inherit” to use each device’s defaults. A parent can also set an exception on an individual device. “Let Android decide” removes the permission lock without taking away access the app already has.</p>
+        <p class="subtitle">See this app’s resolved policy on a device:</p>
+        {% for device in devices %}<a href="/devices/{{ device.id }}/permissions" class="button-small button-secondary">{{ device.name }}</a> {% endfor %}
+        {% if manageable_categories.is_empty() %}<p class="subtitle">No manageable runtime permissions are in this app’s current published APK.</p>{% endif %}
+        {% for category in manageable_categories %}
+        <h2>{{ category.name }}</h2>
+        {% for permission in category.permissions %}
+        <form method="post" action="/apps/tracked/{{ app.id }}/permissions" class="permission-row">
+            <input type="hidden" name="permission" value="{{ permission.id }}">
+            <div>
+                <strong>{{ permission.name }}</strong>
+                <p class="subtitle">{{ permission.description }}</p>
+                <p class="permission-effective">Catalog rule: <strong>{% if permission.global_state == "granted" %}Allow{% else if permission.global_state == "denied" %}Block{% else if permission.global_state == "default" %}Let Android decide{% else %}Inherit each device’s policy{% endif %}</strong></p>
+                <details><summary>Technical details</summary><code>{{ permission.id }}</code></details>
+            </div>
+            <select name="state" onchange="this.form.submit()" aria-label="{{ permission.name }} catalog rule">
+                <option value="inherit"{% if permission.global_state == "inherit" %} selected{% endif %}>Inherit each device’s policy</option>
+                <option value="default"{% if permission.global_state == "default" %} selected{% endif %}>Let Android decide</option>
+                <option value="granted"{% if permission.global_state == "granted" %} selected{% endif %}>Allow</option>
+                <option value="denied"{% if permission.global_state == "denied" %} selected{% endif %}>Block</option>
             </select>
         </form>
-        {% else %}
-        <p class="subtitle">{{ permission.permission }} — {{ permission.information_label }}</p>
-        {% endif %}
         {% endfor %}
+        {% endfor %}
+        {% if !informational_categories.is_empty() %}
+        <details class="permission-details">
+            <summary>Other permissions declared by this app</summary>
+            <p class="subtitle">Shown for reference only; this page does not guess whether Android can manage them.</p>
+            {% for category in informational_categories %}
+            <h3>{{ category.name }}</h3>
+            {% for permission in category.permissions %}
+            <div class="permission-info">
+                <strong>{{ permission.name }}</strong> <span class="subtitle">({{ permission.classification }})</span>
+                <p class="subtitle">{{ permission.description }}</p>
+                <details><summary>Technical ID</summary><code>{{ permission.id }}</code></details>
+            </div>
+            {% endfor %}
+            {% endfor %}
+        </details>
+        {% endif %}
     </div>
 </main>
 </body>

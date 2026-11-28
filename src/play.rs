@@ -238,6 +238,71 @@ pub struct PlayApp {
     pub download_size: Option<i64>,
 }
 
+/// Search cards often omit version and download metadata. Fetch full details
+/// for the selected package before accepting a request, not for every card.
+pub struct SearchApp {
+    pub package_name: String,
+    pub title: String,
+    pub developer: String,
+}
+
+pub async fn search(state: &AppState, query: &str) -> Result<Vec<SearchApp>, String> {
+    static SEARCH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+    let slot = SEARCH_SLOTS
+        .try_acquire()
+        .map_err(|_| "Play search is busy. Try again shortly.")?;
+    let api = session(state).await?;
+    let query = query.to_owned();
+    run_gpapi(move || async move {
+        let _slot = slot;
+        let items = api
+            .search_apps(&query)
+            .await
+            .map_err(|_| "Google Play search is unavailable.".to_owned())?;
+        Ok(search_cards(items))
+    })
+    .await
+}
+
+fn search_cards(mut items: Vec<googleplay_protobuf::Item>) -> Vec<SearchApp> {
+    let mut cards = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    items.reverse();
+    while let Some(item) = items.pop() {
+        items.extend(item.sub_item.into_iter().rev());
+        let app = item.details.and_then(|details| details.app_details);
+        if app.is_none() && item.r#type != Some(1) {
+            continue;
+        }
+        let Some(package_name) = app
+            .as_ref()
+            .and_then(|a| a.package_name.as_ref())
+            .or(item.id.as_ref())
+            .and_then(|id| parse_package(id))
+        else {
+            continue;
+        };
+        if !seen.insert(package_name.clone()) {
+            continue;
+        }
+        cards.push(SearchApp {
+            title: item
+                .title
+                .or_else(|| app.as_ref().and_then(|a| a.title.clone()))
+                .unwrap_or_else(|| package_name.clone()),
+            developer: item
+                .creator
+                .or_else(|| app.and_then(|a| a.developer_name))
+                .unwrap_or_default(),
+            package_name,
+        });
+        if cards.len() == 30 {
+            break;
+        }
+    }
+    cards
+}
+
 async fn details_once(
     state: &AppState,
     package_name: &str,
@@ -406,6 +471,36 @@ pub fn parse_package(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::parse_package;
+
+    #[test]
+    fn search_returns_unique_apps_from_nested_shelves_in_play_order() {
+        use googleplay_protobuf::Item;
+        let card = |id: &str, kind: i32| Item {
+            id: Some(id.into()),
+            r#type: Some(kind),
+            title: Some("A title".into()),
+            creator: Some("A publisher".into()),
+            ..Default::default()
+        };
+        let cards = super::search_cards(vec![Item {
+            sub_item: vec![
+                card("com.example.draw", 1),
+                card("book.example", 5),
+                card("com.example.draw", 1),
+                card("invalid", 1),
+                card("org.example.art", 1),
+            ],
+            ..Default::default()
+        }]);
+        assert_eq!(
+            cards
+                .iter()
+                .map(|c| c.package_name.as_str())
+                .collect::<Vec<_>>(),
+            ["com.example.draw", "org.example.art"]
+        );
+        assert_eq!(cards[0].developer, "A publisher");
+    }
 
     #[test]
     fn parses_links_and_package_names() {

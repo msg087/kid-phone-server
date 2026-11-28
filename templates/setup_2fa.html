@@ -20,8 +20,7 @@
         <div class="secret-key">{{ secret_base32 }}</div>
 
         <form method="post" action="/auth/setup-2fa">
-            <label for="code">6-digit code</label>
-            <input type="text" id="code" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required autofocus>
+            {% include "partials/totp_field.html" %}
 
             <button type="submit">Verify and enable</button>
         </form>

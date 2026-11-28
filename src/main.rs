@@ -5,6 +5,7 @@ mod disk;
 mod dns_engine;
 mod handlers;
 mod models;
+mod permission_labels;
 mod permissions;
 mod play;
 mod security;
@@ -51,7 +52,13 @@ fn container_deployment() -> bool {
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("error,provisioning_events=info")
+            }),
+        )
+        .init();
     tracing::info!("Kids Device MDM {APP_VERSION} starting");
 
     // Rustls 0.23+ requires an explicit process-wide default crypto provider
@@ -196,6 +203,18 @@ async fn main() {
         .route(
             "/devices/{id}/permissions",
             get(handlers::permissions::show_device_permissions),
+        )
+        .route(
+            "/devices/{id}/permissions/profiles",
+            post(handlers::permissions::save_profile),
+        )
+        .route(
+            "/devices/{id}/permissions/profiles/{profile}/apply",
+            post(handlers::permissions::apply_profile),
+        )
+        .route(
+            "/devices/{id}/permissions/profiles/{profile}/delete",
+            post(handlers::permissions::delete_profile),
         )
         .route(
             "/devices/{id}/permissions/settings",
@@ -390,6 +409,8 @@ async fn main() {
             "/settings/google-play/sign-out",
             post(handlers::google_play::sign_out),
         )
+        .route("/apps/requests", get(handlers::app_requests::inbox))
+        .route("/apps/requests/{id}", post(handlers::app_requests::decide))
         .route(
             "/apps/play/new",
             get(handlers::google_play::add_form).post(handlers::google_play::add_app),
@@ -454,6 +475,10 @@ async fn main() {
         Router::new().route("/api/devices/enroll", post(handlers::device_api::enroll));
 
     let device_authed_routes = Router::new()
+        .route(
+            "/api/devices/discover",
+            get(handlers::discover::search).post(handlers::discover::select),
+        )
         .route("/api/devices/policy", get(handlers::device_api::policy))
         .route("/api/devices/status", post(handlers::device_api::status))
         .route(
