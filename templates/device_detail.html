@@ -126,12 +126,18 @@
     </div>
 
     <div class="card">
-        <h2>Apps</h2>
-        <p class="subtitle">Children can install published family catalog apps themselves. Check an app to allow it and install it now. Uncheck it to remove it and block self-install on this phone (preinstalled apps stay on the phone). Each change saves immediately.</p>
+        <h2 id="apps">Apps</h2>
+        <p class="subtitle">Choose the apps you want, then apply your changes together. Removing an installed app requests an uninstall and blocks self-install. Preinstalled apps stay on the phone; removing access blocks their use instead.</p>
         {% if apps.is_empty() %}
         <p class="subtitle">Nothing to show yet - the phone hasn't reported its installed apps, and nothing's been added to the <a href="/apps">Apps</a> catalog either.</p>
         {% else %}
-        <div class="app-checkbox-list" data-install-status-url="/devices/{{ device.id }}/install-status">
+        <div class="app-batch-toolbar" id="app-changes">
+            <label>Find an app <input type="search" data-app-search placeholder="Name or package"></label>
+            <button type="button" data-app-apply disabled>Apply changes</button>
+            <button type="button" data-app-discard disabled>Discard</button>
+            <span role="status" data-app-message></span>
+        </div>
+        <div class="app-checkbox-list" data-app-apply-url="/devices/{{ device.id }}/apps/apply" data-install-status-url="/devices/{{ device.id }}/install-status">
             {% for app in apps %}
             {% if app.is_launcher %}
             <label class="checkbox-row">
@@ -140,23 +146,26 @@
                 <span class="app-status">{{ app.status_label }}</span>
             </label>
             {% else %}
-            <form method="post" action="/devices/{{ device.id }}/apps/toggle">
+            <form method="post" action="/devices/{{ device.id }}/apps/toggle" data-app-row data-preinstalled="{{ app.preinstalled }}" data-on-phone="{{ app.is_update }}" data-blocked="{{ app.catalog_blocked }}">
                 <input type="hidden" name="package_name" value="{{ app.package_name }}">
                 {% if let Some(tracked_app_id) = app.tracked_app_id %}
                 <input type="hidden" name="tracked_app_id" value="{{ tracked_app_id }}">
                 {% endif %}
                 <label class="checkbox-row">
-                    <input type="checkbox" name="selected" {% if app.checked %}checked{% endif %} onchange="this.form.submit()">
-                    {{ app.label }}
-                    {% if app.catalog_blocked %}<strong>Blocked on this phone</strong>{% endif %}
+                    <input type="checkbox" name="selected" {% if app.checked %}checked{% endif %}>
+                    <span data-app-name>{{ app.label }}</span>
+                    <strong data-block-label {% if !app.catalog_blocked %}hidden{% endif %}>Blocked on this phone</strong>
                     <span class="app-status" data-installing="{{ app.is_installing }}" data-failed="{{ app.install_failed }}" data-awaiting="{{ app.awaiting_install }}" data-update="{{ app.is_update }}"{% if let Some(tid) = app.tracked_app_id %} data-tracked-app-id="{{ tid }}"{% endif %}>{{ app.status_label }}</span>
                     {% if app.show_no_release_hint %} <span class="subtitle">(no release yet - won't install until one's added)</span>{% endif %}
                 </label>
-                {% if !app.checked && !app.catalog_blocked && app.tracked_app_id.is_some() && !app.package_name.is_empty() %}
-                <button type="submit" class="button-small button-secondary">Block on this phone</button>
+                {% if !app.package_name.is_empty() %}
+                <button type="button" data-app-remove class="button-small button-secondary" {% if app.checked || app.catalog_blocked %}hidden{% endif %}>{% if app.preinstalled %}Block on this phone{% else if app.is_update %}Uninstall and block{% else %}Block on this phone{% endif %}</button>
+                {% if app.is_update || app.tracked_app_id.is_some() %}<a href="/devices/{{ device.id }}/permissions#package-{{ app.package_name }}" class="button-small button-secondary">Permissions</a>{% endif %}
                 {% endif %}
+                <strong data-app-preview></strong>
+                <noscript><button type="submit">Apply this app</button></noscript>
                 {% if !app.failure_text.is_empty() %}
-                <p class="subtitle" style="margin:-8px 0 12px 28px; color:var(--color-danger);">Why: {{ app.failure_text }}</p>
+                <p data-failure-detail class="subtitle" style="margin:-8px 0 12px 28px; color:var(--color-danger);">Why: {{ app.failure_text }}</p>
                 {% endif %}
             </form>
             {% endif %}

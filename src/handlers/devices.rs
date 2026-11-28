@@ -148,6 +148,7 @@ pub async fn regenerate_code(
 /// for yet - it can never be matched against a real installed app by name, so it always shows as
 /// `NotInstalled` until an admin adds one (see `tracked_apps.rs`).
 struct UnifiedAppRow {
+    preinstalled: bool,
     catalog_blocked: bool,
     package_name: String,
     label: String,
@@ -414,11 +415,17 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
         .into_iter()
         .collect();
 
-    let installed: Vec<InstalledApp> = latest_status
-        .as_ref()
-        .and_then(|s| s.installed_apps_json.as_deref())
-        .and_then(|j| serde_json::from_str(j).ok())
-        .unwrap_or_default();
+    let installed = match super::permissions::installed_inventory(&state, id).await {
+        Ok(apps) => apps,
+        Err(e) => {
+            tracing::error!("reading app inventory for device {id}: {e}");
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load device apps",
+            )
+                .into_response();
+        }
+    };
 
     let catalog_blocks: std::collections::HashSet<String> =
         sqlx::query_scalar("SELECT package_name FROM device_catalog_blocks WHERE device_id = ?")
@@ -489,6 +496,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             .filter(|(percent, failed, _, _)| !failed && *percent < 100);
         let checked = allowed.contains(&app.package_name);
         apps.push(UnifiedAppRow {
+            preinstalled: app.preinstalled,
             status_label: match updating {
                 Some((percent, _, _, source)) => format!("Updating {percent}%{source}"),
                 // On the phone but not set up for this user - see InstalledApp::installed.
@@ -501,6 +509,9 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
                     && launcher_version_code >= PLAY_STORE_PAUSE_LAUNCHER_VERSION_CODE =>
                 {
                     "Paused - works in the background".to_string()
+                }
+                None if !app.preinstalled && catalog_blocks.contains(&app.package_name) => {
+                    "Removal requested · still reported installed".to_string()
                 }
                 None if app.preinstalled => "Preinstalled".to_string(),
                 None => "Installed".to_string(),
@@ -556,6 +567,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             _ => String::new(),
         };
         apps.push(UnifiedAppRow {
+            preinstalled: false,
             status_label,
             catalog_blocked: catalog_blocks.contains(&t.package_name),
             is_installing,
@@ -572,6 +584,28 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
         });
     }
 
+    // Keep an uninstall reversible even if the last inventory no longer lists the package.
+    for package in &catalog_blocks {
+        if apps.iter().any(|app| &app.package_name == package) {
+            continue;
+        }
+        apps.push(UnifiedAppRow {
+            preinstalled: false,
+            status_label: "Not reported installed · no catalog installer".into(),
+            catalog_blocked: true,
+            is_installing: false,
+            install_failed: false,
+            failure_text: String::new(),
+            is_update: false,
+            awaiting_install: false,
+            checked: false,
+            tracked_app_id: None,
+            show_no_release_hint: false,
+            package_name: package.clone(),
+            label: package.clone(),
+            is_launcher: false,
+        });
+    }
     apps.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
 
     // The launcher's own row is pinned first rather than sorted alphabetically with everything
@@ -582,6 +616,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
         apps.insert(
             0,
             UnifiedAppRow {
+                preinstalled: false,
                 catalog_blocked: false,
                 status_label: "Installed".to_string(),
                 is_update: true,
@@ -705,27 +740,92 @@ pub async fn toggle_app(
         .to_string();
     let tracked_app_id: Option<i64> = form.get("tracked_app_id").and_then(|s| s.parse().ok());
 
-    if let Err(e) = save_app_selection(&state.db, id, checked, tracked_app_id, &package_name).await
-    {
-        tracing::error!("saving app selection on device {id}: {e}");
-        return (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not save the app selection",
-        )
-            .into_response();
+    let result = apply_apps(
+        State(state),
+        Path(id),
+        axum::Json(vec![AppChange {
+            checked,
+            tracked_app_id,
+            package_name,
+        }]),
+    )
+    .await;
+    if !result.status().is_success() {
+        return result;
     }
-    let _ = state.command_notify.send(id);
     Redirect::to(&format!("/devices/{id}")).into_response()
 }
 
+#[derive(Deserialize)]
+pub struct AppChange {
+    checked: bool,
+    tracked_app_id: Option<i64>,
+    package_name: String,
+}
+
+pub async fn apply_apps(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    axum::Json(changes): axum::Json<Vec<AppChange>>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    if changes.is_empty() || changes.len() > 2048 {
+        return (StatusCode::BAD_REQUEST, "Invalid number of app changes").into_response();
+    }
+    let result: Result<_, sqlx::Error> = async {
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let json: Option<String> = sqlx::query_scalar(
+            "SELECT installed_apps_json FROM device_status WHERE device_id = ? AND installed_apps_json IS NOT NULL ORDER BY reported_at DESC, id DESC LIMIT 1"
+        ).bind(id).fetch_optional(&mut *tx).await?;
+        let installed: Vec<InstalledApp> = serde_json::from_str(json.as_deref().unwrap_or("[]")).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        for change in changes {
+            let pkg = change.package_name.as_str();
+            let phone_app = installed.iter().find(|a| a.package_name == pkg);
+            if let Some(tid) = change.tracked_app_id {
+                let track: Option<(String,bool)> = sqlx::query_as("SELECT package_name,is_launcher FROM tracked_apps WHERE id=?")
+                    .bind(tid).fetch_optional(&mut *tx).await?;
+                if track != Some((pkg.to_owned(),false)) {
+                    return Ok((StatusCode::CONFLICT,"The catalog entry changed; review your selections."));
+                }
+            } else if phone_app.is_none() && !(change.checked && sqlx::query_scalar::<_,bool>(
+                "SELECT EXISTS(SELECT 1 FROM device_catalog_blocks WHERE device_id=? AND package_name=?)"
+            ).bind(id).bind(pkg).fetch_one(&mut *tx).await?) {
+                return Ok((StatusCode::CONFLICT,"The app is no longer reported by the phone."));
+            }
+            if pkg == "com.kidslauncher.mdm" || (!pkg.is_empty() && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM tracked_apps WHERE is_launcher AND package_name=?)").bind(pkg).fetch_one(&mut *tx).await?) {
+                return Ok((StatusCode::BAD_REQUEST,"The device launcher must remain installed."));
+            }
+            save_app_selection(&mut tx,id,change.checked,change.tracked_app_id,pkg,
+                phone_app.is_some_and(|a| a.installed && !a.preinstalled)).await?;
+        }
+        tx.commit().await?;
+        Ok((StatusCode::NO_CONTENT,""))
+    }.await;
+    match result {
+        Ok((StatusCode::NO_CONTENT, _)) => {
+            let _ = state.command_notify.send(id);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(failure) => failure.into_response(),
+        Err(e) => {
+            tracing::error!("app batch for device {id}: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "App changes were not applied",
+            )
+                .into_response()
+        }
+    }
+}
+
 async fn save_app_selection(
-    db: &sqlx::SqlitePool,
+    tx: &mut sqlx::SqliteConnection,
     id: i64,
     checked: bool,
     tracked_app_id: Option<i64>,
     package_name: &str,
+    uninstall: bool,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     if !package_name.is_empty() {
         if checked {
             sqlx::query(
@@ -749,9 +849,9 @@ async fn save_app_selection(
     }
     if checked {
         if let Some(tid) = tracked_app_id {
-            assign_tracked_app(&mut tx, id, tid, &package_name).await?;
+            assign_tracked_app(tx, id, tid, package_name).await?;
         } else if !package_name.is_empty() {
-            allow_package(&mut tx, id, &package_name).await?;
+            allow_package(tx, id, package_name).await?;
         }
     } else {
         if let Some(tid) = tracked_app_id {
@@ -766,9 +866,7 @@ async fn save_app_selection(
         if !package_name.is_empty() {
             sqlx::query("UPDATE device_policy SET allowlist_json = (SELECT json_group_array(value) FROM json_each(allowlist_json) WHERE value != ?), updated_at = datetime('now') WHERE device_id = ? AND EXISTS (SELECT 1 FROM json_each(allowlist_json) WHERE value = ?)")
                 .bind(&package_name).bind(id).bind(&package_name).execute(&mut *tx).await?;
-            let (installed, preinstalled) =
-                installed_app_status(&mut tx, id, &package_name).await?;
-            if installed && !preinstalled {
+            if uninstall {
                 sqlx::query(
                     "INSERT OR IGNORE INTO device_pending_uninstalls (device_id, package_name) \
                      VALUES (?, ?)",
@@ -781,36 +879,7 @@ async fn save_app_selection(
         }
     }
 
-    tx.commit().await
-}
-
-/// Whether the device's most recent status report lists this package as installed, and if so,
-/// whether it was reported as a preinstalled (`ApplicationInfo.FLAG_SYSTEM`) app - gates both
-/// whether [toggle_app] has anything to uninstall at all, and whether it should even try (a
-/// preinstalled app can only ever be suspended/hidden, never actually removed).
-async fn installed_app_status(
-    db: &mut sqlx::SqliteConnection,
-    device_id: i64,
-    package_name: &str,
-) -> Result<(bool, bool), sqlx::Error> {
-    let json: Option<String> = sqlx::query_scalar(
-        "SELECT installed_apps_json FROM device_status WHERE device_id = ? \
-         ORDER BY reported_at DESC LIMIT 1",
-    )
-    .bind(device_id)
-    .fetch_optional(db)
-    .await?
-    .flatten();
-    let installed: Vec<InstalledApp> = json
-        .as_deref()
-        .and_then(|j| serde_json::from_str(j).ok())
-        .unwrap_or_default();
-    Ok(
-        match installed.iter().find(|a| a.package_name == package_name) {
-            Some(a) => (true, a.preinstalled),
-            None => (false, false),
-        },
-    )
+    Ok(())
 }
 
 pub(crate) async fn assign_tracked_app(

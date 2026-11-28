@@ -77,16 +77,22 @@
 
     <div class="card">
         <h2>App exceptions on this device</h2>
+        <div class="app-batch-toolbar" data-permission-toolbar="/devices/{{ device.id }}/permissions/apps/apply">
+            <button type="button" disabled data-save>Apply permission changes</button>
+            <button type="button" disabled data-discard>Discard</button>
+            <span role="status"></span>
+        </div>
         <p class="subtitle">Each app shows which rule applies and what the phone last reported. The two can differ while the phone syncs or if Android refuses a change.</p>
         {% for app in apps %}
-        <section class="permission-app">
-            <h3>{{ app.name }}</h3>
-            {% if app.manageable_categories.is_empty() %}<p class="subtitle">No manageable runtime permissions in this app’s published APK.</p>{% endif %}
+        <section class="permission-app" id="package-{{ app.package }}">
+            <h3>{{ app.name }}{% if app.preinstalled %} · Preinstalled{% endif %}</h3>
+            {% if app.needs_inventory %}<p class="subtitle">This phone hasn’t reported the app’s permissions yet. Sync with launcher 0.59.2 or newer.</p>
+            {% else if app.manageable_categories.is_empty() %}<p class="subtitle">No supported runtime permissions reported for this app.</p>{% endif %}
             {% for category in app.manageable_categories %}
             <h4>{{ category.name }}</h4>
             {% for permission in category.permissions %}
             <form method="post" action="/devices/{{ device.id }}/permissions/app" class="permission-row">
-                <input type="hidden" name="tracked_app_id" value="{{ app.id }}">
+                <input type="hidden" name="package_name" value="{{ app.package }}">
                 <input type="hidden" name="permission" value="{{ permission.id }}">
                 <div>
                     <strong>{{ permission.name }}</strong>
@@ -101,12 +107,13 @@
                     {% endif %}
                     {% if permission.requests_only %}<p class="subtitle">This default applies when the app next asks. It does not tell us whether the app already has access.</p>{% endif %}
                 </div>
-                <select name="state" onchange="this.form.submit()" aria-label="{{ app.name }} {{ permission.name }} exception">
+                <select name="state" data-app-permission aria-label="{{ app.name }} {{ permission.name }} exception">
                     <option value="inherit"{% if permission.device_state == "inherit" %} selected{% endif %}>Inherit resolved policy</option>
                     <option value="default"{% if permission.device_state == "default" %} selected{% endif %}>Let Android decide</option>
                     <option value="granted"{% if permission.device_state == "granted" %} selected{% endif %}>Allow</option>
                     <option value="denied"{% if permission.device_state == "denied" %} selected{% endif %}>Block</option>
                 </select>
+                <noscript><button type="submit">Apply permission</button></noscript>
             </form>
             {% endfor %}
             {% endfor %}

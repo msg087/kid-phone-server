@@ -291,11 +291,8 @@ async fn permission_policy_for_device_transaction(
         .collect();
     let device: Vec<(String, String, PermissionState)> =
         sqlx::query_as::<_, (String, String, String)>(
-            "SELECT ta.package_name, dapo.permission, dapo.state \
-             FROM device_app_permission_overrides dapo \
-             JOIN tracked_apps ta ON ta.id = dapo.tracked_app_id \
-             WHERE dapo.device_id = ? AND ta.package_name <> '' \
-             ORDER BY ta.package_name ASC, dapo.permission ASC, ta.id ASC",
+            "SELECT package_name, permission, state FROM device_permission_rules \
+             WHERE device_id = ? ORDER BY priority, track_order",
         )
         .bind(device_id)
         .fetch_all(&mut **transaction)
@@ -560,26 +557,29 @@ pub async fn status(
     // asking the device to do. See migrations/0014_device_pending_uninstalls.sql's doc comment for
     // why this table exists instead of reusing the device_commands queue.
     if let Some(installed) = &report.installed_apps {
-        let installed_names: std::collections::HashSet<&str> =
-            installed.iter().map(|a| a.package_name.as_str()).collect();
-        let pending: Vec<String> = sqlx::query_scalar(
-            "SELECT package_name FROM device_pending_uninstalls WHERE device_id = ?",
-        )
-        .bind(device.id)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-        for package_name in pending {
-            if !installed_names.contains(package_name.as_str()) {
-                sqlx::query(
-                    "DELETE FROM device_pending_uninstalls WHERE device_id = ? AND package_name = ?",
-                )
-                .bind(device.id)
-                .bind(&package_name)
-                .execute(&state.db)
-                .await
-                .ok();
-            }
+        let removable: Vec<_> = installed
+            .iter()
+            .filter(|app| {
+                app.installed && !app.preinstalled && app.package_name != "com.kidslauncher.mdm"
+            })
+            .map(|app| &app.package_name)
+            .collect();
+        let removable = serde_json::to_string(&removable).expect("package names serialize");
+        let reconcile: Result<(), sqlx::Error> = async {
+            let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM device_pending_uninstalls WHERE device_id = ? AND package_name NOT IN (SELECT value FROM json_each(?))")
+                .bind(device.id).bind(&removable).execute(&mut *tx).await?;
+            // Also catch an install which was still in flight when its parent removed it.
+            sqlx::query("INSERT OR IGNORE INTO device_pending_uninstalls(device_id,package_name)
+                SELECT device_id,package_name FROM device_catalog_blocks WHERE device_id = ?
+                AND package_name IN (SELECT value FROM json_each(?))
+                AND NOT EXISTS (SELECT 1 FROM tracked_apps WHERE is_launcher AND package_name=device_catalog_blocks.package_name)")
+                .bind(device.id).bind(&removable).execute(&mut *tx).await?;
+            tx.commit().await
+        }.await;
+        if let Err(e) = reconcile {
+            tracing::error!("reconciling pending removals for {}: {e}", device.id);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
 

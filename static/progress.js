@@ -65,9 +65,46 @@ document.addEventListener("submit", (event) => {
     const url = list.dataset.installStatusUrl;
     const firstSeen = {};
     let tracked = {};
+    let refreshing = false;
+    let lastSnapshot = 0;
+
+    // Refresh only phone-reported labels. The user may have several unsaved
+    // selections, a search filter, or another device form open on this page.
+    async function refreshLabels() {
+        if (refreshing || list.inert || Date.now() - lastSnapshot < 12000) return;
+        refreshing = true;
+        lastSnapshot = Date.now();
+        try {
+            const response = await fetch(location.pathname, { redirect: "error", cache: "no-store" });
+            if (!response.ok || list.inert) return;
+            const page = new DOMParser().parseFromString(await response.text(), "text/html");
+            if (!page.querySelector("[data-app-apply-url]")) return;
+            const key = row => `${row.elements.tracked_app_id?.value || ""}:${row.elements.package_name.value}`;
+            const fresh = new Map(Array.from(page.querySelectorAll("[data-app-row]"), row => [key(row), row]));
+            list.querySelectorAll("[data-app-row]").forEach(row => {
+                const updated = fresh.get(key(row));
+                const label = row.querySelector(".app-status");
+                if (updated) {
+                    const next = updated.querySelector(".app-status");
+                    label.replaceWith(next.cloneNode(true));
+                    row.dataset.onPhone = updated.dataset.onPhone;
+                    row.dataset.preinstalled = updated.dataset.preinstalled;
+                    row.querySelector("[data-failure-detail]")?.remove();
+                    const failure = updated.querySelector("[data-failure-detail]");
+                    if (failure) row.append(failure.cloneNode(true));
+                } else if (row.dataset.blocked === "true" && row.dataset.onPhone === "true") {
+                    row.dataset.onPhone = "false";
+                    label.textContent = "No longer reported installed";
+                    row.elements.selected.disabled = true;
+                }
+            });
+        } finally {
+            refreshing = false;
+        }
+    }
 
     function shouldPoll() {
-        return list.querySelector("[data-awaiting=true], [data-installing=true]") !== null;
+        return list.querySelector("[data-awaiting=true], [data-installing=true], [data-blocked=true][data-on-phone=true][data-preinstalled=false]") !== null;
     }
 
     async function tick() {
@@ -111,7 +148,7 @@ document.addEventListener("submit", (event) => {
                 label.textContent = (update ? "Updating " : "Downloading ") + entry.percent + "%" +
                     (entry.source || "") + (left ? " · " + left : "");
             });
-            if (reload) location.reload();
+            if (reload || shouldPoll()) await refreshLabels();
         } catch (e) {
             // Server busy or offline for a moment - try again next tick.
         }

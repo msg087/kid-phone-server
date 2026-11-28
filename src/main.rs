@@ -225,6 +225,10 @@ async fn main() {
             post(handlers::permissions::save_named_default),
         )
         .route(
+            "/devices/{id}/permissions/apps/apply",
+            post(handlers::permissions::save_app_permission_batch),
+        )
+        .route(
             "/devices/{id}/permissions/app",
             post(handlers::permissions::save_device_app_override),
         )
@@ -340,6 +344,10 @@ async fn main() {
         .route(
             "/apps/tracked/{id}/delete",
             post(handlers::tracked_apps::delete_tracked_app),
+        )
+        .route(
+            "/devices/{id}/apps/apply",
+            post(handlers::devices::apply_apps),
         )
         .route(
             "/devices/{id}/apps/toggle",

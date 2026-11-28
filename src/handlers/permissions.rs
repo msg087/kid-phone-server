@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use crate::AppState;
-use crate::models::{Device, PermissionResultReport, TrackedApp};
+use crate::models::{Device, InstalledApp, PermissionResultReport, TrackedApp};
 use crate::permission_labels::{CATEGORIES, lookup};
 use crate::permissions::RUNTIME_PERMISSIONS;
 use askama::Template;
@@ -162,7 +162,9 @@ pub async fn delete_profile(
 }
 
 struct DeviceAppPermissions {
-    id: i64,
+    package: String,
+    needs_inventory: bool,
+    preinstalled: bool,
     name: String,
     manageable_categories: Vec<PermissionCategory>,
     informational_categories: Vec<PermissionCategory>,
@@ -225,7 +227,8 @@ pub struct PermissionStateForm {
 
 #[derive(Deserialize)]
 pub struct DeviceAppPermissionForm {
-    tracked_app_id: i64,
+    tracked_app_id: Option<i64>,
+    package_name: Option<String>,
     permission: String,
     state: String,
 }
@@ -345,6 +348,32 @@ async fn fetch_device(state: &AppState, id: i64) -> Result<Option<Device>, sqlx:
         .bind(id)
         .fetch_optional(&state.db)
         .await
+}
+
+pub(super) async fn installed_inventory(
+    state: &AppState,
+    id: i64,
+) -> Result<Vec<InstalledApp>, sqlx::Error> {
+    let json: Option<String> = sqlx::query_scalar(
+        "SELECT installed_apps_json FROM device_status WHERE device_id = ? AND installed_apps_json IS NOT NULL ORDER BY reported_at DESC, id DESC LIMIT 1"
+    ).bind(id).fetch_optional(&state.db).await?;
+    json.map(|text| serde_json::from_str(&text).map_err(|e| sqlx::Error::Decode(Box::new(e))))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn device_declarations(
+    catalog: Option<&TrackedApp>,
+    installed: Option<&InstalledApp>,
+) -> Vec<String> {
+    let mut permissions = catalog.map(declared_permissions).unwrap_or_default();
+    if let Some(actual) = installed.and_then(|app| app.runtime_permissions.as_ref()) {
+        permissions.retain(|p| !runtime_permission(p));
+        permissions.extend(actual.iter().cloned());
+    }
+    permissions.sort();
+    permissions.dedup();
+    permissions
 }
 
 fn nudge_device(state: &AppState, device_id: i64) {
@@ -483,29 +512,43 @@ pub async fn show_device_permissions(
     .into_iter()
     .map(|(app, permission, state)| ((app, permission), state))
     .collect();
-    let per_device: HashMap<(i64, String), String> = sqlx::query_as::<_, (i64, String, String)>(
-        "SELECT tracked_app_id, permission, state FROM device_app_permission_overrides \
-             WHERE device_id = ?",
-    )
-    .bind(id)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|(app, permission, state)| ((app, permission), state))
-    .collect();
-    let apps = apps
+    let per_device: HashMap<(String, String), String> =
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT package_name, permission, state FROM device_permission_rules \
+             WHERE device_id = ? ORDER BY priority, track_order",
+        )
+        .bind(id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
         .into_iter()
-        .map(|app| {
-            let rows: Vec<_> = declared_permissions(&app)
+        .map(|(app, permission, state)| ((app, permission), state))
+        .collect();
+    let inventory = match installed_inventory(&state, id).await {
+        Ok(inventory) => inventory,
+        Err(e) => return profile_error(e),
+    };
+    let mut packages = std::collections::BTreeMap::new();
+    for app in &apps {
+        if !app.package_name.is_empty() {
+            packages.insert(app.package_name.as_str(), (Some(app), None));
+        }
+    }
+    for app in &inventory {
+        packages.entry(&app.package_name).or_insert((None, None)).1 = Some(app);
+    }
+    let mut apps: Vec<_> = packages
+        .into_iter()
+        .map(|(package, (catalog, installed))| {
+            let rows: Vec<_> = device_declarations(catalog, installed)
                 .into_iter()
                 .map(|permission| {
-                    let global_state = global
-                        .get(&(app.id, permission.clone()))
+                    let global_state = catalog
+                        .and_then(|app| global.get(&(app.id, permission.clone())))
                         .cloned()
                         .unwrap_or_else(|| INHERIT.to_string());
                     let device_state = per_device
-                        .get(&(app.id, permission.clone()))
+                        .get(&(package.to_owned(), permission.clone()))
                         .cloned()
                         .unwrap_or_else(|| INHERIT.to_string());
                     let named_state = named
@@ -518,9 +561,7 @@ pub async fn show_device_permissions(
                         device_state,
                         named_state,
                         &default_state,
-                        observations
-                            .get(&(app.package_name.clone(), permission))
-                            .cloned(),
+                        observations.get(&(package.to_owned(), permission)).cloned(),
                     )
                 })
                 .collect();
@@ -528,13 +569,21 @@ pub async fn show_device_permissions(
                 .into_iter()
                 .partition(|(_, row)| runtime_permission(&row.id));
             DeviceAppPermissions {
-                id: app.id,
-                name: app.name,
+                package: package.to_owned(),
+                name: installed
+                    .map(|a| &a.label)
+                    .or_else(|| catalog.map(|a| &a.name))
+                    .cloned()
+                    .unwrap_or_else(|| package.to_owned()),
+                preinstalled: installed.is_some_and(|a| a.preinstalled),
+                needs_inventory: installed.is_some_and(|a| a.runtime_permissions.is_none())
+                    && catalog.and_then(|a| a.latest_apk()).is_none(),
                 manageable_categories: category_rows(manageable),
                 informational_categories: category_rows(informational),
             }
         })
         .collect();
+    apps.sort_by_key(|app| app.name.to_lowercase());
 
     // The device API caps a snapshot at 200 entries and signals truncation to
     // the caller. The persisted snapshot has no separate marker, so exactly
@@ -664,81 +713,120 @@ pub async fn save_device_app_override(
     Path(id): Path<i64>,
     Form(form): Form<DeviceAppPermissionForm>,
 ) -> axum::response::Response {
-    if !runtime_permission(&form.permission) || !valid_policy_state(&form.state, true) {
+    let response = save_app_permission_batch(State(state), Path(id), axum::Json(vec![form])).await;
+    if response.status().is_success() {
+        return Redirect::to(&format!("/devices/{id}/permissions")).into_response();
+    }
+    response
+}
+
+pub async fn save_app_permission_batch(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    axum::Json(changes): axum::Json<Vec<DeviceAppPermissionForm>>,
+) -> axum::response::Response {
+    if changes.is_empty() || changes.len() > 2048 {
         return (
             axum::http::StatusCode::BAD_REQUEST,
-            "Invalid permission override",
+            "Invalid number of changes",
         )
             .into_response();
     }
-    let app = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps WHERE id = ?")
-        .bind(form.tracked_app_id)
-        .fetch_optional(&state.db)
-        .await;
-    let app = match app {
-        Ok(Some(app)) => app,
-        Ok(None) => return (axum::http::StatusCode::NOT_FOUND, "App not found").into_response(),
-        Err(error) => {
-            tracing::error!("checking permission app {}: {error}", form.tracked_app_id);
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not save permissions",
-            )
-                .into_response();
-        }
+    let inventory = match installed_inventory(&state, id).await {
+        Ok(list) => list,
+        Err(e) => return profile_error(e),
     };
-    if !declared_permissions(&app).contains(&form.permission) {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            "Permission is not declared by this app",
-        )
-            .into_response();
-    }
-    match fetch_device(&state, id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return (axum::http::StatusCode::NOT_FOUND, "Device not found").into_response(),
-        Err(error) => {
-            tracing::error!("checking permission device {id}: {error}");
+    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => tx,
+        Err(e) => return profile_error(e),
+    };
+    for form in changes {
+        if !runtime_permission(&form.permission) || !valid_policy_state(&form.state, true) {
             return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not save permissions",
+                axum::http::StatusCode::BAD_REQUEST,
+                "Invalid permission override",
             )
                 .into_response();
         }
-    }
-    let write = if form.state == INHERIT {
+        let app = sqlx::query_as::<_, TrackedApp>(
+            "SELECT * FROM tracked_apps WHERE id = ? OR package_name = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(form.tracked_app_id)
+        .bind(&form.package_name)
+        .fetch_optional(&mut *tx)
+        .await;
+        let app = match app {
+            Ok(app) => app,
+            Err(error) => {
+                tracing::error!("checking permission app: {error}");
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not save permissions",
+                )
+                    .into_response();
+            }
+        };
+        let package = form
+            .package_name
+            .as_deref()
+            .or_else(|| app.as_ref().map(|app| app.package_name.as_str()))
+            .unwrap_or("");
+        if !crate::permissions::is_valid_package_name(package)
+            || package == "*"
+            || app.as_ref().is_some_and(|a| a.package_name != package)
+        {
+            return (axum::http::StatusCode::BAD_REQUEST, "Invalid package").into_response();
+        }
+        let installed = inventory.iter().find(|a| a.package_name == package);
+        if !device_declarations(app.as_ref(), installed).contains(&form.permission) {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                "Permission is not declared by this app",
+            )
+                .into_response();
+        }
+        let write: Result<(), sqlx::Error> = async {
         sqlx::query(
             "DELETE FROM device_app_permission_overrides \
-                 WHERE device_id = ? AND tracked_app_id = ? AND permission = ?",
+                 WHERE device_id = ? AND tracked_app_id IN (SELECT id FROM tracked_apps WHERE package_name = ?) AND permission = ?",
         )
         .bind(id)
-        .bind(form.tracked_app_id)
+        .bind(package)
         .bind(&form.permission)
-        .execute(&state.db)
-        .await
-    } else {
+        .execute(&mut *tx)
+        .await?;
+        if form.state == INHERIT {
+            sqlx::query("DELETE FROM device_package_permissions WHERE device_id = ? AND package_name = ? AND permission = ?")
+                .bind(id).bind(package).bind(&form.permission).execute(&mut *tx).await?;
+        } else {
         sqlx::query(
-                "INSERT INTO device_app_permission_overrides \
-                 (device_id, tracked_app_id, permission, state) VALUES (?, ?, ?, ?) \
-                 ON CONFLICT(device_id, tracked_app_id, permission) DO UPDATE SET state = excluded.state",
+                "INSERT INTO device_package_permissions \
+                 (device_id, package_name, permission, state) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT(device_id, package_name, permission) DO UPDATE SET state = excluded.state",
             )
             .bind(id)
-            .bind(form.tracked_app_id)
+            .bind(package)
             .bind(&form.permission)
             .bind(&form.state)
-            .execute(&state.db)
-            .await
-    };
-    if let Err(error) = write {
-        tracing::error!("saving device app permission for device {id}: {error}");
-        return (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not save permissions",
-        )
-            .into_response();
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(())
+    }.await;
+        if let Err(error) = write {
+            tracing::error!("saving device app permission for device {id}: {error}");
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save permissions",
+            )
+                .into_response();
+        }
+    }
+    if let Err(e) = tx.commit().await {
+        return profile_error(e);
     }
     nudge_device(&state, id);
-    Redirect::to(&format!("/devices/{id}/permissions")).into_response()
+    axum::http::StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn show_tracked_app_permissions(
@@ -1042,7 +1130,9 @@ mod tests {
                 }],
             }],
             apps: vec![DeviceAppPermissions {
-                id: 2,
+                package: "com.example.camera".into(),
+                preinstalled: false,
+                needs_inventory: false,
                 name: "Camera app".into(),
                 manageable_categories: vec![PermissionCategory {
                     name: "Camera and microphone".into(),
