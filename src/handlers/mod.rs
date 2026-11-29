@@ -16,6 +16,7 @@ pub mod permissions;
 pub mod provisioning;
 pub mod schedules;
 pub mod settings;
+pub mod store;
 pub mod sw;
 pub mod tracked_apps;
 pub mod updates;

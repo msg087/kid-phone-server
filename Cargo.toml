@@ -1,6 +1,6 @@
 [package]
 name = "kid_phone_server"
-version = "0.27.1"
+version = "0.27.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -65,3 +65,4 @@ openssl = { version = "0.10", features = ["vendored"] }
 
 [dev-dependencies]
 serde_urlencoded = "0.7"
+tower = { version = "0.5", features = ["util"] }

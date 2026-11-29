@@ -17,6 +17,31 @@ Designed to run on very light hardware (a Raspberry Pi Zero 2 W is the reference
 - Mandatory 2FA admin login, account lockout / IP-ban security log, and scheduled backups, all built in.
 - Runs on a [Box](https://github.com/siesta5787/pi2zeroserver): the Box installs it, serves it over Tailscale HTTPS, and keeps it, its system and Tailscale updated - shown and controlled from the app's **Software updates** page.
 - Installable as a PWA; bottom-tab mobile-first UI with light/dark theming that follows your device.
+- **Store-only enrollment** for an unmanaged app store: a 15-minute, one-time setup grant
+  registers a separate revocable bearer credential. It cannot use managed-device or admin APIs.
+
+## Unmanaged store setup
+
+See [Private store at home](docs/store-home-setup.md) for the parent setup steps, private repository access, and backup guidance.
+
+Parents create a named **Store device** at `/store/devices`. The generated Android App Link is
+`https://host/store/register#grant=…`; the fragment keeps the grant out of server/proxy request
+logs. The browser-only landing is `/store/setup#grant=…` and does not redeem it. The installed
+app exchanges the fragment with `POST /api/store/register` as `{"grant":"…"}` (or a manual
+`{"code":"…"}`) and receives `{device_id, device_name, device_token}` once. Store bearers can
+only call `GET /api/store/catalog` and the origin-relative immutable file paths it returns.
+
+Set `STORE_ANDROID_PACKAGE` and `STORE_ANDROID_SIGNER_SHA256` in deployment to publish the exact
+Android App Links association at `/.well-known/assetlinks.json`. Configure the fixed, verified
+store bootstrap release by setting `store_settings.bootstrap_release_id` to a row in
+`tracked_app_releases`; the setup page fetches `/store/bootstrap` by secure POST with the
+fragment grant, so an anonymous bootstrap download is never a reusable public URL.
+The server has an isolated router integration test for this flow (real session
+and bearer middleware, SQLite migrations, and the local signed Store fixture):
+`PATH=/code/android/sdk/build-tools/35.0.0:$PATH cargo test --offline
+store_router_preserves_grants_assignments_and_immutable_assets`. See
+[store integration notes](docs/store-integration.md) for its exact coverage
+and remaining device/proxy qualification work.
 
 ## Tech stack
 

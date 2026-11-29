@@ -1253,8 +1253,15 @@ mod tests {
             1
         );
         sqlx::query(
+            "INSERT INTO parent_events (id, device_id, event_id, event_type, source, payload_json)
+             VALUES (2, 1, 'server-2', 'app_request_created', 'server', '{}')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
             "INSERT INTO parent_push_outbox (event_row_id, subscription_id, state, expires_at)
-             VALUES (1, 1, 'leased', datetime('now', '+1 day'))",
+             VALUES (2, 1, 'leased', datetime('now', '+1 day'))",
         )
         .execute(&db)
         .await
@@ -1286,11 +1293,18 @@ mod tests {
             .unwrap(),
             1
         );
+        sqlx::query(
+            "INSERT INTO parent_events (id, device_id, event_id, event_type, source, payload_json)
+             VALUES (3, 1, 'server-3', 'app_request_created', 'server', '{}')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
         // A second, synthetic provider response verifies Retry-After reaches
         // the durable state machine without a network listener or endpoint.
         sqlx::query(
             "INSERT INTO parent_push_outbox (event_row_id, subscription_id, state, expires_at)
-             VALUES (1, 1, 'leased', datetime('now', '+1 day'))",
+             VALUES (3, 1, 'leased', datetime('now', '+1 day'))",
         )
         .execute(&db)
         .await

@@ -1,0 +1,22 @@
+{
+  "device_name": "Fixture TV",
+  "apps": [
+    {
+      "name": "Fixture player",
+      "package_name": "org.example.fixture.player",
+      "version_code": 12,
+      "version_name": "1.2",
+      "release_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "signer_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "min_sdk": 30,
+      "native_abis": ["arm64-v8a"],
+      "files": [
+        {
+          "path": "/api/store/releases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/files/0",
+          "size": 1024,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      ]
+    }
+  ]
+}

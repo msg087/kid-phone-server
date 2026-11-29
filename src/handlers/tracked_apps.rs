@@ -16,7 +16,6 @@ use askama::Template;
 use axum::extract::{Multipart, Path, State};
 use axum::response::{Html, IntoResponse, Redirect};
 use axum::{Extension, Form};
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -24,6 +23,8 @@ use crate::AppState;
 use crate::apk::ApkInfo;
 use crate::models::{ReleaseSplit, TrackedApp};
 use crate::security::{CurrentAdmin, generate_device_token};
+
+pub mod github;
 
 const TRACKED_APPS_DIR: &str = "data/tracked_apps";
 const PRD_CERT: &str = "7212a57fc358f304fe775f3b227737355afb3f8a08969685e9fb571e6cbb5d8e";
@@ -45,23 +46,6 @@ fn prd_version(tag: &str) -> Option<&str> {
     })
 }
 
-#[derive(Deserialize)]
-struct GithubAsset {
-    id: i64,
-    name: String,
-    browser_download_url: String,
-}
-
-#[derive(Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    draft: bool,
-    assets: Vec<GithubAsset>,
-}
-
 /// Hits the Releases *list* endpoint rather than `/releases/latest` - the
 /// latter only ever returns the newest non-prerelease, non-draft release,
 /// which would never find anything for a repo (like this project's own
@@ -71,41 +55,38 @@ struct GithubRelease {
 async fn fetch_latest_release(
     github_repo: &str,
     include_prereleases: bool,
-) -> Result<GithubRelease, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("kid-phone-server (self-hosted, github.com)")
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let url = format!("https://api.github.com/repos/{github_repo}/releases");
-    let response = client.get(&url).send().await.map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub API returned {}", response.status()));
-    }
-    let releases: Vec<GithubRelease> = response.json().await.map_err(|e| e.to_string())?;
-
-    releases
+) -> Result<github::Release, String> {
+    github::releases(github_repo)
+        .await?
         .into_iter()
-        .find(|r| {
-            !r.draft
+        .find(|release| {
+            !release.draft
                 && if prd_package(github_repo).is_some() {
-                    !r.prerelease && prd_version(&r.tag_name).is_some()
+                    !release.prerelease && prd_version(&release.tag_name).is_some()
                 } else {
-                    include_prereleases || !r.prerelease
+                    include_prereleases || !release.prerelease
                 }
         })
         .ok_or_else(|| "no matching release found".to_string())
 }
 
 fn pick_asset<'a>(
-    release: &'a GithubRelease,
+    release: &'a github::Release,
     asset_pattern: Option<&str>,
-) -> Option<&'a GithubAsset> {
-    release.assets.iter().find(|a| match asset_pattern {
-        Some(pattern) if !pattern.is_empty() => a.name.contains(pattern),
-        _ => a.name.ends_with(".apk"),
-    })
+) -> Result<&'a github::Asset, String> {
+    let assets: Vec<_> = release
+        .assets
+        .iter()
+        .filter(|a| match asset_pattern {
+            Some(pattern) if !pattern.is_empty() => a.name.contains(pattern),
+            _ => a.name.ends_with(".apk"),
+        })
+        .collect();
+    match assets.as_slice() {
+        [asset] => Ok(*asset),
+        [] => Err("no matching .apk asset in the latest release".to_string()),
+        _ => Err("more than one release asset matches; set an asset filter".to_string()),
+    }
 }
 
 /// How a release is identified for "have we seen this one before" checks - the same
@@ -624,10 +605,10 @@ async fn sync_github_app(state: &AppState, app: &TrackedApp) -> Result<(), Strin
             .assets
             .iter()
             .find(|asset| asset.name == "app-prd.apk")
+            .ok_or_else(|| "no matching .apk asset in the latest release".to_string())
     } else {
         pick_asset(&release, app.asset_pattern.as_deref())
-    }
-    .ok_or_else(|| "no matching .apk asset in the latest release".to_string())?;
+    }?;
 
     // Compared as a (tag, asset id) pair, not just the tag - a rolling tag (e.g. this project's
     // own "pre-release") never changes name between pushes, but GitHub gives the replaced asset a
@@ -653,8 +634,9 @@ async fn sync_github_app(state: &AppState, app: &TrackedApp) -> Result<(), Strin
         .map_err(|e| e.to_string())?;
     let file_path = format!("{app_dir}/{}-{}.apk", release.tag_name, asset.id);
     // Streamed to disk (not held in memory whole), with progress for the app page.
-    download_to_file(
-        &asset.browser_download_url,
+    download_github_asset_to_file(
+        &app.github_repo,
+        asset.id,
         &file_path,
         app.id,
         "Downloading…",
@@ -671,6 +653,17 @@ async fn sync_github_app(state: &AppState, app: &TrackedApp) -> Result<(), Strin
         apk,
     };
     stage_release(state, app, staged, false).await
+}
+
+async fn download_github_asset_to_file(
+    repo: &str,
+    asset_id: i64,
+    path: &str,
+    app_id: i64,
+    stage: &str,
+) -> Result<(), String> {
+    let response = github::download_asset(repo, asset_id).await?;
+    save_download_response(response, path, app_id, stage).await
 }
 
 /// What a running update check is doing right now, for the app page's live status line. Kept in
@@ -1018,21 +1011,36 @@ fn verify_apk_file(path: &str) -> Result<(), String> {
 /// finished APK. Play APKs can be hundreds of MB - never held in memory whole. Reports progress
 /// for app `app_id` under `stage` (e.g. "Downloading piece 2 of 3…") - see [check_progress].
 async fn download_to_file(url: &str, path: &str, app_id: i64, stage: &str) -> Result<(), String> {
-    use sha2::Digest;
-    use tokio::io::AsyncWriteExt;
-
     let client = reqwest::Client::builder()
         .user_agent("kid-phone-server (self-hosted)")
         .timeout(Duration::from_secs(30 * 60))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut response = client
+    let response = client
         .get(url)
         .send()
         .await
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("download failed: {e}"))?;
+    save_download_response(response, path, app_id, stage).await
+}
+
+async fn save_download_response(
+    mut response: reqwest::Response,
+    path: &str,
+    app_id: i64,
+    stage: &str,
+) -> Result<(), String> {
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+
+    const MAX_DOWNLOAD_BYTES: u64 = MAX_UPLOAD_GB * 1024 * 1024 * 1024;
     let total = response.content_length().filter(|&n| n > 0);
+    if total.is_some_and(|size| size > MAX_DOWNLOAD_BYTES) {
+        return Err(format!(
+            "download is bigger than the {MAX_UPLOAD_GB} GB limit"
+        ));
+    }
     set_progress(app_id, stage, total.map(|_| 0));
     let started = std::time::Instant::now();
     let part = format!("{path}.part");
@@ -1051,6 +1059,11 @@ async fn download_to_file(url: &str, path: &str, app_id: i64, stage: &str) -> Re
         file.write_all(&chunk).await.map_err(|e| e.to_string())?;
         hasher.update(&chunk);
         written += chunk.len() as u64;
+        if written > MAX_DOWNLOAD_BYTES {
+            return Err(format!(
+                "download is bigger than the {MAX_UPLOAD_GB} GB limit"
+            ));
+        }
         since_flush += chunk.len() as u64;
         // Keep the unwritten backlog and cached copy small - see src/disk.rs for why.
         if since_flush >= crate::disk::FLUSH_EVERY {
@@ -1717,6 +1730,30 @@ mod tests {
         let live = apk(1, &["android.permission.INTERNET"], "aa");
         let new = Ok(apk(2, &["android.permission.INTERNET"], "aa"));
         assert!(review_reasons(Some(&live), Some("aa"), true, &new, false).is_empty());
+    }
+
+    #[test]
+    fn ambiguous_release_assets_require_an_explicit_filter() {
+        let release = github::Release {
+            tag_name: "v2".into(),
+            prerelease: false,
+            draft: false,
+            assets: vec![
+                github::Asset {
+                    id: 1,
+                    name: "app-arm64.apk".into(),
+                },
+                github::Asset {
+                    id: 2,
+                    name: "app-universal.apk".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            pick_asset(&release, None).unwrap_err(),
+            "more than one release asset matches; set an asset filter"
+        );
+        assert_eq!(pick_asset(&release, Some("universal")).unwrap().id, 2);
     }
 
     #[test]

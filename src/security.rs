@@ -70,6 +70,14 @@ pub fn generate_device_token() -> String {
     hex::encode(bytes)
 }
 
+/// Opaque setup credential carried in an Android App Link fragment. It is
+/// intentionally longer than a manually-entered code and is never logged.
+pub fn generate_store_grant() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
 /// Per-session synchronizer token for state-changing parent-browser requests.
 /// Device bearer endpoints never use this mechanism.
 pub fn generate_csrf_token() -> String {
@@ -478,6 +486,49 @@ pub async fn require_full_auth(
 
 #[derive(Clone)]
 pub struct AuthedDevice(pub Device);
+
+#[derive(Clone)]
+pub struct StoreDevice {
+    pub id: i64,
+    pub name: String,
+}
+
+/// Store credentials are a different authority from managed-device tokens.
+/// Keep this middleware on the narrow `/api/store` router only.
+pub async fn require_store_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return (axum::http::StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
+    };
+    let device = sqlx::query_as::<_, (i64, String)>(
+        "SELECT id, name FROM store_devices WHERE token_hash = ? AND state = 'registered'",
+    )
+    .bind(hash_token(token))
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    match device {
+        Some((id, name)) => {
+            sqlx::query("UPDATE store_devices SET last_contact_at = datetime('now') WHERE id = ?")
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .ok();
+            request.extensions_mut().insert(StoreDevice { id, name });
+            next.run(request).await
+        }
+        None => (axum::http::StatusCode::UNAUTHORIZED, "invalid store token").into_response(),
+    }
+}
 
 /// Bearer-token auth for the device-facing API (`/api/devices/*`, excluding
 /// enroll) - completely separate from the admin session system above, since

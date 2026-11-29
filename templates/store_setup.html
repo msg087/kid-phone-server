@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ title }} · Kids Device MDM</title>
+    <link rel="stylesheet" href="/static/style.css?v=6">
+</head>
+<body>
+<main class="container">
+    <div class="page-header"><h1 id="title">Set up {{ device_name }}</h1></div>
+    <div class="card">
+        <p id="details">Checking the setup link…</p>
+        <p id="open-store" hidden><a id="store-link" class="button" href="">Open Kids Store to finish setup</a></p>
+        {% if bootstrap_available %}
+        <p><button id="download" type="button">Download the signed Kids Store app</button></p>
+        {% else %}
+        <p class="error">The store bootstrap APK is not configured yet. Ask the parent to configure a verified release.</p>
+        {% endif %}
+        <p class="subtitle">Install the Kids Store app, then tap “Open Kids Store to finish setup”. If Android opens this page instead, open the installed app and enter the eight-character registration code shown on the parent’s Store devices page. The setup grant stays in this link’s fragment and is never sent to the browser page or proxy logs.</p>
+    </div>
+</main>
+<script src="/static/store-setup.js" defer></script>
+</body>
+</html>

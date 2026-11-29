@@ -143,7 +143,21 @@ pub async fn direct_links_for_release(
         ),
         "github" => (
             "github",
-            vec![github_url(&app.github_repo, release.source_asset_id).await?],
+            match tokio::time::timeout(
+                LOOKUP_TIMEOUT,
+                crate::handlers::tracked_apps::github::public_asset_url(
+                    &app.github_repo,
+                    release
+                        .source_asset_id
+                        .ok_or("no GitHub asset id recorded")?,
+                ),
+            )
+            .await
+            .map_err(|_| "GitHub took too long".to_string())??
+            {
+                Some(url) => vec![url],
+                None => return Err("private GitHub releases use the server download".into()),
+            },
         ),
         other => return Err(format!("{other} apps have no direct source")),
     };
@@ -192,31 +206,6 @@ async fn play_urls_for_release(
         urls.push(url);
     }
     Ok(urls)
-}
-
-#[derive(serde::Deserialize)]
-struct GithubAsset {
-    browser_download_url: String,
-}
-
-/// The live release asset's public download link (GitHub's own links don't expire).
-async fn github_url(github_repo: &str, asset_id: Option<i64>) -> Result<String, String> {
-    let asset_id = asset_id.ok_or("no GitHub asset id recorded")?;
-    let client = reqwest::Client::builder()
-        .user_agent("kid-phone-server (self-hosted, github.com)")
-        .timeout(LOOKUP_TIMEOUT)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let url = format!(
-        "https://api.github.com/repos/{}/releases/assets/{asset_id}",
-        github_repo
-    );
-    let response = client.get(&url).send().await.map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub API returned {}", response.status()));
-    }
-    let asset: GithubAsset = response.json().await.map_err(|e| e.to_string())?;
-    Ok(asset.browser_download_url)
 }
 
 #[cfg(test)]

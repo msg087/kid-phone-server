@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>{% include "partials/head.html" %}</head>
+<body>
+{% include "partials/app_header.html" %}
+<main class="container">
+    <div class="page-header"><h1>Store devices</h1></div>
+    <div class="card">
+        <h2>Add store device</h2>
+        <p class="subtitle">This creates a store-only credential. It cannot enroll or manage a phone.</p>
+        <form method="post" action="/store/devices">
+            <label>Name <input name="name" required maxlength="100"></label>
+            <button type="submit">Create setup link</button>
+        </form>
+    </div>
+    <div class="card">
+        <h2>Store bootstrap release</h2>
+        <p class="subtitle">Only enabled, verified single-file releases matching the configured Store package and signing certificate can be selected.</p>
+        {% if bootstrap_releases.is_empty() %}
+        <p class="error">No matching verified Store release is available. Configure the Store Android package and signer, then add a verified release.</p>
+        {% else %}
+        <form method="post" action="/store/bootstrap-release">
+            <label>Release
+                <select name="release_id">
+                    {% for release in bootstrap_releases %}
+                    <option value="{{ release.release_id }}"{% if bootstrap_release_id.as_deref() == Some(release.release_id.as_str()) %} selected{% endif %}>{{ release.label }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <button type="submit">Use as bootstrap</button>
+        </form>
+        {% endif %}
+    </div>
+    {% if let Some(setup) = setup %}
+    <div class="card">
+        <h2>Set up {{ setup.name }}</h2>
+        <p>Scan with the store app, or open this exact HTTPS link on Android:</p>
+        <p><code>{{ setup.url }}</code></p>
+        <p>Manual TV code: <strong class="enrollment-code">{{ setup.code }}</strong></p>
+        <div class="qr-code">{{ setup.qr_svg|safe }}</div>
+        <p class="subtitle">The setup link expires in 15 minutes. It is safe to reload the setup page or download the bootstrap repeatedly; registration happens only when the app exchanges the grant.</p>
+    </div>
+    {% endif %}
+    <div class="card">
+        <h2>Existing store devices</h2>
+        {% for device in devices %}
+        <div class="app-row">
+            <strong>{{ device.name }}</strong> — {{ device.state }}
+            {% if !device.last_contact.is_empty() %}<span class="subtitle">Last contact {{ device.last_contact }}</span>{% endif %}
+            <a class="button-small button-secondary" href="/store/devices/{{ device.id }}/apps">Apps</a>
+            {% if device.can_revoke %}
+            <form method="post" action="/store/devices/{{ device.id }}/revoke" class="inline-form">
+                <button class="button-small button-secondary">Revoke</button>
+            </form>
+            {% endif %}
+        </div>
+        {% endfor %}
+    </div>
+</main>
+</body>
+</html>

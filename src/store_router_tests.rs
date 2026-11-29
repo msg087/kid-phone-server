@@ -1,0 +1,509 @@
+//! Assembled-router coverage for the standalone store boundary.  Handler unit
+//! tests deliberately cover validation details; this test keeps the route,
+//! session, origin and bearer middleware wired together as production uses it.
+
+use crate::{AppState, dns_engine, handlers, releases, security};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{Request, StatusCode, header},
+    middleware::from_fn_with_state,
+    routing::{get, post},
+};
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
+use std::{net::SocketAddr, path::PathBuf, str::FromStr};
+use tower::ServiceExt;
+use tower_sessions::{Expiry, SessionManagerLayer, cookie::time::Duration as CookieDuration};
+use tower_sessions_sqlx_store::SqliteStore;
+
+const ORIGIN: &str = "https://store.test";
+const APK_FIXTURE: &str =
+    "/code/kids_mdm/private-app-store/app/build/outputs/apk/debug/app-debug.apk";
+
+struct Fixture {
+    db: SqlitePool,
+    state: AppState,
+    root: PathBuf,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let root = PathBuf::from(format!(
+            "/tmp/opencode/store-router-{}",
+            security::generate_store_grant()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let db_path = root.join("store.db");
+        let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))
+            .unwrap()
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let db = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        SqliteStore::new(db.clone()).migrate().await.unwrap();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let (command_notify, _) = tokio::sync::broadcast::channel(4);
+        let state = AppState {
+            db: db.clone(),
+            trusted_proxies: vec![],
+            canonical_origin: ORIGIN.into(),
+            shutdown,
+            dns_compiled: dns_engine::empty_compiled_blocklist(),
+            command_notify,
+        };
+        Self { db, state, root }
+    }
+
+    async fn close(self) {
+        self.db.close().await;
+        tokio::fs::remove_dir_all(self.root).await.unwrap();
+    }
+}
+
+fn router(state: AppState) -> Router {
+    let session_store = SqliteStore::new(state.db.clone());
+    // The application creates this table at startup; doing so here makes the
+    // test exercise the same persistent cookie session mechanism.
+    let session_layer = SessionManagerLayer::new(session_store)
+        .with_expiry(Expiry::OnInactivity(CookieDuration::days(30)))
+        .with_secure(false);
+
+    let public = Router::new()
+        .route("/login", post(handlers::auth::login))
+        .route("/auth/verify-2fa", post(handlers::auth::verify_2fa))
+        .route("/store/setup", get(handlers::store::setup))
+        .route("/store/bootstrap", post(handlers::store::bootstrap))
+        .layer(from_fn_with_state(
+            state.clone(),
+            security::require_same_origin,
+        ));
+    let store_public = Router::new()
+        .route("/api/store/setup", post(handlers::store::setup_info))
+        .route("/api/store/register", post(handlers::store::register));
+    let admin = Router::new()
+        .route("/store/devices", post(handlers::store::create))
+        .route(
+            "/store/bootstrap-release",
+            post(handlers::store::save_bootstrap_release),
+        )
+        .route("/store/devices/{id}/apps", post(handlers::store::save_apps))
+        .route("/store/devices/{id}/revoke", post(handlers::store::revoke))
+        .layer(from_fn_with_state(
+            state.clone(),
+            security::require_full_auth,
+        ))
+        .layer(from_fn_with_state(
+            state.clone(),
+            security::require_same_origin,
+        ));
+    let authed = Router::new()
+        .route("/api/store/catalog", get(handlers::store::catalog))
+        .route(
+            "/api/store/releases/{release_id}/files/{index}",
+            get(handlers::store::asset),
+        )
+        .layer(from_fn_with_state(
+            state.clone(),
+            security::require_store_token,
+        ));
+    let managed_device = Router::new()
+        .route("/api/devices/policy", get(handlers::device_api::policy))
+        .layer(from_fn_with_state(
+            state.clone(),
+            security::require_device_token,
+        ));
+    Router::new()
+        .merge(public)
+        .merge(store_public)
+        .merge(admin)
+        .merge(authed)
+        .merge(managed_device)
+        .with_state(state)
+        .layer(session_layer)
+}
+
+fn request(method: &str, uri: impl AsRef<str>, body: impl Into<Body>) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri.as_ref())
+        .body(body.into())
+        .unwrap();
+    request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:40123".parse::<SocketAddr>().unwrap(),
+    ));
+    request
+}
+
+async fn send(app: Router, request: Request<Body>) -> axum::response::Response {
+    app.oneshot(request).await.unwrap()
+}
+
+fn cookie(response: &axum::response::Response) -> String {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .last()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+async fn login(app: Router, db: &SqlitePool) -> String {
+    let secret = security::generate_totp_secret_base32();
+    sqlx::query(
+        "INSERT INTO admin_users(username, password_hash, must_change_password, totp_secret, totp_enabled) \
+         VALUES ('parent', ?, 0, ?, 1)",
+    )
+    .bind(security::hash_password("passphrase"))
+    .bind(&secret)
+    .execute(db)
+    .await
+    .unwrap();
+    let mut first = request("POST", "/login", "username=parent&password=passphrase");
+    first
+        .headers_mut()
+        .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+    first.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded".parse().unwrap(),
+    );
+    let first = send(app.clone(), first).await;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    let session = cookie(&first);
+    let code = security::totp_for_secret(&secret, "parent")
+        .generate_current()
+        .unwrap();
+    let mut second = request("POST", "/auth/verify-2fa", format!("code={code}"));
+    second
+        .headers_mut()
+        .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+    second
+        .headers_mut()
+        .insert(header::COOKIE, session.parse().unwrap());
+    second.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded".parse().unwrap(),
+    );
+    let second = send(app, second).await;
+    assert_eq!(second.status(), StatusCode::SEE_OTHER);
+    assert_eq!(second.headers()[header::LOCATION], "/");
+    cookie(&second)
+}
+
+async fn release(fixture: &Fixture, name: &str, version: i64) -> releases::ReleaseManifest {
+    let path = fixture.root.join(format!("{name}-{version}.apk"));
+    tokio::fs::copy(APK_FIXTURE, &path).await.unwrap();
+    let (_, mut manifest) = releases::verify_and_manifest(path.to_str().unwrap(), &[])
+        .await
+        .unwrap();
+    manifest.version_code = version;
+    manifest.release_id = format!("fixture-{}-{version}", name.replace(' ', "-"));
+    let app_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tracked_apps(name, package_name, github_repo, source_type, enabled) \
+         VALUES (?, ?, 'fixture/fixture', 'manual', 1) RETURNING id",
+    )
+    .bind(name)
+    .bind(&manifest.package_name)
+    .fetch_one(&fixture.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tracked_app_releases(release_id, tracked_app_id, package_name, version_code, \
+         version_name, signer_sha256, min_sdk, native_abis_json, files_json, source_type, source_tag) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?)",
+    )
+    .bind(&manifest.release_id)
+    .bind(app_id)
+    .bind(&manifest.package_name)
+    .bind(manifest.version_code)
+    .bind(&manifest.version_name)
+    .bind(&manifest.signer_sha256)
+    .bind(manifest.min_sdk)
+    .bind(serde_json::to_string(&manifest.native_abis).unwrap())
+    .bind(serde_json::to_string(&manifest.files).unwrap())
+    .bind(format!("fixture-{version}"))
+    .execute(&fixture.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tracked_apps SET latest_release_id=? WHERE id=?")
+        .bind(&manifest.release_id)
+        .bind(app_id)
+        .execute(&fixture.db)
+        .await
+        .unwrap();
+    manifest
+}
+
+#[tokio::test]
+async fn store_router_preserves_grants_assignments_and_immutable_assets() {
+    assert!(
+        std::path::Path::new(APK_FIXTURE).exists(),
+        "build the local Store debug APK first"
+    );
+    let fixture = Fixture::new().await;
+    let app = router(fixture.state.clone());
+    let bootstrap = release(&fixture, "Store", 1).await;
+    unsafe {
+        std::env::set_var("STORE_ANDROID_PACKAGE", &bootstrap.package_name);
+        std::env::set_var("STORE_ANDROID_SIGNER_SHA256", &bootstrap.signer_sha256);
+    }
+    sqlx::query("UPDATE store_settings SET bootstrap_release_id=? WHERE id=1")
+        .bind(&bootstrap.release_id)
+        .execute(&fixture.db)
+        .await
+        .unwrap();
+
+    let admin_cookie = login(app.clone(), &fixture.db).await;
+    let mut create = request("POST", "/store/devices", "name=Living+room+TV");
+    create
+        .headers_mut()
+        .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+    create
+        .headers_mut()
+        .insert(header::COOKIE, admin_cookie.parse().unwrap());
+    create.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded".parse().unwrap(),
+    );
+    assert_eq!(send(app.clone(), create).await.status(), StatusCode::OK);
+
+    let device_id: i64 =
+        sqlx::query_scalar("SELECT id FROM store_devices WHERE name='Living room TV'")
+            .fetch_one(&fixture.db)
+            .await
+            .unwrap();
+    let grant = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO store_grants(device_id, grant_hash, short_code_hash, expires_at) \
+         VALUES (?, ?, ?, datetime('now', '+15 minutes'))",
+    )
+    .bind(device_id)
+    .bind(security::hash_token(&grant))
+    .bind(security::hash_token("12345678"))
+    .execute(&fixture.db)
+    .await
+    .unwrap();
+
+    let landing = send(app.clone(), request("GET", "/store/setup", Body::empty())).await;
+    assert_eq!(landing.status(), StatusCode::OK);
+    assert_eq!(landing.headers()[header::CACHE_CONTROL], "no-store");
+    for _ in 0..2 {
+        let mut info = request(
+            "POST",
+            "/api/store/setup",
+            format!(r#"{{"grant":"{grant}"}}"#),
+        );
+        info.headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        assert_eq!(send(app.clone(), info).await.status(), StatusCode::OK);
+        let mut bootstrap_get = request(
+            "POST",
+            "/store/bootstrap",
+            format!(r#"{{"grant":"{grant}"}}"#),
+        );
+        bootstrap_get
+            .headers_mut()
+            .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+        bootstrap_get
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        assert_eq!(
+            send(app.clone(), bootstrap_get).await.status(),
+            StatusCode::OK
+        );
+    }
+    unsafe {
+        std::env::set_var("STORE_ANDROID_SIGNER_SHA256", "00".repeat(32));
+    }
+    let mut wrong_bootstrap = request(
+        "POST",
+        "/store/bootstrap",
+        format!(r#"{{"grant":"{grant}"}}"#),
+    );
+    wrong_bootstrap
+        .headers_mut()
+        .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+    wrong_bootstrap
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    assert_eq!(
+        send(app.clone(), wrong_bootstrap).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    unsafe {
+        std::env::set_var("STORE_ANDROID_SIGNER_SHA256", &bootstrap.signer_sha256);
+    }
+
+    // A fresh device has no assignments, and an unknown bearer is rejected.
+    let mut first = request(
+        "POST",
+        "/api/store/register",
+        format!(r#"{{"grant":"{grant}"}}"#),
+    );
+    first
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    let registered = send(app.clone(), first).await;
+    assert_eq!(registered.status(), StatusCode::OK);
+    let body = to_bytes(registered.into_body(), 16_384).await.unwrap();
+    let token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["device_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut catalog = request("GET", "/api/store/catalog", Body::empty());
+    catalog.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    assert_eq!(send(app.clone(), catalog).await.status(), StatusCode::OK);
+    let mut replay = request(
+        "POST",
+        "/api/store/register",
+        format!(r#"{{"grant":"{grant}"}}"#),
+    );
+    replay
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    assert_eq!(
+        send(app.clone(), replay).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut wrong_family = request("GET", "/api/devices/policy", Body::empty());
+    wrong_family.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    assert_eq!(
+        send(app.clone(), wrong_family).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let catalog_app = release(&fixture, "Assigned app", 2).await;
+    let app_id: i64 = sqlx::query_scalar("SELECT id FROM tracked_apps WHERE name='Assigned app'")
+        .fetch_one(&fixture.db)
+        .await
+        .unwrap();
+    let mut assign = request(
+        "POST",
+        format!("/store/devices/{device_id}/apps"),
+        format!("app_id={app_id}"),
+    );
+    assign
+        .headers_mut()
+        .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+    assign
+        .headers_mut()
+        .insert(header::COOKIE, admin_cookie.parse().unwrap());
+    assert_eq!(
+        send(app.clone(), assign).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    let mut catalog = request("GET", "/api/store/catalog", Body::empty());
+    catalog.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    let catalog = send(app.clone(), catalog).await;
+    let catalog_body = to_bytes(catalog.into_body(), 16_384).await.unwrap();
+    assert!(String::from_utf8_lossy(&catalog_body).contains(&catalog_app.release_id));
+    let mut download = request(
+        "GET",
+        format!("/api/store/releases/{}/files/0", catalog_app.release_id),
+        Body::empty(),
+    );
+    download.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    assert_eq!(send(app.clone(), download).await.status(), StatusCode::OK);
+
+    // Updating latest release does not change access to the assigned immutable old release.
+    let old_release = catalog_app.release_id.clone();
+    let newer = release(&fixture, "Assigned app newer", 3).await;
+    sqlx::query("UPDATE tracked_app_releases SET tracked_app_id=? WHERE release_id=?")
+        .bind(app_id)
+        .bind(&newer.release_id)
+        .execute(&fixture.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tracked_apps SET latest_release_id=? WHERE id=?")
+        .bind(&newer.release_id)
+        .bind(app_id)
+        .execute(&fixture.db)
+        .await
+        .unwrap();
+    let mut old_download = request(
+        "GET",
+        format!("/api/store/releases/{old_release}/files/0"),
+        Body::empty(),
+    );
+    old_download.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    assert_eq!(
+        send(app.clone(), old_download).await.status(),
+        StatusCode::OK
+    );
+
+    let mut revoke_assignment = request("POST", format!("/store/devices/{device_id}/apps"), "");
+    revoke_assignment
+        .headers_mut()
+        .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+    revoke_assignment
+        .headers_mut()
+        .insert(header::COOKIE, admin_cookie.parse().unwrap());
+    assert_eq!(
+        send(app.clone(), revoke_assignment).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    let mut denied = request(
+        "GET",
+        format!("/api/store/releases/{old_release}/files/0"),
+        Body::empty(),
+    );
+    denied.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    assert_eq!(
+        send(app.clone(), denied).await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let mut revoke = request(
+        "POST",
+        format!("/store/devices/{device_id}/revoke"),
+        Body::empty(),
+    );
+    revoke
+        .headers_mut()
+        .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+    revoke
+        .headers_mut()
+        .insert(header::COOKIE, admin_cookie.parse().unwrap());
+    assert_eq!(send(app, revoke).await.status(), StatusCode::SEE_OTHER);
+    let mut revoked = request("GET", "/api/store/catalog", Body::empty());
+    revoked.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    assert_eq!(
+        send(router(fixture.state.clone()), revoked).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    fixture.close().await;
+}

@@ -1705,7 +1705,7 @@ dependencies = [
 
 [[package]]
 name = "kid_phone_server"
-version = "0.27.1"
+version = "0.27.2"
 dependencies = [
  "argon2",
  "askama",
@@ -1732,6 +1732,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "totp-rs",
+ "tower",
  "tower-http 0.7.0",
  "tower-sessions",
  "tower-sessions-sqlx-store",

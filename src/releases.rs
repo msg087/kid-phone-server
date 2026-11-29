@@ -294,8 +294,10 @@ pub async fn load(state: &AppState, release_id: &str) -> Option<StoredRelease> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReleaseFile, ReleaseIdentity, ReleaseIdentityFile};
+    use super::{ReleaseFile, ReleaseIdentity, ReleaseIdentityFile, verify_and_manifest};
     use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::process::Command;
 
     #[test]
     fn release_identity_changes_when_any_delivered_byte_changes() {
@@ -329,6 +331,117 @@ mod tests {
         assert_ne!(
             Sha256::digest(serde_json::to_vec(&first).unwrap()),
             Sha256::digest(serde_json::to_vec(&second).unwrap())
+        );
+    }
+
+    /// Opt-in integration coverage for the same `aapt` + `apksigner` toolchain
+    /// the Docker runtime installs. It makes a disposable manifest, signing key,
+    /// and APK; no key or APK fixture is committed.
+    #[tokio::test]
+    async fn verifies_a_real_disposable_signed_apk() {
+        let Ok(platform_jar) = std::env::var("KPS_ANDROID_PLATFORM_JAR") else {
+            eprintln!("skipping real APK verifier test: KPS_ANDROID_PLATFORM_JAR is unset");
+            return;
+        };
+        if !command_available("aapt")
+            || !command_available("apksigner")
+            || !command_available("keytool")
+        {
+            eprintln!(
+                "skipping real APK verifier test: aapt, apksigner, or keytool is unavailable"
+            );
+            return;
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "kid-phone-release-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let manifest = directory.join("AndroidManifest.xml");
+        let unsigned = directory.join("unsigned.apk");
+        let apk = directory.join("signed.apk");
+        let keystore = directory.join("ephemeral.jks");
+        std::fs::write(
+            &manifest,
+            r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                package="org.example.fixture" android:versionCode="7" android:versionName="1.0">
+                <uses-sdk android:minSdkVersion="23"/>
+                <application android:label="Fixture"/>
+              </manifest>"#,
+        )
+        .unwrap();
+        run(Command::new("aapt")
+            .args(["package", "-f", "-F"])
+            .arg(&unsigned)
+            .args(["-M"])
+            .arg(&manifest)
+            .arg("-I")
+            .arg(&platform_jar));
+        run(Command::new("keytool").args([
+            "-genkeypair",
+            "-keystore",
+            keystore.to_str().unwrap(),
+            "-storepass",
+            "ephemeral-password",
+            "-keypass",
+            "ephemeral-password",
+            "-alias",
+            "fixture",
+            "-keyalg",
+            "RSA",
+            "-dname",
+            "CN=fixture",
+            "-validity",
+            "1",
+            "-noprompt",
+        ]));
+        run(Command::new("apksigner")
+            .args(["sign", "--ks"])
+            .arg(&keystore)
+            .args([
+                "--ks-pass",
+                "pass:ephemeral-password",
+                "--key-pass",
+                "pass:ephemeral-password",
+                "--ks-key-alias",
+                "fixture",
+                "--out",
+            ])
+            .arg(&apk)
+            .arg(&unsigned));
+        let verified = verify_and_manifest(apk.to_str().unwrap(), &[]).await;
+        assert_eq!(verified.unwrap().0.package_name, "org.example.fixture");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&apk)
+            .unwrap()
+            .write_all(b"modified")
+            .unwrap();
+        assert!(
+            verify_and_manifest(apk.to_str().unwrap(), &[])
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn command_available(command: &str) -> bool {
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|path| path.join(command).is_file())
+        })
+    }
+
+    fn run(command: &mut Command) {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

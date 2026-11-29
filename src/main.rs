@@ -11,10 +11,13 @@ mod play;
 mod releases;
 mod security;
 
+#[cfg(test)]
+mod store_router_tests;
+
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
-use axum::response::Redirect;
+use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
@@ -28,7 +31,7 @@ use tower_sessions_sqlx_store::SqliteStore;
 #[derive(Clone)]
 pub struct AppState {
     pub db: SqlitePool,
-    trusted_proxies: Vec<std::net::IpAddr>,
+    pub(crate) trusted_proxies: Vec<std::net::IpAddr>,
     pub canonical_origin: String,
     shutdown: tokio::sync::watch::Sender<bool>,
     /// The compiled blocklist every device's on-device filter resolves its own effective list
@@ -49,6 +52,35 @@ pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 fn container_deployment() -> bool {
     std::env::var("CONTAINER_DEPLOYMENT").as_deref() == Ok("true")
+}
+
+async fn store_asset_links() -> axum::response::Response {
+    let (Ok(package), Ok(fingerprint)) = (
+        std::env::var("STORE_ANDROID_PACKAGE"),
+        std::env::var("STORE_ANDROID_SIGNER_SHA256"),
+    ) else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "store Android App Links are not configured",
+        )
+            .into_response();
+    };
+    if package.is_empty() || fingerprint.is_empty() {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "store Android App Links are not configured",
+        )
+            .into_response();
+    }
+    axum::Json(serde_json::json!([{
+        "relation": ["delegate_permission/common.handle_all_urls"],
+        "target": {
+            "namespace": "android_app",
+            "package_name": package,
+            "sha256_cert_fingerprints": [fingerprint]
+        }
+    }]))
+    .into_response()
 }
 
 #[tokio::main]
@@ -197,6 +229,10 @@ async fn main() {
             get(handlers::auth::verify_2fa_form).post(handlers::auth::verify_2fa),
         )
         .route("/sw.js", get(handlers::sw::serve_sw))
+        .route("/store/register", get(handlers::store::setup))
+        .route("/store/setup", get(handlers::store::setup))
+        .route("/store/bootstrap", post(handlers::store::bootstrap))
+        .route("/.well-known/assetlinks.json", get(store_asset_links))
         .layer(from_fn_with_state(
             state.clone(),
             security::require_same_origin,
@@ -224,6 +260,16 @@ async fn main() {
     let admin_routes = Router::new()
         .route("/", get(|| async { Redirect::to("/devices") }))
         .route("/devices", get(handlers::devices::list_devices))
+        .route(
+            "/store/devices",
+            get(handlers::store::list).post(handlers::store::create),
+        )
+        .route("/store/bootstrap-release", post(handlers::store::save_bootstrap_release))
+        .route("/store/devices/{id}/revoke", post(handlers::store::revoke))
+        .route(
+            "/store/devices/{id}/apps",
+            get(handlers::store::apps).post(handlers::store::save_apps),
+        )
         .route("/schedules", get(handlers::schedules::show_schedules))
         .route(
             "/schedules/global",
@@ -544,6 +590,21 @@ async fn main() {
     let device_public_routes =
         Router::new().route("/api/devices/enroll", post(handlers::device_api::enroll));
 
+    let store_public_routes = Router::new()
+        .route("/api/store/register", post(handlers::store::register))
+        .route("/api/store/setup", post(handlers::store::setup_info));
+
+    let store_authed_routes = Router::new()
+        .route("/api/store/catalog", get(handlers::store::catalog))
+        .route(
+            "/api/store/releases/{release_id}/files/{index}",
+            get(handlers::store::asset),
+        )
+        .layer(from_fn_with_state(
+            state.clone(),
+            security::require_store_token,
+        ));
+
     let device_authed_routes = Router::new()
         .route(
             "/api/devices/discover",
@@ -643,6 +704,8 @@ async fn main() {
         .merge(admin_routes)
         .merge(device_public_routes)
         .merge(device_authed_routes)
+        .merge(store_public_routes)
+        .merge(store_authed_routes)
         .nest_service("/static", ServeDir::new("static"))
         .with_state(state)
         .layer(session_layer);

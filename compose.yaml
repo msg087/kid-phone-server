@@ -7,11 +7,17 @@ services:
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set the bootstrap password}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+      # Optional for managed-only deployments. Required before enabling Store
+      # App Links; then it must be the external HTTPS origin without a path.
       CANONICAL_ORIGIN: ${CANONICAL_ORIGIN:-}
+      STORE_ANDROID_PACKAGE: ${STORE_ANDROID_PACKAGE:-}
+      STORE_ANDROID_SIGNER_SHA256: ${STORE_ANDROID_SIGNER_SHA256:-}
+      GITHUB_RELEASE_TOKEN_PATH: ${GITHUB_RELEASE_TOKEN_PATH:-}
     expose:
       - "3100"
     volumes:
       - server-data:/app/data
+      # Mount a root-owned secret at the configured GITHUB_RELEASE_TOKEN_PATH.
     security_opt:
       - no-new-privileges:true
     cap_drop:
