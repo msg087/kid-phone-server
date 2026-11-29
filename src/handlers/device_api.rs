@@ -116,6 +116,7 @@ pub async fn enroll(
 pub async fn policy(
     State(state): State<AppState>,
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     // This is intentionally all fail-closed. A client with a cached valid policy can
     // retain it on a 500; a first-time client must remain in protected setup.
@@ -143,13 +144,16 @@ pub async fn policy(
         {
             return Err(sqlx::Error::Protocol("invalid persisted policy authority state".into()));
         }
-        let (v2, online_wipe): (bool, bool) = sqlx::query_as(
+        let (reported_v2, online_wipe): (bool, bool) = sqlx::query_as(
             "SELECT launcher_policy_v2, online_wipe_v1 FROM device_capabilities WHERE device_id = ?",
         )
         .bind(device.id)
         .fetch_optional(&mut *tx)
         .await?
         .unwrap_or((false, false));
+        // This header negotiates only the representation on this authenticated GET.
+        // The first policy fetch precedes the first persisted status report.
+        let v2 = reported_v2 || headers.get("x-kids-policy-format").is_some_and(|v| v == "2");
         let mut allowlist = match (&policy_state[..], &app_access_mode[..], policy.allowlist_json.as_deref()) {
             (_, "unrestricted", _) => None,
             (_, "allowlist", Some(json)) => {
@@ -863,6 +867,7 @@ mod permission_result_tests {
             let response = super::policy(
                 State(state.clone()),
                 Extension(super::AuthedDevice(device.clone())),
+                super::HeaderMap::new(),
             )
             .await
             .into_response();
@@ -878,6 +883,32 @@ mod permission_result_tests {
                 vec![super::PRODUCTION_LAUNCHER_PACKAGE]
             };
             assert_eq!(policy["allowlist"], serde_json::json!(expected));
+        }
+        sqlx::query("DELETE FROM device_capabilities")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE device_policy SET policy_state='setup_required', allowlist_json=NULL WHERE device_id=1")
+            .execute(&state.db).await.unwrap();
+        for (format, expected_status) in [("1", 503), ("2", 200)] {
+            let mut headers = super::HeaderMap::new();
+            headers.insert("x-kids-policy-format", format.parse().unwrap());
+            let response = super::policy(
+                State(state.clone()),
+                Extension(super::AuthedDevice(device.clone())),
+                headers,
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status().as_u16(), expected_status);
+            if response.status().is_success() {
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                let policy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(policy["policy_state"], "setup_required");
+                assert_eq!(policy["allowlist"], serde_json::json!([]));
+            }
         }
     }
 
