@@ -401,6 +401,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             .flatten()
             .unwrap_or(DevicePolicy {
                 device_id: id,
+                policy_state: "setup_required".into(),
                 // See the matching comment in device_api::policy - bool::default() is false,
                 // but a never-configured device must still show/default to filtering on.
                 vpn_filter_enabled: true,

@@ -1,7 +1,7 @@
 use askama::Template;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::{Extension, Form};
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -508,11 +508,7 @@ struct AccountTemplate {
     success: Option<String>,
 }
 
-fn render_account(
-    admin: &AdminUser,
-    error: Option<String>,
-    success: Option<String>,
-) -> Html<String> {
+fn render_account(admin: &AdminUser, error: Option<String>, success: Option<String>) -> Response {
     Html(
         AccountTemplate {
             title: "Account".to_string(),
@@ -524,6 +520,7 @@ fn render_account(
         .render()
         .unwrap(),
     )
+    .into_response()
 }
 
 pub async fn account_page(
@@ -617,8 +614,7 @@ pub async fn reset_totp(
             &admin,
             Some("Enter your current password to reset two-factor login.".to_string()),
             None,
-        )
-        .into_response();
+        );
     }
     let changed = sqlx::query("UPDATE admin_users SET totp_secret = NULL, totp_enabled = 0, auth_version = auth_version + 1 WHERE id = ?")
         .bind(admin.id)
@@ -635,5 +631,5 @@ pub async fn reset_totp(
     security::record_security_event(&state.db, "totp_reset", Some(&admin.username), None, None)
         .await;
 
-    Redirect::to("/auth/setup-2fa")
+    Redirect::to("/auth/setup-2fa").into_response()
 }

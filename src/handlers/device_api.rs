@@ -15,7 +15,7 @@ use crate::models::now_epoch_ms;
 use crate::models::{
     AppGroupPolicy, BrowserHistoryUpload, CommandResultRequest, DeviceCommand, DevicePolicy,
     DnsBlocklistCategory, DnsEventReport, EnrollRequest, EnrollResponse, GlobalSchedule,
-    InstallProgressReport, InstalledApp, JournalEntryUpload, LockedReportRequest, PendingCommand,
+    InstallProgressReport, JournalEntryUpload, LockedReportRequest, PendingCommand,
     PermissionResultReport, PlaySigninRequest, PlaySigninResponse, PolicyResponse,
     StatusReportRequest, TrackedApp, TrackedAppSplit, TrackedAppUpdate,
 };
@@ -200,6 +200,7 @@ pub async fn policy(
         ).bind(device.id).bind(device.id).bind(durable).fetch_optional(&mut *tx).await?;
         let pending_command = pending.map(|cmd| PendingCommand { id: cmd.id, command: cmd.command, command_uuid: cmd.command_uuid, expires_at: cmd.expires_at });
         tx.commit().await?;
+        let vpn_bypass_packages = policy.vpn_bypass_packages();
         Ok(PolicyResponse {
             allowlist, policy_state, app_access_mode, policy_revision, policy_epoch,
             weekday_start_minutes, weekday_end_minutes, weekend_start_minutes, weekend_end_minutes,
@@ -210,7 +211,7 @@ pub async fn policy(
             dns_filter_version: compute_dns_filter_version_strict(&state, device.id).await?, dns_upstream_provider,
             packages_to_uninstall, lock_override, lock_override_until_ms,
             app_groups: crate::handlers::app_groups::groups_for_device(&state, device.id).await.iter().map(|g| AppGroupPolicy::from_group(g, now_ms)).collect(),
-            vpn_bypass_packages: policy.vpn_bypass_packages(), permission_policy,
+            vpn_bypass_packages, permission_policy,
         })
     }.await;
     match response {
@@ -511,7 +512,7 @@ pub async fn dns_events(
 pub async fn status(
     State(state): State<AppState>,
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
-    Json(report): Json<StatusReportRequest>,
+    Json(mut report): Json<StatusReportRequest>,
 ) -> impl IntoResponse {
     let installed_apps_json = report
         .installed_apps
@@ -559,7 +560,7 @@ pub async fn status(
 
     // Older launchers omit this field entirely. Preserve their last known
     // snapshot rather than treating absence as an empty current result set.
-    let permission_results = validated_permission_results(report.permission_results);
+    let permission_results = validated_permission_results(report.permission_results.take());
     if let Some(results) = permission_results.results {
         if let Ok(results_json) = serde_json::to_string(&results) {
             sqlx::query(
@@ -1145,8 +1146,7 @@ pub async fn tracked_app_updates(
         {
             continue;
         }
-        let splits = app.latest_splits();
-        if !splits.is_empty() && !can_install_splits {
+        if release.manifest.files.len() > 1 && !can_install_splits {
             continue;
         }
         let Some(tag) = app.latest_release_tag.clone() else {
@@ -1158,10 +1158,7 @@ pub async fn tracked_app_updates(
         };
         let size = release.manifest.files.first().map(|file| file.size);
         let mut split_entries = Vec::new();
-        for (index, split) in splits.iter().enumerate() {
-            let Some(file) = release.manifest.files.get(index + 1) else {
-                continue;
-            };
+        for (index, file) in release.manifest.files.iter().skip(1).enumerate() {
             split_entries.push(TrackedAppSplit {
                 name: format!("split{index}"),
                 download_url: format!(

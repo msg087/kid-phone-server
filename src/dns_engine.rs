@@ -269,7 +269,8 @@ async fn validate_feed_url_for_fetch(raw: &str) -> Result<ValidatedFeedUrl, Stri
     }
     let host = url
         .host_str()
-        .ok_or_else(|| "feed URL has no host".to_string())?;
+        .ok_or_else(|| "feed URL has no host".to_string())?
+        .to_owned();
     if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
         return Err("localhost is not a permitted feed destination".to_string());
     }
@@ -280,11 +281,11 @@ async fn validate_feed_url_for_fetch(raw: &str) -> Result<ValidatedFeedUrl, Stri
         }
         return Ok(ValidatedFeedUrl {
             url,
-            host: host.to_string(),
+            host,
             addresses: vec![SocketAddr::new(ip, port)],
         });
     }
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|error| format!("cannot resolve feed host: {error}"))?
         .collect();
@@ -298,7 +299,7 @@ async fn validate_feed_url_for_fetch(raw: &str) -> Result<ValidatedFeedUrl, Stri
     }
     Ok(ValidatedFeedUrl {
         url,
-        host: host.to_string(),
+        host,
         addresses,
     })
 }

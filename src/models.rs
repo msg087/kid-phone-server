@@ -31,6 +31,7 @@ pub struct Device {
 #[derive(sqlx::FromRow, Clone, Default)]
 pub struct DevicePolicy {
     pub device_id: i64,
+    pub policy_state: String,
     pub allowlist_json: Option<String>,
     pub weekday_start_minutes: Option<i64>,
     pub weekday_end_minutes: Option<i64>,

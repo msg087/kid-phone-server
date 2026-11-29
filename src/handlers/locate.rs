@@ -140,7 +140,7 @@ pub async fn ring(
         Some("ring"),
     )
     .await;
-    Redirect::to(&format!("/devices/locate?device={id}"))
+    Redirect::to(&format!("/devices/locate?device={id}")).into_response()
 }
 
 pub async fn stop_ring(
@@ -159,7 +159,7 @@ pub async fn stop_ring(
         Some("stop_ring"),
     )
     .await;
-    Redirect::to(&format!("/devices/locate?device={id}"))
+    Redirect::to(&format!("/devices/locate?device={id}")).into_response()
 }
 
 pub async fn lock(
@@ -178,7 +178,7 @@ pub async fn lock(
         Some("lock"),
     )
     .await;
-    Redirect::to(&format!("/devices/locate?device={id}"))
+    Redirect::to(&format!("/devices/locate?device={id}")).into_response()
 }
 
 /// Gated the same way backup restore/delete already are in this project
