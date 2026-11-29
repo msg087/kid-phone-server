@@ -612,6 +612,7 @@ async fn main() {
         )
         .route("/api/devices/policy", get(handlers::device_api::policy))
         .route("/api/devices/status", post(handlers::device_api::status))
+        .route("/api/devices/wipe/{uuid}/claim", post(handlers::locate::claim_wipe))
         // Pack 09 integration hunk: authenticated durable child event ingestion.
         .route("/api/devices/events", post(handlers::parent_events::ingest))
         .route(

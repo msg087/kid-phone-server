@@ -557,6 +557,8 @@ pub struct StatusReportRequest {
     #[serde(default)]
     pub durable_commands_v1: bool,
     #[serde(default)]
+    pub online_wipe_v1: bool,
+    #[serde(default)]
     pub sdk_int: Option<i64>,
     #[serde(default)]
     pub abi_list: Option<Vec<String>>,

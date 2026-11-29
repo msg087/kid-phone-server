@@ -10,7 +10,7 @@
     <div class="page-header">
         <h1>Find My Device</h1>
     </div>
-    <p class="subtitle">Locate, ring, lock, or wipe a device. Commands are picked up the next time the device checks in (usually within a couple of minutes), not delivered instantly.</p>
+    <p class="subtitle">View reported locations, ring, or lock a device. Commands are picked up when the device checks in.</p>
 
     {% if devices.is_empty() %}
     <p class="empty-state">No devices yet.</p>
@@ -46,13 +46,20 @@
             <button type="submit" class="button-small">Lock</button>
         </form>
         <details>
-            <summary class="button-small button-danger" style="display:inline-block; cursor:pointer;">Wipe&hellip;</summary>
-            <form method="post" action="/devices/{{ device.id }}/command/wipe" style="margin-top:8px; min-width:280px;">
-                <div class="error" style="margin-bottom:8px;">This erases the device completely and can't be undone. There's no way to confirm afterward that it actually happened, since a wiped device can't check back in.</div>
-                <label for="confirm_wipe">Type the device name ({{ device.name }}) to confirm</label>
-                <input type="text" id="confirm_wipe" name="confirm_name" placeholder="{{ device.name }}">
-                <button type="submit" class="button-small button-danger">Wipe this device</button>
+            {% if let Some(generation) = wipe_generation %}
+            <summary>Factory reset…</summary>
+            <form method="post" action="/devices/{{ device.id }}/command/wipe">
+                <p>This erases the tablet. Authorization expires in two minutes. Delivery does not confirm erasure.</p>
+                <input type="hidden" name="generation" value="{{ generation }}">
+                <label>Type the device name <input required name="confirm_name" autocomplete="off"></label>
+                <label>Full parent password <input required type="password" name="password" autocomplete="current-password"></label>
+                <label>Fresh authenticator code <input required name="code" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code"></label>
+                <button type="submit" class="button-danger">Authorize factory reset</button>
             </form>
+            {% else %}
+            <summary>Remote wipe unavailable</summary>
+            <p>This device has not reported support for a freshly authorized remote wipe. Removing it from the dashboard does not erase it.</p>
+            {% endif %}
         </details>
     </div>
 
@@ -69,7 +76,9 @@
                 <td>{{ c.command }}</td>
                 <td>{{ c.requested_at }}</td>
                 <td>
-                    {% if let Some(result) = c.result %}
+                    {% if c.command == "wipe" %}
+                    {% if c.delivered_at.is_some() %}Authorization claimed; erasure not confirmed{% else %}Not claimed · authorization valid until {{ c.expires_at.as_deref().unwrap_or("unknown") }} UTC{% endif %}
+                    {% else if let Some(result) = c.result %}
                     Done ({{ result }})
                     {% else if let Some(delivered) = c.delivered_at %}
                     Delivered {{ delivered }}, waiting for confirmation

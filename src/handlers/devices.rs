@@ -101,13 +101,12 @@ pub async fn create_device(
         .fetch_one(&mut *tx)
         .await?;
 
-        // A fresh device has a complete but deliberately inactive authority
-        // row. It remains setup_required until the parent explicitly chooses
-        // an access mode, including the explicit empty allowlist action.
+        // New managed devices start with the launcher and no optional apps.
+        // Store [] explicitly: missing policy and unrestricted access are distinct.
         sqlx::query(
             "INSERT INTO device_policy \
-             (device_id, kiosk_desired, lock_task_features, policy_state, app_access_mode, policy_revision) \
-             VALUES (?, 1, ?, 'setup_required', 'allowlist', 1)",
+             (device_id, kiosk_desired, lock_task_features, policy_state, app_access_mode, allowlist_json, policy_revision) \
+             VALUES (?, 1, ?, 'active', 'allowlist', '[]', 1)",
         )
         .bind(id)
         .bind(DEFAULT_LOCK_TASK_FEATURES)

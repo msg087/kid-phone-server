@@ -261,7 +261,7 @@ async fn stage_release(
         app.hold_days.max(0)
     };
 
-    if reasons.is_empty() && hold_days == 0 {
+    if canonical_launcher || (reasons.is_empty() && hold_days == 0) {
         return publish(state, app, release).await;
     }
 
@@ -614,6 +614,17 @@ async fn sync_github_app(state: &AppState, app: &TrackedApp) -> Result<(), Strin
     // own "pre-release") never changes name between pushes, but GitHub gives the replaced asset a
     // new id every time, so this still correctly detects a new build even when the tag doesn't.
     let key = release_key(&release.tag_name, Some(asset.id));
+    // A launcher held for ordinary catalog review by a previous server version
+    // must not stay pending forever. Approval still runs all publication checks.
+    if app
+        .github_repo
+        .eq_ignore_ascii_case(crate::handlers::device_api::PRODUCTION_LAUNCHER_REPOSITORY)
+        && app.pending_release_tag.as_deref() == Some(release.tag_name.as_str())
+        && app.pending_release_asset_id == Some(asset.id)
+        && prd_version(&release.tag_name).is_some()
+    {
+        return publish_pending(state, app).await;
+    }
     let seen = [
         app.latest_release_tag
             .as_deref()

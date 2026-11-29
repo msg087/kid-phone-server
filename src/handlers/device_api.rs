@@ -143,14 +143,14 @@ pub async fn policy(
         {
             return Err(sqlx::Error::Protocol("invalid persisted policy authority state".into()));
         }
-        let (v2, durable): (bool, bool) = sqlx::query_as(
-            "SELECT launcher_policy_v2, durable_commands_v1 FROM device_capabilities WHERE device_id = ?",
+        let (v2, online_wipe): (bool, bool) = sqlx::query_as(
+            "SELECT launcher_policy_v2, online_wipe_v1 FROM device_capabilities WHERE device_id = ?",
         )
         .bind(device.id)
         .fetch_optional(&mut *tx)
         .await?
         .unwrap_or((false, false));
-        let allowlist = match (&policy_state[..], &app_access_mode[..], policy.allowlist_json.as_deref()) {
+        let mut allowlist = match (&policy_state[..], &app_access_mode[..], policy.allowlist_json.as_deref()) {
             (_, "unrestricted", _) => None,
             (_, "allowlist", Some(json)) => {
                 let values = serde_json::from_str::<Vec<String>>(json)
@@ -165,10 +165,14 @@ pub async fn policy(
             ("setup_required", "allowlist", None) if v2 => Some(Vec::new()),
             _ => return Err(sqlx::Error::Protocol("missing allowlist authority".into())),
         };
-        // Old launchers interpret [] as unrestricted. Do not silently issue an
-        // unsafe policy: they retain their last valid policy and must upgrade.
+        // An older launcher can omit its capability bit and interpret [] as unrestricted.
+        // For an explicitly active minimal policy, the mandatory HOME package alone
+        // expresses the same zero-optional-app policy without sending an ambiguous [].
         if !v2 && matches!(&allowlist, Some(values) if values.is_empty()) {
-            return Err(sqlx::Error::Protocol("legacy launcher cannot enforce empty allowlist".into()));
+            if policy_state != "active" {
+                return Err(sqlx::Error::Protocol("legacy launcher cannot enforce setup policy".into()));
+            }
+            allowlist = Some(vec![PRODUCTION_LAUNCHER_PACKAGE.to_owned()]);
         }
         let permission_policy = permission_policy_for_device_transaction(&mut tx, device.id).await?;
         let global = if policy.custom_schedule_enabled {
@@ -196,8 +200,8 @@ pub async fn policy(
              (SELECT enrollment_generation FROM devices WHERE id = ?) \
              AND state IN ('pending', 'delivered', 'accepted') \
              AND (expires_at IS NULL OR expires_at > datetime('now')) \
-             AND (? OR (command NOT IN ('wipe'))) ORDER BY requested_at ASC LIMIT 1",
-        ).bind(device.id).bind(device.id).bind(durable).fetch_optional(&mut *tx).await?;
+             AND (command != 'wipe' OR (? AND wipe_admin_id IS NOT NULL AND state='pending' AND expires_at IS NOT NULL)) ORDER BY requested_at ASC LIMIT 1",
+        ).bind(device.id).bind(device.id).bind(online_wipe).fetch_optional(&mut *tx).await?;
         let pending_command = pending.map(|cmd| PendingCommand { id: cmd.id, command: cmd.command, command_uuid: cmd.command_uuid, expires_at: cmd.expires_at });
         tx.commit().await?;
         let vpn_bypass_packages = policy.vpn_bypass_packages();
@@ -703,8 +707,8 @@ async fn store_compliance(
             .ok_or(StatusCode::BAD_REQUEST)
         })
         .transpose()?;
-    let result = sqlx::query("INSERT INTO device_capabilities(device_id, launcher_policy_v2, durable_commands_v1, sdk_int, abi_json, build_fingerprint, capabilities_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, NULL, datetime('now')) ON CONFLICT(device_id) DO UPDATE SET launcher_policy_v2=excluded.launcher_policy_v2, durable_commands_v1=excluded.durable_commands_v1, sdk_int=excluded.sdk_int, abi_json=excluded.abi_json, build_fingerprint=excluded.build_fingerprint, updated_at=excluded.updated_at")
-        .bind(device_id).bind(report.launcher_policy_v2).bind(report.durable_commands_v1).bind(sdk).bind(abis).bind(build).execute(&state.db).await;
+    let result = sqlx::query("INSERT INTO device_capabilities(device_id, launcher_policy_v2, durable_commands_v1, online_wipe_v1, sdk_int, abi_json, build_fingerprint, capabilities_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, datetime('now')) ON CONFLICT(device_id) DO UPDATE SET launcher_policy_v2=excluded.launcher_policy_v2, durable_commands_v1=excluded.durable_commands_v1, online_wipe_v1=excluded.online_wipe_v1, sdk_int=excluded.sdk_int, abi_json=excluded.abi_json, build_fingerprint=excluded.build_fingerprint, updated_at=excluded.updated_at")
+        .bind(device_id).bind(report.launcher_policy_v2).bind(report.durable_commands_v1).bind(report.online_wipe_v1).bind(sdk).bind(abis).bind(build).execute(&state.db).await;
     if result.is_err() {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -821,6 +825,60 @@ mod permission_result_tests {
             results.results.unwrap().len(),
             super::MAX_PERMISSION_RESULTS
         );
+    }
+
+    #[tokio::test]
+    async fn new_devices_have_no_optional_apps_even_without_a_capability_report() {
+        use axum::Extension;
+        use axum::extract::{Form, State};
+        use axum::response::IntoResponse;
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let state = crate::AppState {
+            db,
+            trusted_proxies: vec![],
+            canonical_origin: "https://example.test".into(),
+            shutdown: tokio::sync::watch::channel(false).0,
+            command_notify: tokio::sync::broadcast::channel(1).0,
+            dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
+        };
+        let form = serde_json::from_value(serde_json::json!({"name":"fixture"})).unwrap();
+        let response = crate::handlers::devices::create_device(State(state.clone()), Form(form))
+            .await
+            .into_response();
+        assert!(response.status().is_redirection());
+        let device: crate::models::Device = sqlx::query_as("SELECT * FROM devices")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        for capable in [false, true] {
+            if capable {
+                sqlx::query(
+                    "INSERT INTO device_capabilities(device_id,launcher_policy_v2) VALUES(1,1)",
+                )
+                .execute(&state.db)
+                .await
+                .unwrap();
+            }
+            let response = super::policy(
+                State(state.clone()),
+                Extension(super::AuthedDevice(device.clone())),
+            )
+            .await
+            .into_response();
+            assert!(response.status().is_success());
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let policy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(policy["policy_state"], "active");
+            let expected = if capable {
+                vec![]
+            } else {
+                vec![super::PRODUCTION_LAUNCHER_PACKAGE]
+            };
+            assert_eq!(policy["allowlist"], serde_json::json!(expected));
+        }
     }
 
     #[tokio::test]
@@ -1108,8 +1166,8 @@ pub async fn tracked_app_updates(
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
 ) -> impl IntoResponse {
     let apps = sqlx::query_as::<_, TrackedApp>(
-        "SELECT ta.* FROM tracked_apps ta \
-         WHERE ta.enabled = 1 AND ta.latest_release_id IS NOT NULL",
+        "SELECT ta.* FROM tracked_apps ta JOIN tracked_app_releases r \
+         ON r.release_id=ta.latest_release_id AND r.tracked_app_id=ta.id ORDER BY r.version_code DESC, ta.id",
     )
     .fetch_all(&state.db)
     .await
@@ -1140,6 +1198,9 @@ pub async fn tracked_app_updates(
             continue;
         };
         let canonical_launcher = is_verified_production_launcher(&app, &release);
+        if canonical_launcher && updates.iter().any(|u| u.is_launcher) {
+            continue;
+        }
         if (!canonical_launcher && app_is_blocked(&state, device.id, &app.package_name).await)
             || (!app.enabled && !canonical_launcher)
             || (!app_is_assigned(&state, device.id, app.id).await && !canonical_launcher)

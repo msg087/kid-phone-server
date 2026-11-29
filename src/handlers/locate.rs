@@ -26,6 +26,7 @@ struct LocateTemplate {
     selected_id: i64,
     commands: Vec<DeviceCommand>,
     wipe_error: Option<String>,
+    wipe_generation: Option<String>,
 }
 
 async fn render_locate_page(
@@ -54,6 +55,9 @@ async fn render_locate_page(
     };
 
     let selected_id = selected.as_ref().map(|d| d.id).unwrap_or(0);
+    let wipe_generation = sqlx::query_scalar::<_, String>(
+        "SELECT d.enrollment_generation FROM devices d JOIN device_capabilities c ON c.device_id=d.id WHERE d.id=? AND d.enrollment_generation!='' AND c.online_wipe_v1=1",
+    ).bind(selected_id).fetch_optional(&state.db).await.ok().flatten();
 
     Html(
         LocateTemplate {
@@ -63,6 +67,7 @@ async fn render_locate_page(
             selected_id,
             commands,
             wipe_error,
+            wipe_generation,
         }
         .render()
         .unwrap(),
@@ -181,15 +186,12 @@ pub async fn lock(
     Redirect::to(&format!("/devices/locate?device={id}")).into_response()
 }
 
-/// Gated the same way backup restore/delete already are in this project
-/// (`templates/backups.html`) - the admin must type the device's exact name
-/// before this actually queues anything. Wipe is irreversible and the device
-/// can never acknowledge it (it's gone), so this confirmation is the only
-/// safety net there is.
+/// Bind fresh password + TOTP proof to the named enrollment and consume the TOTP
+/// step in the same transaction that creates the short-lived authorization.
 pub async fn wipe(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Extension(CurrentAdmin(_admin)): Extension<CurrentAdmin>,
+    Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
     Form(form): Form<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let device = sqlx::query_as::<_, Device>("SELECT * FROM devices WHERE id = ?")
@@ -214,15 +216,64 @@ pub async fn wipe(
         .into_response();
     }
 
-    // No caller-controlled "fresh" boolean is accepted. The authentication
-    // boundary for a fresh destructive-action proof belongs to integration.
-    render_locate_page(
-        &state,
-        Some(id),
-        Some("Wipe was not queued: fresh parent proof is not wired yet.".to_string()),
-    )
-    .await
-    .into_response()
+    let Some(secret) = admin.totp_secret.as_deref().filter(|_| admin.totp_enabled) else {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    };
+    if security::is_account_locked(&state.db, admin.id).await {
+        return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let now = chrono::Utc::now().timestamp();
+    let code = security::totp_for_secret(secret, &admin.username).generate(now as u64);
+    let password_ok = form
+        .get("password")
+        .is_some_and(|p| security::verify_password(p, &admin.password_hash));
+    if !password_ok || form.get("code").map(|s| s.trim()) != Some(code.as_str()) {
+        security::record_failed_login(&state.db, admin.id).await;
+        return render_locate_page(
+            &state,
+            Some(id),
+            Some("Password or authenticator code was incorrect. Nothing was queued.".into()),
+        )
+        .await
+        .into_response();
+    }
+    let generation = form.get("generation").map(String::as_str).unwrap_or("");
+    let result: Result<bool, sqlx::Error> = async {
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let step = now / 30;
+        let proof = sqlx::query("UPDATE admin_users SET last_totp_step=? WHERE id=? AND auth_version=? AND totp_enabled=1 AND password_hash=? AND totp_secret=? AND (locked_until IS NULL OR locked_until<=datetime('now')) AND (last_totp_step IS NULL OR last_totp_step<?) AND unixepoch()/30=?")
+            .bind(step).bind(admin.id).bind(admin.auth_version).bind(&admin.password_hash).bind(secret).bind(step).bind(step).execute(&mut *tx).await?;
+        if proof.rows_affected()!=1 { return Ok(false); }
+        let queued = sqlx::query("INSERT INTO device_commands(device_id,command,command_uuid,enrollment_generation,expires_at,state,wipe_admin_id) SELECT d.id,'wipe',lower(hex(randomblob(16))),d.enrollment_generation,datetime('now','+2 minutes'),'pending',? FROM devices d JOIN device_capabilities c ON c.device_id=d.id WHERE d.id=? AND d.name=? AND d.enrollment_generation=? AND d.enrollment_generation!='' AND c.online_wipe_v1=1")
+            .bind(admin.id).bind(id).bind(confirm).bind(generation).execute(&mut *tx).await?;
+        if queued.rows_affected()!=1 {return Ok(false);}
+        tx.commit().await?;
+        Ok(true)
+    }.await;
+    match result {
+        Ok(true) => {
+            let _ = state.command_notify.send(id);
+            Redirect::to(&format!("/devices/locate?device={id}")).into_response()
+        }
+        Ok(false) => render_locate_page(&state, Some(id), Some("Nothing queued. Refresh the device page and enter a new, unused authenticator code.".into())).await.into_response(),
+        Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Redeeming the authorization is single-use. A lost response must not trigger an offline retry.
+pub async fn claim_wipe(
+    State(state): State<AppState>,
+    Extension(security::AuthedDevice(device)): Extension<security::AuthedDevice>,
+    Path(uuid): Path<String>,
+    Json(generation): Json<String>,
+) -> impl IntoResponse {
+    let result = sqlx::query_scalar::<_, i64>("UPDATE device_commands SET state='accepted', accepted_at=datetime('now'), delivered_at=datetime('now') WHERE command_uuid=? AND device_id=? AND command='wipe' AND wipe_admin_id IS NOT NULL AND state='pending' AND enrollment_generation=? AND enrollment_generation=(SELECT enrollment_generation FROM devices WHERE id=? AND token_hash=?) AND expires_at>datetime('now') RETURNING unixepoch(expires_at)-unixepoch()")
+        .bind(uuid).bind(device.id).bind(generation).bind(device.id).bind(device.token_hash).fetch_optional(&state.db).await;
+    match result {
+        Ok(Some(seconds)) => Json(seconds).into_response(),
+        Ok(None) => axum::http::StatusCode::FORBIDDEN.into_response(),
+        Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// Keeps the location trail bounded - same shape as the other scheduled
@@ -241,6 +292,81 @@ pub async fn run_location_pruning(state: AppState) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn wipe_needs_both_factors_and_a_single_live_enrollment_claim() {
+        use super::*;
+        use crate::models::AdminUser;
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let secret = security::generate_totp_secret_base32();
+        sqlx::query("INSERT INTO admin_users(username,password_hash,totp_enabled,totp_secret) VALUES('parent',?,1,?)")
+            .bind(security::hash_password("fixture password")).bind(&secret).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO devices(name,token_hash,enrollment_generation) VALUES('tablet','fixture','gen')")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO device_capabilities(device_id,online_wipe_v1) VALUES(1,1)")
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = AppState {
+            db: db.clone(),
+            trusted_proxies: vec![],
+            canonical_origin: "https://example.test".into(),
+            shutdown: tokio::sync::watch::channel(false).0,
+            command_notify: tokio::sync::broadcast::channel(1).0,
+            dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
+        };
+        let admin: AdminUser = sqlx::query_as("SELECT * FROM admin_users")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let code = security::totp_for_secret(&secret, "parent")
+            .generate_current()
+            .unwrap();
+        for (password, otp, expected_count) in [
+            ("wrong", &code[..], 0),
+            ("fixture password", "invalid", 0),
+            ("fixture password", &code[..], 1),
+            ("fixture password", &code[..], 1),
+        ] {
+            let form = HashMap::from([
+                ("password".into(), password.into()),
+                ("code".into(), otp.into()),
+                ("generation".into(), "gen".into()),
+                ("confirm_name".into(), "tablet".into()),
+            ]);
+            let _ = wipe(
+                State(state.clone()),
+                Path(1),
+                Extension(CurrentAdmin(admin.clone())),
+                Form(form),
+            )
+            .await;
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM device_commands")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(n, expected_count);
+        }
+        let device: Device = sqlx::query_as("SELECT * FROM devices")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let uuid: String = sqlx::query_scalar("SELECT command_uuid FROM device_commands")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        for (generation, status) in [("old", 403), ("gen", 200), ("gen", 403)] {
+            let res = claim_wipe(
+                State(state.clone()),
+                Extension(security::AuthedDevice(device.clone())),
+                Path(uuid.clone()),
+                Json(generation.into()),
+            )
+            .await
+            .into_response();
+            assert_eq!(res.status().as_u16(), status);
+        }
+    }
     use super::queue_command;
 
     #[tokio::test]

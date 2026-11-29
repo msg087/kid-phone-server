@@ -54,7 +54,7 @@ async fn hosted_launcher(
     state: &AppState,
 ) -> Result<Option<crate::releases::ReleaseFile>, sqlx::Error> {
     let apps = sqlx::query_as::<_, TrackedApp>(
-        "SELECT * FROM tracked_apps WHERE latest_release_id IS NOT NULL",
+        "SELECT a.* FROM tracked_apps a JOIN tracked_app_releases r ON r.release_id=a.latest_release_id AND r.tracked_app_id=a.id ORDER BY r.version_code DESC, a.id",
     )
     .fetch_all(&state.db)
     .await?;
