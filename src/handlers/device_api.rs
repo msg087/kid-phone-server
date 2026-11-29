@@ -530,8 +530,8 @@ pub async fn status(
     let status_write = sqlx::query(
         "INSERT INTO device_status \
          (device_id, lock_reason, kiosk_engaged, installed_apps_json, app_version, app_version_code, \
-          offline_override_used, usage_access_granted) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          offline_override_used, usage_access_granted, dns_forwarding_status) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(device.id)
     .bind(&report.lock_reason)
@@ -541,6 +541,9 @@ pub async fn status(
     .bind(report.app_version_code)
     .bind(report.offline_override_used)
     .bind(report.usage_access_granted)
+    .bind(report.dns_forwarding_status.as_deref().filter(|value| {
+        matches!(*value, "forwarded" | "forward_failed" | "not_observed" | "no_tunnel")
+    }))
     .execute(&state.db)
     .await;
     if let Err(error) = status_write {

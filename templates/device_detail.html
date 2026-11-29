@@ -45,6 +45,14 @@
         <p>App version: {{ v }}</p>
         {% endif %}
         <p class="subtitle">Last reported {{ status.reported_at }}</p>
+        <p>DNS filter policy: {% if vpn_filter_enabled %}Enabled{% else %}Disabled{% endif %}.
+        At last check-in: {% match status.dns_forwarding_status.as_deref() %}
+        {% when Some with ("forwarded") %}Last allowed DNS query forwarded successfully.
+        {% when Some with ("forward_failed") %}Last allowed DNS query failed.
+        {% when Some with ("no_tunnel") %}No filter tunnel running.
+        {% when Some with ("not_observed") %}Tunnel open; no forwarding result yet.
+        {% else %}Forwarding health not reported.
+        {% endmatch %}</p>
         {% else %}
         <p class="subtitle">No status reported yet.</p>
         {% endif %}

@@ -107,6 +107,7 @@ pub struct GlobalSchedule {
 
 #[derive(sqlx::FromRow, Clone)]
 pub struct DeviceStatus {
+    pub dns_forwarding_status: Option<String>,
     pub id: i64,
     pub device_id: i64,
     pub lock_reason: String,
@@ -534,6 +535,7 @@ pub struct PendingCommand {
 
 #[derive(Deserialize)]
 pub struct StatusReportRequest {
+    pub dns_forwarding_status: Option<String>,
     pub lock_reason: String,
     pub kiosk_engaged: bool,
     pub installed_apps: Option<Vec<InstalledApp>>,
