@@ -43,6 +43,8 @@ struct CatalogApp {
     id: i64,
     package_name: String,
     title: String,
+    eligible: bool,
+    request_status: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -113,12 +115,19 @@ pub async fn search(
 async fn catalog_search(state: &AppState, device_id: i64, q: &str) -> Response {
     let like = format!("%{}%", escape_like(q));
     let apps = sqlx::query_as::<_, CatalogApp>(
-        "SELECT id, package_name, title FROM child_catalog_releases
-         WHERE package_name NOT IN (SELECT package_name FROM device_self_install_blocks WHERE device_id = ?)
-           AND (title LIKE ? ESCAPE '\\' OR package_name LIKE ? ESCAPE '\\')
+        "SELECT t.id, t.package_name, t.name AS title, r.id IS NOT NULL AS eligible, a.status AS request_status
+         FROM tracked_apps t LEFT JOIN child_catalog_releases r ON r.id=t.id
+         LEFT JOIN app_requests a ON a.package_name=t.package_name AND a.device_id=?
+         WHERE t.enabled AND NOT t.is_launcher AND t.package_name NOT IN ('', 'com.kidslauncher.mdm')
+           AND (r.id IS NOT NULL OR t.family_catalog OR EXISTS
+                (SELECT 1 FROM device_tracked_apps d WHERE d.tracked_app_id=t.id AND d.device_id=?))
+           AND t.package_name NOT IN (SELECT package_name FROM device_self_install_blocks WHERE device_id = ?)
+           AND (t.name LIKE ? ESCAPE '\\' OR t.package_name LIKE ? ESCAPE '\\')
          ORDER BY title COLLATE NOCASE
          LIMIT 50",
     )
+    .bind(device_id)
+    .bind(device_id)
     .bind(device_id)
     .bind(&like)
     .bind(&like)
@@ -145,8 +154,10 @@ async fn catalog_search(state: &AppState, device_id: i64, q: &str) -> Response {
                 developer: String::new(),
                 action: if selected.contains(&app.id) {
                     "installing"
-                } else {
+                } else if app.eligible {
                     "install"
+                } else {
+                    request_action(app.request_status.as_deref())
                 },
             })
             .collect::<Vec<_>>(),
@@ -302,7 +313,7 @@ async fn select_or_request(
     }
     let unavailable: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM tracked_apps WHERE package_name = ?
-          AND (self_selection_enabled OR NOT enabled))",
+          AND ((self_selection_enabled AND NOT family_catalog) OR NOT enabled OR is_launcher))",
     )
     .bind(package)
     .fetch_one(&mut *tx)
@@ -329,7 +340,17 @@ async fn select_or_request(
     if pending >= MAX_PENDING_REQUESTS {
         return Ok(Some(StatusCode::TOO_MANY_REQUESTS));
     }
-    let Some(app) = listing else {
+    let catalog_title: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM tracked_apps WHERE package_name=? AND enabled AND family_catalog AND NOT is_launcher LIMIT 1",
+    )
+    .bind(package)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (title, developer) = if let Some(title) = catalog_title.as_deref() {
+        (title, "")
+    } else if let Some(app) = listing {
+        (app.title.as_str(), app.developer.as_str())
+    } else {
         return Ok(None);
     };
     let request_id: i64 = sqlx::query_scalar(
@@ -338,8 +359,8 @@ async fn select_or_request(
     )
     .bind(device_id)
     .bind(package)
-    .bind(&app.title)
-    .bind(&app.developer)
+    .bind(title)
+    .bind(developer)
     .fetch_one(&mut *tx)
     .await?;
     crate::handlers::parent_events::record_request_event(
@@ -537,5 +558,19 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(assignments, 0);
+
+        sqlx::query("INSERT INTO tracked_apps(name,package_name,github_repo,family_catalog) VALUES ('Family puzzle','org.example.puzzle','',1)")
+            .execute(&db).await.unwrap();
+        let catalog = super::catalog_search(&state, 2, "puzzle").await;
+        let body = axum::body::to_bytes(catalog.into_body(), 4096).await.unwrap();
+        let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows[0]["action"], "ask");
+        assert_eq!(super::select_or_request(&state, 2, "org.example.puzzle", None).await.unwrap(), Some(StatusCode::NO_CONTENT));
+        let catalog = super::catalog_search(&state, 2, "puzzle").await;
+        let body = axum::body::to_bytes(catalog.into_body(), 4096).await.unwrap();
+        let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows[0]["action"], "asked");
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM device_tracked_apps WHERE device_id=2")
+            .fetch_one(&db).await.unwrap(), 0);
     }
 }

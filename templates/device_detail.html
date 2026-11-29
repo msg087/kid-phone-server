@@ -206,7 +206,7 @@
                     <span data-app-name>{{ app.label }}</span>
                     <strong data-block-label {% if !app.catalog_blocked %}hidden{% endif %}>Blocked on this phone</strong>
                     <span class="app-status" data-installing="{{ app.is_installing }}" data-failed="{{ app.install_failed }}" data-awaiting="{{ app.awaiting_install }}" data-update="{{ app.is_update }}"{% if let Some(tid) = app.tracked_app_id %} data-tracked-app-id="{{ tid }}"{% endif %}>{{ app.status_label }}</span>
-                    {% if app.show_no_release_hint %} <span class="subtitle">(no release yet - won't install until one's added)</span>{% endif %}
+                    {% if app.show_no_release_hint %} <span class="subtitle">(requires a verified release before installation)</span>{% endif %}
                 </label>
                 {% if !app.package_name.is_empty() %}
                 <button type="button" data-app-remove class="button-small button-secondary" {% if app.checked || app.catalog_blocked %}hidden{% endif %}>{% if app.preinstalled %}Block on this phone{% else if app.is_update %}Uninstall and block{% else %}Block on this phone{% endif %}</button>

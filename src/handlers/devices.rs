@@ -607,7 +607,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
         let blocked = catalog_blocks.contains(&t.package_name)
             || pending_uninstalls.contains(&t.package_name);
         let selected = selected_app_ids.contains(&t.id) && !blocked;
-        let has_release = t.latest_release_tag.is_some();
+        let has_release = t.latest_release_id.is_some();
         // A stale device report must never make a parent-removed app appear
         // to be installing. Keep genuinely assigned apps' progress intact.
         let progress = selected.then(|| install_progress.get(&t.id)).flatten();
@@ -621,6 +621,9 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             Some((percent, false, _, source)) => {
                 (format!("Downloading {percent}%{source}"), true, false)
             }
+            None if selected && !t.enabled => ("Assigned · updates disabled".to_string(), false, false),
+            None if selected && !has_release => ("Assigned · no verified release".to_string(), false, false),
+            None if selected => ("Assigned · waiting for install report".to_string(), false, false),
             None => ("Not installed".to_string(), false, false),
         };
         let failure_text = match progress {
@@ -635,7 +638,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             install_failed,
             failure_text,
             is_update: false,
-            awaiting_install: selected && has_release && !install_failed,
+            awaiting_install: selected && t.enabled && has_release && !install_failed,
             checked: selected,
             tracked_app_id: Some(t.id),
             show_no_release_hint: !has_release,

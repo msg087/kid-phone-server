@@ -176,6 +176,8 @@ async fn verify_one(path: &str) -> Result<ApkInfo, String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let digests: Vec<&str> = stdout
         .lines()
+        // Google Play source stamps identify the distributor, not an additional APK signer.
+        .filter(|line| line.starts_with("Signer #"))
         .filter_map(|line| {
             line.split_once(" certificate SHA-256 digest: ")
                 .map(|(_, d)| d)
@@ -406,6 +408,15 @@ mod tests {
                 "--ks-pass",
                 "pass:ephemeral-password",
                 "--key-pass",
+                "pass:ephemeral-password",
+                "--ks-key-alias",
+                "fixture",
+                "--stamp-signer",
+                "--ks",
+            ])
+            .arg(&keystore)
+            .args([
+                "--ks-pass",
                 "pass:ephemeral-password",
                 "--ks-key-alias",
                 "fixture",
