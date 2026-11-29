@@ -272,14 +272,21 @@ async fn add_family_play_app(
     // Serialize with request approvals so a simultaneous phone-only approval cannot
     // create another track with the same identity and conflicting catalog visibility.
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some((id, family, launcher)) = sqlx::query_as::<_, (i64,bool,bool)>(
-        "SELECT id, family_catalog, is_launcher FROM tracked_apps WHERE package_name = ? ORDER BY is_launcher DESC, id LIMIT 1"
-    ).bind(package).fetch_optional(&mut *tx).await? {
-        if !family && !launcher {
-            sqlx::query("UPDATE tracked_apps SET family_catalog = 1 WHERE id = ?").bind(id).execute(&mut *tx).await?;
+    if let Some((id, family)) = sqlx::query_as::<_, (i64, bool)>(
+        "SELECT id, family_catalog FROM tracked_apps WHERE package_name = ? ORDER BY id LIMIT 1",
+    )
+    .bind(package)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        if !family {
+            sqlx::query("UPDATE tracked_apps SET family_catalog = 1 WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
-        return Ok((id,false));
+        return Ok((id, false));
     }
     let id = sqlx::query_scalar(
         "INSERT INTO tracked_apps (name, package_name, source_type, github_repo, hold_days) \

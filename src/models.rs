@@ -13,6 +13,8 @@ pub struct AdminUser {
     pub totp_enabled: bool,
     pub failed_login_attempts: i64,
     pub locked_until: Option<String>,
+    pub auth_version: i64,
+    pub last_totp_step: Option<i64>,
 }
 
 #[derive(sqlx::FromRow, Clone)]
@@ -218,6 +220,12 @@ pub struct TrackedApp {
     /// [TrackedApp::latest_splits]/[TrackedApp::pending_splits]. See migrations/0026_split_apks.sql.
     pub latest_release_splits_json: Option<String>,
     pub pending_release_splits_json: Option<String>,
+    /// Immutable byte manifest selected for device delivery. Older catalog rows
+    /// without one are withheld until a release is verified again.
+    pub latest_release_id: Option<String>,
+    /// Verified but not yet selected release. A review decision cannot invent
+    /// this value; it is derived from the finalized file hashes.
+    pub pending_release_id: Option<String>,
 }
 
 /// One split APK of a release, stored next to its base APK.
@@ -359,6 +367,13 @@ pub struct DeviceCommand {
     pub delivered_at: Option<String>,
     pub acknowledged_at: Option<String>,
     pub result: Option<String>,
+    pub command_uuid: Option<String>,
+    pub enrollment_generation: Option<String>,
+    pub expires_at: Option<String>,
+    pub accepted_at: Option<String>,
+    pub executed_at: Option<String>,
+    pub state: String,
+    pub outcome_detail: Option<String>,
 }
 
 /// One entry in a device's self-reported installed-app list, used to build
@@ -398,17 +413,28 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 pub struct EnrollRequest {
     pub enrollment_code: String,
+    /// Device-generated 256-bit recovery secret, persisted before the first
+    /// request. Older launchers omit it and retain one-shot-only behavior.
+    #[serde(default)]
+    pub recovery_proof: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct EnrollResponse {
     pub device_id: i64,
     pub device_token: String,
+    pub enrollment_generation: String,
 }
 
 #[derive(Serialize)]
 pub struct PolicyResponse {
     pub allowlist: Option<Vec<String>>,
+    /// Additive v2 fields. Old launchers ignore them; they never receive an empty
+    /// allowlist as a permissive fallback.
+    pub policy_state: String,
+    pub app_access_mode: String,
+    pub policy_revision: i64,
+    pub policy_epoch: String,
     pub weekday_start_minutes: Option<i64>,
     pub weekday_end_minutes: Option<i64>,
     pub weekend_start_minutes: Option<i64>,
@@ -501,6 +527,8 @@ impl AppGroupPolicy {
 pub struct PendingCommand {
     pub id: i64,
     pub command: String,
+    pub command_uuid: Option<String>,
+    pub expires_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -522,6 +550,21 @@ pub struct StatusReportRequest {
     /// recent permission-result snapshot.
     #[serde(default)]
     pub permission_results: Option<Vec<PermissionResultReport>>,
+    /// Capability and compliance evidence. Omitted by legacy launchers.
+    #[serde(default)]
+    pub launcher_policy_v2: bool,
+    #[serde(default)]
+    pub durable_commands_v1: bool,
+    #[serde(default)]
+    pub sdk_int: Option<i64>,
+    #[serde(default)]
+    pub abi_list: Option<Vec<String>>,
+    #[serde(default)]
+    pub build_fingerprint: Option<String>,
+    #[serde(default)]
+    pub control_failures: Option<Vec<ControlFailureReport>>,
+    #[serde(default)]
+    pub last_applied_policy_revision: Option<i64>,
 }
 
 /// One runtime-permission application result reported by the launcher.
@@ -586,8 +629,18 @@ pub struct LockedReportRequest {
 #[derive(Deserialize)]
 pub struct CommandResultRequest {
     pub command_id: i64,
+    #[serde(default)]
+    pub command_uuid: Option<String>,
+    #[serde(default)]
+    pub phase: Option<String>,
     pub success: bool,
     pub message: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub struct ControlFailureReport {
+    pub control: String,
+    pub reason: String,
 }
 
 /// Reported by the device during a tracked app's download, or once if the install ultimately
@@ -631,6 +684,9 @@ pub struct DnsEventReport {
 pub struct DnsBlocklistCategory {
     pub category: String,
     pub domains: Vec<String>,
+    /// Explicit exceptions are sent with the snapshot so a child allow rule
+    /// can override a blocked ancestor without opening siblings.
+    pub allow_domains: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -649,6 +705,10 @@ pub struct TrackedAppUpdate {
     /// `MdmSyncWorker.checkForTrackedAppUpdates`.
     pub package_name: String,
     pub release_tag: String,
+    /// Immutable identity for the exact bytes named by every URL in this row.
+    /// New launchers bind install attempts and results to this value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<String>,
     pub download_url: String,
     /// Size of `download_url`'s file in bytes - with the splits' sizes, lets the phone show true
     /// overall progress and time left (launcher v0.55.2+).
@@ -675,6 +735,7 @@ pub struct DirectDownloads {
     /// Same value as [TrackedAppUpdate::release_tag], so the phone can tell the links are for the
     /// release it's about to install.
     pub release_tag: String,
+    pub release_id: String,
     /// Base APK first, then the splits in [TrackedAppUpdate::splits] order.
     pub files: Vec<DirectDownloadFile>,
 }

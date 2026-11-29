@@ -20,7 +20,7 @@
             <span class="device-status">{{ request.developer }} · <code>{{ request.package_name }}</code> · requested for {{ request.device_name }}</span>
             <form method="post" action="/apps/requests/{{ request.id }}" class="inline-controls" style="margin-top:12px;">
                 <button type="submit" name="decision" value="approve" class="button-small">Approve for this phone</button>
-                <button type="submit" name="decision" value="family" class="button-small button-secondary">Approve and add to family catalog</button>
+                <button type="submit" name="decision" value="family" class="button-small button-secondary">Approve and allow family self-selection</button>
                 <button type="submit" name="decision" value="deny" class="button-small button-secondary">Deny</button>
             </form>
         </section>

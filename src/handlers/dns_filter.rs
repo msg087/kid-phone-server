@@ -165,7 +165,7 @@ pub async fn create_blocklist(
     let url = form.get("url").cloned().unwrap_or_default();
     let (name, url) = (name.trim(), url.trim());
 
-    if !name.is_empty() && !url.is_empty() {
+    if !name.is_empty() && !url.is_empty() && dns_engine::validate_feed_url(&url).await.is_ok() {
         sqlx::query("INSERT INTO dns_blocklists (name, url, enabled) VALUES (?, ?, 1)")
             .bind(name)
             .bind(url)
@@ -227,7 +227,7 @@ pub async fn create_custom_domain(
         None => "/dns".to_string(),
     };
 
-    if !domain.is_empty() {
+    if dns_engine::normalize_domain(&domain).is_some() {
         sqlx::query(
             "INSERT INTO dns_custom_domains (domain, list_type, device_id) VALUES (?, ?, ?)",
         )

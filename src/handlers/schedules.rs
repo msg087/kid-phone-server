@@ -130,10 +130,8 @@ pub async fn show_schedules(
     )
 }
 
-/// Saves the global default. Doesn't individually notify every device over SSE (unlike a single
-/// device's own policy save) - the change only actually affects a device on its next sync, and
-/// nudging every enrolled device at once for what's usually an infrequent settings tweak isn't
-/// worth the churn; the existing periodic sync picks it up within its normal interval regardless.
+/// Saves the global default. Every affected device gets a new revision so a
+/// launcher cannot treat the changed effective schedule as an old policy.
 pub async fn save_global_schedule(
     State(state): State<AppState>,
     Extension(_admin): Extension<CurrentAdmin>,
@@ -141,7 +139,11 @@ pub async fn save_global_schedule(
 ) -> impl IntoResponse {
     let field = |k: &str| fields.get(k).cloned().unwrap_or_default();
 
-    sqlx::query(
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(_) => return Redirect::to("/schedules"),
+    };
+    if sqlx::query(
         "UPDATE global_schedule SET weekday_start_minutes = ?, weekday_end_minutes = ?, \
          weekend_start_minutes = ?, weekend_end_minutes = ?, bedtime_start_minutes = ?, \
          bedtime_end_minutes = ?, updated_at = datetime('now') WHERE id = 1",
@@ -152,9 +154,28 @@ pub async fn save_global_schedule(
     .bind(time_input_to_minutes(&field("weekend_end")))
     .bind(time_input_to_minutes(&field("bedtime_start")))
     .bind(time_input_to_minutes(&field("bedtime_end")))
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
-    .ok();
+    .is_err()
+    {
+        return Redirect::to("/schedules");
+    }
+    let device_ids: Vec<i64> = match sqlx::query_scalar(
+        "UPDATE device_policy SET policy_revision = policy_revision + 1, \
+         updated_at = datetime('now') WHERE NOT custom_schedule_enabled RETURNING device_id",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    {
+        Ok(ids) => ids,
+        Err(_) => return Redirect::to("/schedules"),
+    };
+    if tx.commit().await.is_err() {
+        return Redirect::to("/schedules");
+    }
+    for device_id in device_ids {
+        let _ = state.command_notify.send(device_id);
+    }
 
     Redirect::to("/schedules")
 }
@@ -171,7 +192,8 @@ pub async fn save_device_schedule(
     sqlx::query(
         "UPDATE device_policy SET custom_schedule_enabled = ?, weekday_start_minutes = ?, \
          weekday_end_minutes = ?, weekend_start_minutes = ?, weekend_end_minutes = ?, \
-         bedtime_start_minutes = ?, bedtime_end_minutes = ?, updated_at = datetime('now') \
+         bedtime_start_minutes = ?, bedtime_end_minutes = ?, \
+         policy_revision = policy_revision + 1, updated_at = datetime('now') \
          WHERE device_id = ?",
     )
     .bind(custom_enabled)

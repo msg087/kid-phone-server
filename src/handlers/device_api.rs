@@ -14,9 +14,9 @@ use crate::AppState;
 use crate::models::now_epoch_ms;
 use crate::models::{
     AppGroupPolicy, BrowserHistoryUpload, CommandResultRequest, DeviceCommand, DevicePolicy,
-    DnsBlocklistCategory, DnsEventReport, DnsFilterSettings, EnrollRequest, EnrollResponse,
-    GlobalSchedule, InstallProgressReport, InstalledApp, JournalEntryUpload, LockedReportRequest,
-    PendingCommand, PermissionResultReport, PlaySigninRequest, PlaySigninResponse, PolicyResponse,
+    DnsBlocklistCategory, DnsEventReport, EnrollRequest, EnrollResponse, GlobalSchedule,
+    InstallProgressReport, InstalledApp, JournalEntryUpload, LockedReportRequest, PendingCommand,
+    PermissionResultReport, PlaySigninRequest, PlaySigninResponse, PolicyResponse,
     StatusReportRequest, TrackedApp, TrackedAppSplit, TrackedAppUpdate,
 };
 use crate::permissions::{self, PermissionState};
@@ -29,28 +29,75 @@ pub async fn enroll(
     State(state): State<AppState>,
     Json(req): Json<EnrollRequest>,
 ) -> impl IntoResponse {
-    let token = security::generate_device_token();
+    let recovery_proof = req.recovery_proof.as_deref();
+    if recovery_proof.is_some_and(|proof| !security::valid_recovery_proof(proof)) {
+        return (StatusCode::BAD_REQUEST, "invalid enrollment recovery proof").into_response();
+    }
+    // New launchers create this 256-bit proof before their first request.
+    // It is also their token, so a lost response is harmless: retrying with
+    // the same proof returns the same identity without making a stored token
+    // recoverable by an attacker. Legacy launchers retain the old one-shot
+    // response behavior until staged upgrade.
+    let token = recovery_proof
+        .map(str::to_owned)
+        .unwrap_or_else(security::generate_device_token);
     let token_hash = security::hash_token(&token);
+    let recovery_hash = recovery_proof.map(security::hash_token);
+    let generation = security::generate_device_token();
     // Consume the one-shot code and persist its token together. Only report success
     // after SQLite has accepted the change. Never include either credential in logs.
     let device_id = sqlx::query_scalar::<_, i64>(
         "UPDATE devices SET token_hash = ?, enrollment_code = NULL, \
-         enrollment_code_expires_at = NULL, enrolled_at = datetime('now') \
-         WHERE enrollment_code = ? AND enrollment_code_expires_at > datetime('now') RETURNING id",
+          enrollment_code_expires_at = NULL, enrolled_at = datetime('now'), \
+          enrollment_recovery_hash = ?, enrollment_recovery_expires_at = datetime('now', '+10 minutes'), \
+          enrollment_retry_token_hash = ?, enrollment_generation = ? \
+          WHERE enrollment_code = ? AND enrollment_code_expires_at > datetime('now') RETURNING id",
     )
     .bind(&token_hash)
+    .bind(&recovery_hash)
+    .bind(&token_hash)
+    .bind(&generation)
     .bind(&req.enrollment_code)
     .fetch_optional(&state.db)
     .await;
-    let device_id = match device_id {
-        Ok(Some(id)) => id,
+    let (device_id, generation) = match device_id {
+        Ok(Some(id)) => (id, generation),
         Ok(None) => {
-            tracing::warn!(target: "provisioning_events", "device enrollment rejected: invalid or expired code");
-            return (
-                StatusCode::UNAUTHORIZED,
-                "invalid or expired enrollment code",
-            )
-                .into_response();
+            // Only a pre-created high-entropy proof can recover a dropped
+            // response. The consumed code itself is never a recovery key.
+            if let Some(proof_hash) = recovery_hash {
+                match sqlx::query_as::<_, (i64, String)>(
+                    "SELECT id, enrollment_generation FROM devices
+                     WHERE enrollment_recovery_hash = ?
+                       AND enrollment_recovery_expires_at > datetime('now')
+                       AND enrollment_retry_token_hash = ?",
+                )
+                .bind(&proof_hash)
+                .bind(&token_hash)
+                .fetch_optional(&state.db)
+                .await
+                {
+                    Ok(Some((id, generation))) => (id, generation),
+                    Ok(None) => {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            "invalid or expired enrollment code",
+                        )
+                            .into_response();
+                    }
+                    Err(error) => {
+                        tracing::error!("could not check enrollment recovery: {error}");
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                }
+            } else {
+                tracing::warn!(target: "provisioning_events", "device enrollment rejected: invalid or expired code");
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    "invalid or expired enrollment code",
+                )
+                    .into_response();
+            }
         }
         Err(error) => {
             tracing::error!("could not persist device enrollment: {error}");
@@ -61,6 +108,7 @@ pub async fn enroll(
     Json(EnrollResponse {
         device_id,
         device_token: token,
+        enrollment_generation: generation,
     })
     .into_response()
 }
@@ -69,161 +117,136 @@ pub async fn policy(
     State(state): State<AppState>,
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
 ) -> impl IntoResponse {
-    // Read this privacy-sensitive policy first. If its database read fails,
-    // don't consume a pending command or send the client an invented empty
-    // policy; it will retain its cached safe policy and retry.
-    let permission_policy = match permission_policy_for_device(&state, device.id).await {
-        Ok(policy) => policy,
+    // This is intentionally all fail-closed. A client with a cached valid policy can
+    // retain it on a 500; a first-time client must remain in protected setup.
+    let response: Result<PolicyResponse, sqlx::Error> = async {
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let policy = sqlx::query_as::<_, DevicePolicy>(
+            "SELECT * FROM device_policy WHERE device_id = ?",
+        )
+        .bind(device.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+        let (policy_state, app_access_mode, policy_revision, policy_epoch):
+            (String, String, i64, String) = sqlx::query_as(
+            "SELECT policy_state, app_access_mode, policy_revision, policy_epoch \
+             FROM device_policy WHERE device_id = ?",
+        )
+        .bind(device.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !matches!(policy_state.as_str(), "setup_required" | "active")
+            || !matches!(app_access_mode.as_str(), "allowlist" | "unrestricted")
+            || policy_revision < 1
+            || policy_epoch.len() != 32
+        {
+            return Err(sqlx::Error::Protocol("invalid persisted policy authority state".into()));
+        }
+        let (v2, durable): (bool, bool) = sqlx::query_as(
+            "SELECT launcher_policy_v2, durable_commands_v1 FROM device_capabilities WHERE device_id = ?",
+        )
+        .bind(device.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or((false, false));
+        let allowlist = match (&policy_state[..], &app_access_mode[..], policy.allowlist_json.as_deref()) {
+            (_, "unrestricted", _) => None,
+            (_, "allowlist", Some(json)) => {
+                let values = serde_json::from_str::<Vec<String>>(json)
+                    .map_err(|_| sqlx::Error::Protocol("invalid allowlist JSON".into()))?;
+                if values.iter().any(|p| !permissions::is_valid_package_name(p)) {
+                    return Err(sqlx::Error::Protocol("invalid package in allowlist".into()));
+                }
+                Some(values)
+            }
+            // A v2 launcher understands protected setup. Legacy launchers
+            // interpret [] permissively and must retry after upgrade instead.
+            ("setup_required", "allowlist", None) if v2 => Some(Vec::new()),
+            _ => return Err(sqlx::Error::Protocol("missing allowlist authority".into())),
+        };
+        // Old launchers interpret [] as unrestricted. Do not silently issue an
+        // unsafe policy: they retain their last valid policy and must upgrade.
+        if !v2 && matches!(&allowlist, Some(values) if values.is_empty()) {
+            return Err(sqlx::Error::Protocol("legacy launcher cannot enforce empty allowlist".into()));
+        }
+        let permission_policy = permission_policy_for_device_transaction(&mut tx, device.id).await?;
+        let global = if policy.custom_schedule_enabled {
+            None
+        } else {
+            Some(sqlx::query_as::<_, GlobalSchedule>("SELECT * FROM global_schedule WHERE id = 1")
+                .fetch_optional(&mut *tx).await?.ok_or(sqlx::Error::RowNotFound)?)
+        };
+        let (weekday_start_minutes, weekday_end_minutes, weekend_start_minutes, weekend_end_minutes, bedtime_start_minutes, bedtime_end_minutes) =
+            global.map(|g| (g.weekday_start_minutes, g.weekday_end_minutes, g.weekend_start_minutes, g.weekend_end_minutes, g.bedtime_start_minutes, g.bedtime_end_minutes))
+            .unwrap_or((policy.weekday_start_minutes, policy.weekday_end_minutes, policy.weekend_start_minutes, policy.weekend_end_minutes, policy.bedtime_start_minutes, policy.bedtime_end_minutes));
+        let dns_upstream_provider: String = sqlx::query_scalar("SELECT upstream FROM dns_filter_settings WHERE id = 1")
+            .fetch_one(&mut *tx).await?;
+        let packages_to_uninstall: Vec<String> = sqlx::query_scalar(
+            "SELECT package_name FROM device_pending_uninstalls WHERE device_id = ?",
+        ).bind(device.id).fetch_all(&mut *tx).await?;
+        let now_ms = now_epoch_ms();
+        let (lock_override, lock_override_until_ms) = match policy.active_lock_override(now_ms) {
+            Some((mode, until)) => (Some(mode.to_string()), until), None => (None, None),
+        };
+        // Polling reads commands; it does not consume them. Only durable clients
+        // receive expiry-bound commands. Legacy clients get safe best-effort actions.
+        let pending = sqlx::query_as::<_, DeviceCommand>(
+            "SELECT * FROM device_commands WHERE device_id = ? AND enrollment_generation = \
+             (SELECT enrollment_generation FROM devices WHERE id = ?) \
+             AND state IN ('pending', 'delivered', 'accepted') \
+             AND (expires_at IS NULL OR expires_at > datetime('now')) \
+             AND (? OR (command NOT IN ('wipe'))) ORDER BY requested_at ASC LIMIT 1",
+        ).bind(device.id).bind(device.id).bind(durable).fetch_optional(&mut *tx).await?;
+        let pending_command = pending.map(|cmd| PendingCommand { id: cmd.id, command: cmd.command, command_uuid: cmd.command_uuid, expires_at: cmd.expires_at });
+        tx.commit().await?;
+        Ok(PolicyResponse {
+            allowlist, policy_state, app_access_mode, policy_revision, policy_epoch,
+            weekday_start_minutes, weekday_end_minutes, weekend_start_minutes, weekend_end_minutes,
+            bedtime_start_minutes, bedtime_end_minutes, kiosk_desired: policy.kiosk_desired,
+            lock_task_features: policy.lock_task_features.unwrap_or(0), override_pin_hash: policy.override_pin_hash,
+            override_pin_salt: policy.override_pin_salt, quick_controls_mask: policy.quick_controls_mask,
+            pending_command, vpn_filter_enabled: policy.vpn_filter_enabled,
+            dns_filter_version: compute_dns_filter_version_strict(&state, device.id).await?, dns_upstream_provider,
+            packages_to_uninstall, lock_override, lock_override_until_ms,
+            app_groups: crate::handlers::app_groups::groups_for_device(&state, device.id).await.iter().map(|g| AppGroupPolicy::from_group(g, now_ms)).collect(),
+            vpn_bypass_packages: policy.vpn_bypass_packages(), permission_policy,
+        })
+    }.await;
+    match response {
+        Ok(response) => Json(response).into_response(),
         Err(error) => {
             tracing::error!(
-                "could not read permission policy for device {}: {error}",
-                device.id
+                device_id = device.id,
+                "policy snapshot unavailable: {error}"
             );
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-    };
+    }
+}
 
-    let policy =
-        sqlx::query_as::<_, DevicePolicy>("SELECT * FROM device_policy WHERE device_id = ?")
-            .bind(device.id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(DevicePolicy {
-                device_id: device.id,
-                // bool::default() is false - a brand new device (no device_policy row saved
-                // yet) must still default to filtering ON, matching the DB column's own
-                // DEFAULT 1, or a device's very first policy fetch would report filtering off.
-                vpn_filter_enabled: true,
-                ..Default::default()
-            });
-
-    let allowlist = policy
-        .allowlist_json
-        .as_deref()
-        .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok());
-
-    // Follows the global default schedule unless this device has its own override turned on -
-    // see migrations/0017_schedules_page.sql and handlers::schedules.
-    let (
-        weekday_start_minutes,
-        weekday_end_minutes,
-        weekend_start_minutes,
-        weekend_end_minutes,
-        bedtime_start_minutes,
-        bedtime_end_minutes,
-    ) = if policy.custom_schedule_enabled {
-        (
-            policy.weekday_start_minutes,
-            policy.weekday_end_minutes,
-            policy.weekend_start_minutes,
-            policy.weekend_end_minutes,
-            policy.bedtime_start_minutes,
-            policy.bedtime_end_minutes,
-        )
-    } else {
-        let global =
-            sqlx::query_as::<_, GlobalSchedule>("SELECT * FROM global_schedule WHERE id = 1")
-                .fetch_optional(&state.db)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-        (
-            global.weekday_start_minutes,
-            global.weekday_end_minutes,
-            global.weekend_start_minutes,
-            global.weekend_end_minutes,
-            global.bedtime_start_minutes,
-            global.bedtime_end_minutes,
-        )
-    };
-
-    // The oldest undelivered command, if any - marked delivered right here,
-    // in the same request that serves it, so a second poll before the device
-    // acknowledges never hands out the same command twice. See
-    // migrations/0010_find_my_device.sql and handlers::locate.
-    let pending = sqlx::query_as::<_, DeviceCommand>(
-        "SELECT * FROM device_commands WHERE device_id = ? AND delivered_at IS NULL \
-         ORDER BY requested_at ASC LIMIT 1",
+async fn compute_dns_filter_version_strict(
+    state: &AppState,
+    device_id: i64,
+) -> Result<String, sqlx::Error> {
+    use sha2::{Digest, Sha256};
+    let global_hash = state.dns_compiled.read().await.content_hash.clone();
+    let overrides: Vec<(i64, bool)> = sqlx::query_as("SELECT blocklist_id, enabled FROM device_blocklist_overrides WHERE device_id = ? ORDER BY blocklist_id").bind(device_id).fetch_all(&state.db).await?;
+    let custom: Vec<(String, String)> = sqlx::query_as(
+        "SELECT domain, list_type FROM dns_custom_domains WHERE device_id = ? ORDER BY domain",
     )
-    .bind(device.id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-
-    let pending_command = if let Some(cmd) = pending {
-        sqlx::query("UPDATE device_commands SET delivered_at = datetime('now') WHERE id = ?")
-            .bind(cmd.id)
-            .execute(&state.db)
-            .await
-            .ok();
-        Some(PendingCommand {
-            id: cmd.id,
-            command: cmd.command,
-        })
-    } else {
-        None
-    };
-
-    let dns_upstream_provider =
-        sqlx::query_as::<_, DnsFilterSettings>("SELECT * FROM dns_filter_settings WHERE id = 1")
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .map(|s| s.upstream)
-            .unwrap_or_else(|| "cloudflare".to_string());
-
-    let dns_filter_version = compute_dns_filter_version(&state, device.id).await;
-
-    let packages_to_uninstall: Vec<String> = sqlx::query_scalar(
-        "SELECT package_name FROM device_pending_uninstalls WHERE device_id = ?",
-    )
-    .bind(device.id)
+    .bind(device_id)
     .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-
-    let now_ms = now_epoch_ms();
-    let (lock_override, lock_override_until_ms) = match policy.active_lock_override(now_ms) {
-        Some((mode, until)) => (Some(mode.to_string()), until),
-        None => (None, None),
-    };
-
-    let vpn_bypass_packages = policy.vpn_bypass_packages();
-    let app_groups = crate::handlers::app_groups::groups_for_device(&state, device.id)
-        .await
-        .iter()
-        .map(|g| AppGroupPolicy::from_group(g, now_ms))
-        .collect();
-    Json(PolicyResponse {
-        allowlist,
-        weekday_start_minutes,
-        weekday_end_minutes,
-        weekend_start_minutes,
-        weekend_end_minutes,
-        bedtime_start_minutes,
-        bedtime_end_minutes,
-        kiosk_desired: policy.kiosk_desired,
-        lock_task_features: policy.lock_task_features.unwrap_or(0),
-        override_pin_hash: policy.override_pin_hash,
-        override_pin_salt: policy.override_pin_salt,
-        quick_controls_mask: policy.quick_controls_mask,
-        pending_command,
-        vpn_filter_enabled: policy.vpn_filter_enabled,
-        dns_filter_version,
-        dns_upstream_provider,
-        packages_to_uninstall,
-        lock_override,
-        lock_override_until_ms,
-        app_groups,
-        vpn_bypass_packages,
-        permission_policy,
-    })
-    .into_response()
+    .await?;
+    let mut hasher = Sha256::new();
+    hasher.update(global_hash.as_bytes());
+    for (id, enabled) in overrides {
+        hasher.update(format!("\nov:{id}:{enabled}").as_bytes());
+    }
+    for (domain, list_type) in custom {
+        hasher.update(format!("\ncd:{list_type}:{domain}").as_bytes());
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Resolves the policy layers the device needs without exposing the persistence
@@ -409,6 +432,8 @@ pub async fn dns_blocklist(
         .collect();
 
     let compiled = state.dns_compiled.read().await;
+    let mut effective_allow = compiled.global_custom_allow.clone();
+    effective_allow.extend(device_allow.iter().cloned());
 
     let mut categories: Vec<DnsBlocklistCategory> = compiled
         .lists
@@ -430,9 +455,10 @@ pub async fn dns_blocklist(
             domains: list
                 .domains
                 .iter()
-                .filter(|d| !device_allow.contains(*d))
+                .filter(|d| !effective_allow.contains(*d))
                 .cloned()
                 .collect(),
+            allow_domains: effective_allow.iter().cloned().collect(),
         })
         .collect();
 
@@ -447,6 +473,7 @@ pub async fn dns_blocklist(
         categories.push(DnsBlocklistCategory {
             category: "Custom".to_string(),
             domains: custom_block,
+            allow_domains: effective_allow.iter().cloned().collect(),
         });
     }
 
@@ -491,7 +518,7 @@ pub async fn status(
         .as_ref()
         .and_then(|apps| serde_json::to_string(apps).ok());
 
-    sqlx::query(
+    let status_write = sqlx::query(
         "INSERT INTO device_status \
          (device_id, lock_reason, kiosk_engaged, installed_apps_json, app_version, app_version_code, \
           offline_override_used, usage_access_granted) \
@@ -506,8 +533,11 @@ pub async fn status(
     .bind(report.offline_override_used)
     .bind(report.usage_access_granted)
     .execute(&state.db)
-    .await
-    .ok();
+    .await;
+    if let Err(error) = status_write {
+        tracing::error!(device_id = device.id, "could not persist status: {error}");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
 
     // Latest per-group usage straight onto the group's own row - only the newest report matters
     // for the device page, so there's no history table. Scoped by device_id so a phone can only
@@ -551,6 +581,9 @@ pub async fn status(
         .execute(&state.db)
         .await
         .ok();
+    if let Err(status) = store_compliance(&state, device.id, &report).await {
+        return status.into_response();
+    }
 
     // Self-cleans device_pending_uninstalls - once a real installed-apps report no longer lists a
     // package that was queued for uninstall, it's confirmed gone, so there's nothing left to keep
@@ -568,125 +601,25 @@ pub async fn status(
         let reconcile: Result<(), sqlx::Error> = async {
             let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
             sqlx::query("DELETE FROM device_pending_uninstalls WHERE device_id = ? AND package_name NOT IN (SELECT value FROM json_each(?))")
-                .bind(device.id).bind(&removable).execute(&mut *tx).await?;
+                .bind(device.id)
+                .bind(&removable)
+                .execute(&mut *tx)
+                .await?;
             // Also catch an install which was still in flight when its parent removed it.
             sqlx::query("INSERT OR IGNORE INTO device_pending_uninstalls(device_id,package_name)
                 SELECT device_id,package_name FROM device_catalog_blocks WHERE device_id = ?
                 AND package_name IN (SELECT value FROM json_each(?))
-                AND NOT EXISTS (SELECT 1 FROM tracked_apps WHERE is_launcher AND package_name=device_catalog_blocks.package_name)")
-                .bind(device.id).bind(&removable).execute(&mut *tx).await?;
+                AND device_catalog_blocks.package_name != ?")
+                .bind(device.id)
+                .bind(&removable)
+                .bind(PRODUCTION_LAUNCHER_PACKAGE)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await
         }.await;
         if let Err(e) = reconcile {
             tracing::error!("reconciling pending removals for {}: {e}", device.id);
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    }
-
-    // Bootstraps a brand-new device's allowlist to a snapshot of whatever it reports installed on
-    // its very first heartbeat - kiosk_desired is mandatory for every device now (see
-    // handlers::devices), but engaging kiosk still requires a non-empty allowlist
-    // (AppEnforcer.apply's shouldEngageKiosk check client-side), so without this a freshly
-    // enrolled device would sit fully unpinned until an admin manually checked boxes on the Apps
-    // page. Only ever fires once per device - `allowlist_json` being non-null (even "[]") means an
-    // admin or an earlier toggle has already taken ownership of it, so this never overwrites a
-    // real, intentional selection.
-    if let Some(installed) = &report.installed_apps {
-        if !installed.is_empty() {
-            let allowlist_already_set = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT allowlist_json FROM device_policy WHERE device_id = ?",
-            )
-            .bind(device.id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .flatten()
-            .is_some();
-
-            if !allowlist_already_set {
-                let package_names: Vec<&str> =
-                    installed.iter().map(|a| a.package_name.as_str()).collect();
-                if let Ok(json) = serde_json::to_string(&package_names) {
-                    sqlx::query(
-                        "UPDATE device_policy SET allowlist_json = (
-                            SELECT json_group_array(value) FROM json_each(?)
-                            WHERE value NOT IN (SELECT package_name FROM device_catalog_blocks WHERE device_id = ?)
-                         ), updated_at = datetime('now')
-                         WHERE device_id = ? AND allowlist_json IS NULL",
-                    )
-                    .bind(&json)
-                    .bind(device.id)
-                    .bind(device.id)
-                    .execute(&state.db)
-                    .await
-                    .ok();
-                }
-            }
-        }
-    }
-
-    // Backfills tracked_apps.package_name for a catalog app that doesn't have one on file yet
-    // (a real, supported state - see tracked_app_detail.html, "Android package name (optional)" -
-    // PackageInstaller determines the real package from the APK's own signed manifest, not this
-    // field), the moment it becomes knowable from what's newly installed on this device.
-    //
-    // Without this, a no-package-name catalog app that gets pushed and installed shows up as BOTH
-    // a real "Installed" row (under its real package name, with no way to associate it back to
-    // its catalog entry) *and* a permanent phantom "Not installed" row (the catalog entry itself,
-    // which can never match anything by package name) - confirmed live. Worse, it silently never
-    // gets allowlisted either: `toggle_app`'s add_to_allowlist call at check-time is a no-op
-    // without a package name, so the app installs successfully and is then immediately suspended
-    // by the kid's own device under kiosk mode, with nothing on the admin site showing why.
-    //
-    // Heuristic, not exact - only fires when this device has exactly one catalog app selected with
-    // no package name on file, and exactly one package newly appeared since its last heartbeat.
-    // Ambiguous if more than one no-package app is mid-install for the same device at once (rare -
-    // an admin adds one, waits for it to land, then adds the next), but even a wrong guess there is
-    // strictly better than the guaranteed-wrong permanent duplicate this replaces.
-    if let Some(installed) = &report.installed_apps {
-        let awaiting_package_name: Vec<i64> = sqlx::query_scalar(
-            "SELECT ta.id FROM tracked_apps ta \
-             JOIN device_tracked_apps dta ON dta.tracked_app_id = ta.id \
-             WHERE dta.device_id = ? AND ta.package_name = ''",
-        )
-        .bind(device.id)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-
-        if let [tracked_app_id] = awaiting_package_name.as_slice() {
-            let previous_json: Option<String> = sqlx::query_scalar(
-                "SELECT installed_apps_json FROM device_status WHERE device_id = ? \
-                 ORDER BY reported_at DESC LIMIT 1 OFFSET 1",
-            )
-            .bind(device.id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-            let previously_installed: std::collections::HashSet<String> = previous_json
-                .as_deref()
-                .and_then(|j| serde_json::from_str::<Vec<InstalledApp>>(j).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|a| a.package_name)
-                .collect();
-            let newly_appeared: Vec<&InstalledApp> = installed
-                .iter()
-                .filter(|a| !previously_installed.contains(&a.package_name))
-                .collect();
-
-            if let [app] = newly_appeared.as_slice() {
-                sqlx::query("UPDATE tracked_apps SET package_name = ? WHERE id = ?")
-                    .bind(&app.package_name)
-                    .bind(*tracked_app_id)
-                    .execute(&state.db)
-                    .await
-                    .ok();
-                crate::handlers::devices::add_to_allowlist(&state, device.id, &app.package_name)
-                    .await;
-            }
         }
     }
 
@@ -720,6 +653,65 @@ pub async fn status(
         );
     }
     response
+}
+
+async fn store_compliance(
+    state: &AppState,
+    device_id: i64,
+    report: &StatusReportRequest,
+) -> Result<(), StatusCode> {
+    let sdk = report.sdk_int.filter(|value| (21..=100).contains(value));
+    if report.sdk_int.is_some() && sdk.is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let abis = report
+        .abi_list
+        .as_ref()
+        .map(|items| {
+            (items.len() <= 16
+                && items.iter().all(|abi| {
+                    !abi.is_empty() && abi.len() <= 64 && !abi.chars().any(char::is_control)
+                }))
+            .then(|| serde_json::to_string(items).ok())
+            .flatten()
+            .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
+    let build = report
+        .build_fingerprint
+        .as_deref()
+        .map(|value| {
+            (value.len() <= 512 && !value.chars().any(char::is_control))
+                .then_some(value)
+                .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
+    let failures = report
+        .control_failures
+        .as_ref()
+        .map(|items| {
+            (items.len() <= 64
+                && items.iter().all(|f| {
+                    f.control.len() <= 80
+                        && f.reason.len() <= 500
+                        && !f.control.chars().any(char::is_control)
+                        && !f.reason.chars().any(char::is_control)
+                }))
+            .then(|| serde_json::to_string(items).ok())
+            .flatten()
+            .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
+    let result = sqlx::query("INSERT INTO device_capabilities(device_id, launcher_policy_v2, durable_commands_v1, sdk_int, abi_json, build_fingerprint, capabilities_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, NULL, datetime('now')) ON CONFLICT(device_id) DO UPDATE SET launcher_policy_v2=excluded.launcher_policy_v2, durable_commands_v1=excluded.durable_commands_v1, sdk_int=excluded.sdk_int, abi_json=excluded.abi_json, build_fingerprint=excluded.build_fingerprint, updated_at=excluded.updated_at")
+        .bind(device_id).bind(report.launcher_policy_v2).bind(report.durable_commands_v1).bind(sdk).bind(abis).bind(build).execute(&state.db).await;
+    if result.is_err() {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let result = sqlx::query("INSERT INTO device_compliance(device_id,last_applied_policy_revision,control_failures_json,reported_at) VALUES(?,?,?,datetime('now')) ON CONFLICT(device_id) DO UPDATE SET last_applied_policy_revision=excluded.last_applied_policy_revision,control_failures_json=excluded.control_failures_json,reported_at=excluded.reported_at")
+        .bind(device_id).bind(report.last_applied_policy_revision).bind(failures).execute(&state.db).await;
+    result
+        .map(|_| ())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub const MAX_PERMISSION_RESULTS: usize = 200;
@@ -838,6 +830,7 @@ mod permission_result_tests {
         let state = crate::AppState {
             db,
             trusted_proxies: vec![],
+            canonical_origin: "https://mdm.example".into(),
             shutdown,
             dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
             command_notify,
@@ -933,22 +926,101 @@ pub async fn command_result(
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
     Json(req): Json<CommandResultRequest>,
 ) -> impl IntoResponse {
-    sqlx::query(
-        "UPDATE device_commands SET acknowledged_at = datetime('now'), result = ? \
-         WHERE id = ? AND device_id = ?",
+    let requested_phase = req
+        .phase
+        .as_deref()
+        .filter(|phase| matches!(*phase, "accepted" | "executed" | "failed"));
+    let durable_commands = sqlx::query_scalar::<_, bool>(
+        "SELECT durable_commands_v1 FROM device_capabilities WHERE device_id = ?",
     )
-    .bind(if req.success {
-        req.message.unwrap_or_else(|| "ok".to_string())
-    } else {
-        req.message.unwrap_or_else(|| "failed".to_string())
-    })
-    .bind(req.command_id)
     .bind(device.id)
-    .execute(&state.db)
-    .await
-    .ok();
-
-    StatusCode::NO_CONTENT
+    .fetch_optional(&state.db)
+    .await;
+    let durable_commands = match durable_commands {
+        Ok(Some(value)) => value,
+        Ok(None) => false,
+        Err(error) => {
+            tracing::error!(
+                device_id = device.id,
+                "could not read command capability: {error}"
+            );
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    // Pre-ledger launchers identify commands only by their numeric SQLite id.
+    // They may acknowledge safe actions exactly once, but can never receive or
+    // acknowledge a destructive command through this compatibility path.
+    let legacy_numeric = req.command_uuid.is_none() && !durable_commands;
+    let Some(phase) = requested_phase.or(legacy_numeric.then_some("executed")) else {
+        return (StatusCode::BAD_REQUEST, "command phase is required").into_response();
+    };
+    if legacy_numeric && phase == "accepted" {
+        return (
+            StatusCode::BAD_REQUEST,
+            "legacy commands cannot be accepted",
+        )
+            .into_response();
+    }
+    let detail = req
+        .message
+        .as_deref()
+        .filter(|message| is_bounded_report_text(message, 1_000, true));
+    if req.message.is_some() && detail.is_none() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let target_state = if phase == "accepted" {
+        "accepted"
+    } else if req.success {
+        "executed"
+    } else {
+        "failed"
+    };
+    if legacy_numeric {
+        let result = sqlx::query(
+            "UPDATE device_commands SET state = ?, executed_at = coalesce(executed_at, datetime('now')), \
+             acknowledged_at = datetime('now'), result = ?, outcome_detail = ? \
+             WHERE id = ? AND device_id = ? \
+             AND enrollment_generation = (SELECT enrollment_generation FROM devices WHERE id = ?) \
+             AND command NOT IN ('wipe') AND state IN ('pending', 'delivered', 'accepted')",
+        )
+        .bind(target_state)
+        .bind(if req.success { "ok" } else { "failed" })
+        .bind(detail)
+        .bind(req.command_id)
+        .bind(device.id)
+        .bind(device.id)
+        .execute(&state.db)
+        .await;
+        return match result {
+            Ok(done) if done.rows_affected() == 1 => StatusCode::NO_CONTENT.into_response(),
+            Ok(_) => (StatusCode::CONFLICT, "command is not in a compatible state").into_response(),
+            Err(error) => {
+                tracing::error!(
+                    device_id = device.id,
+                    "could not persist legacy command result: {error}"
+                );
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        };
+    }
+    let result = sqlx::query(
+        "UPDATE device_commands SET state = ?, accepted_at = CASE WHEN ? = 'accepted' THEN coalesce(accepted_at, datetime('now')) ELSE accepted_at END, executed_at = CASE WHEN ? IN ('executed', 'failed') THEN coalesce(executed_at, datetime('now')) ELSE executed_at END, acknowledged_at = CASE WHEN ? IN ('executed', 'failed') THEN datetime('now') ELSE acknowledged_at END, result = ?, outcome_detail = ? WHERE id = ? AND device_id = ? AND enrollment_generation = (SELECT enrollment_generation FROM devices WHERE id = ?) AND command_uuid = ? AND ((state IN ('pending', 'delivered') AND ? = 'accepted') OR (state = 'accepted' AND ? IN ('executed', 'failed')) OR (state = ? AND result = ? AND coalesce(outcome_detail, '') = coalesce(?, '')))",
+    )
+    .bind(target_state).bind(phase).bind(target_state).bind(target_state)
+     .bind(if req.success { "ok" } else { "failed" }).bind(detail).bind(req.command_id).bind(device.id).bind(device.id)
+     .bind(req.command_uuid.as_deref()).bind(phase).bind(target_state).bind(target_state).bind(if req.success { "ok" } else { "failed" }).bind(detail)
+     .execute(&state.db).await;
+    match result {
+        Ok(done) if done.rows_affected() == 1 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => (StatusCode::CONFLICT, "command is not in a compatible state").into_response(),
+        Err(error) => {
+            tracing::error!(
+                device_id = device.id,
+                "could not persist command result: {error}"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// Upserts this device's current download/install status for one tracked app - purely transient,
@@ -1024,9 +1096,8 @@ pub async fn commands_stream(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-/// Every enabled tracked app that has a synced release AND is actually scoped to this device -
-/// either explicitly selected (`device_tracked_apps`) or the launcher itself (`is_launcher`,
-/// always included for every device regardless of selection - see migrations/0013's doc comment).
+/// Every enabled tracked app with an immutable release that is actually scoped to this device.
+/// The canonical signed production launcher is also included without a mutable catalog assignment.
 /// `download_url` is computed per-row rather than a fixed string, since there's one download
 /// endpoint per app id. `release_tag` is composited with the asset id when one's cached
 /// (GitHub-sourced apps) - see `handlers::tracked_apps::sync_one_app`'s doc comment for why a
@@ -1037,12 +1108,8 @@ pub async fn tracked_app_updates(
 ) -> impl IntoResponse {
     let apps = sqlx::query_as::<_, TrackedApp>(
         "SELECT ta.* FROM tracked_apps ta \
-         WHERE ta.enabled = 1 AND ta.latest_release_tag IS NOT NULL \
-         AND (ta.is_launcher = 1 OR EXISTS ( \
-             SELECT 1 FROM device_tracked_apps dta \
-             WHERE dta.device_id = ? AND dta.tracked_app_id = ta.id))",
+         WHERE ta.enabled = 1 AND ta.latest_release_id IS NOT NULL",
     )
-    .bind(device.id)
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
@@ -1065,6 +1132,19 @@ pub async fn tracked_app_updates(
 
     let mut updates: Vec<TrackedAppUpdate> = Vec::new();
     for app in apps {
+        let Some(release_id) = app.latest_release_id.clone() else {
+            continue;
+        };
+        let Some(release) = crate::releases::load(&state, &release_id).await else {
+            continue;
+        };
+        let canonical_launcher = is_verified_production_launcher(&app, &release);
+        if (!canonical_launcher && app_is_blocked(&state, device.id, &app.package_name).await)
+            || (!app.enabled && !canonical_launcher)
+            || (!app_is_assigned(&state, device.id, app.id).await && !canonical_launcher)
+        {
+            continue;
+        }
         let splits = app.latest_splits();
         if !splits.is_empty() && !can_install_splits {
             continue;
@@ -1076,16 +1156,20 @@ pub async fn tracked_app_updates(
             Some(asset_id) => format!("{tag}@{asset_id}"),
             None => tag,
         };
-        let size = match &app.latest_release_file_path {
-            Some(path) => file_size(path).await,
-            None => None,
-        };
+        let size = release.manifest.files.first().map(|file| file.size);
         let mut split_entries = Vec::new();
         for (index, split) in splits.iter().enumerate() {
+            let Some(file) = release.manifest.files.get(index + 1) else {
+                continue;
+            };
             split_entries.push(TrackedAppSplit {
                 name: format!("split{index}"),
-                download_url: format!("/api/devices/apps/{}/split/{index}", app.id),
-                size: file_size(&split.path).await,
+                download_url: format!(
+                    "/api/devices/apps/{}/releases/{release_id}/files/{}",
+                    app.id,
+                    index + 1
+                ),
+                size: Some(file.size),
             });
         }
         updates.push(TrackedAppUpdate {
@@ -1093,9 +1177,10 @@ pub async fn tracked_app_updates(
             name: app.name,
             package_name: app.package_name,
             release_tag,
-            download_url: format!("/api/devices/apps/{}/download", app.id),
+            release_id: Some(release_id.clone()),
+            download_url: format!("/api/devices/apps/{}/releases/{release_id}/files/0", app.id),
             size,
-            is_launcher: app.is_launcher,
+            is_launcher: canonical_launcher,
             splits: split_entries,
         });
     }
@@ -1103,17 +1188,97 @@ pub async fn tracked_app_updates(
     Json(updates).into_response()
 }
 
+/// Exact immutable manifest for a listed release. Paths are canonical-server
+/// relative and every file URL names this same release id.
+pub async fn tracked_app_release_manifest(
+    State(state): State<AppState>,
+    Path((id, release_id)): Path<(i64, String)>,
+    Extension(AuthedDevice(device)): Extension<AuthedDevice>,
+) -> impl IntoResponse {
+    let Some((app, release)) = authorized_release(&state, device.id, id, &release_id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let files: Vec<_> = release
+        .manifest
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            serde_json::json!({
+                "role": file.role,
+                "name": file.name,
+                "size": file.size,
+                "sha256": file.sha256,
+                "url": format!("/api/devices/apps/{}/releases/{}/files/{index}", app.id, release.manifest.release_id),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "release_id": release.manifest.release_id,
+        "package_name": release.manifest.package_name,
+        "version_code": release.manifest.version_code,
+        "version_name": release.manifest.version_name,
+        "signer_sha256": release.manifest.signer_sha256,
+        "min_sdk": release.manifest.min_sdk,
+        "native_abis": release.manifest.native_abis,
+        "files": files,
+    }))
+    .into_response()
+}
+
+pub async fn tracked_app_release_file(
+    State(state): State<AppState>,
+    Path((id, release_id, index)): Path<(i64, String, usize)>,
+    Extension(AuthedDevice(device)): Extension<AuthedDevice>,
+) -> impl IntoResponse {
+    let Some((_, release)) = authorized_release(&state, device.id, id, &release_id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(file) = release.manifest.files.get(index) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !crate::releases::file_matches(file).await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "release file is temporarily unavailable",
+        )
+            .into_response();
+    }
+    send_apk(&file.path).await
+}
+
+pub async fn tracked_app_release_direct(
+    State(state): State<AppState>,
+    Path((id, release_id)): Path<(i64, String)>,
+    Extension(AuthedDevice(device)): Extension<AuthedDevice>,
+) -> impl IntoResponse {
+    let Some((app, release)) = authorized_release(&state, device.id, id, &release_id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match crate::direct::direct_links_for_release(&state, &app, &release).await {
+        Ok(links) => Json(links).into_response(),
+        Err(why) => {
+            tracing::info!(
+                "no immutable direct download of '{}' release {} for device {}: {why}",
+                app.name,
+                release_id,
+                device.id
+            );
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }
+}
+
 pub async fn tracked_app_download(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
 ) -> impl IntoResponse {
-    let app = assigned_app(&state, device.id, id).await;
-
-    let Some(file_path) = app.and_then(|a| a.latest_release_file_path) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    send_apk(&file_path).await
+    // A mutable app-only URL cannot promise the bytes the device selected.
+    // New list responses carry immutable URLs; old clients safely retry after
+    // upgrading instead of receiving a newer release mid-install.
+    let _ = (state, id, device);
+    StatusCode::GONE.into_response()
 }
 
 /// One split APK of a tracked app's live release, by its position in the list
@@ -1123,12 +1288,8 @@ pub async fn tracked_app_split_download(
     Path((id, index)): Path<(i64, usize)>,
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
 ) -> impl IntoResponse {
-    let app = assigned_app(&state, device.id, id).await;
-
-    let Some(split) = app.and_then(|a| a.latest_splits().into_iter().nth(index)) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    send_apk(&split.path).await
+    let _ = (state, id, index, device);
+    StatusCode::GONE.into_response()
 }
 
 /// Fresh links to a tracked app's live release straight from Google Play / GitHub, so the phone
@@ -1140,40 +1301,99 @@ pub async fn tracked_app_direct(
     Path(id): Path<i64>,
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
 ) -> impl IntoResponse {
-    let Some(app) = assigned_app(&state, device.id, id).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match crate::direct::direct_links(&state, &app).await {
-        Ok(links) => Json(links).into_response(),
-        Err(why) => {
-            tracing::info!(
-                "no direct download of '{}' for device {}: {why}",
-                app.name,
-                device.id
-            );
-            StatusCode::NOT_FOUND.into_response()
-        }
-    }
+    let _ = (state, id, device);
+    // Direct links need a release_id too, otherwise a later publication could
+    // make an in-flight install fetch a different source artifact.
+    StatusCode::GONE.into_response()
 }
 
-async fn assigned_app(state: &AppState, device_id: i64, id: i64) -> Option<TrackedApp> {
-    sqlx::query_as::<_, TrackedApp>(
-        "SELECT ta.* FROM tracked_apps ta \
-         WHERE ta.id = ? AND ta.enabled = 1 \
-         AND (ta.is_launcher = 1 OR EXISTS ( \
-             SELECT 1 FROM device_tracked_apps dta \
-             WHERE dta.device_id = ? AND dta.tracked_app_id = ta.id))",
+async fn app_is_assigned(state: &AppState, device_id: i64, id: i64) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM device_tracked_apps WHERE device_id = ? AND tracked_app_id = ?",
     )
-    .bind(id)
     .bind(device_id)
+    .bind(id)
     .fetch_optional(&state.db)
     .await
     .ok()
     .flatten()
+    .is_some()
 }
 
-async fn file_size(path: &str) -> Option<u64> {
-    tokio::fs::metadata(path).await.ok().map(|m| m.len())
+async fn app_is_blocked(state: &AppState, device_id: i64, package_name: &str) -> bool {
+    !package_name.is_empty()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM device_catalog_blocks WHERE device_id = ? AND package_name = ?) \
+             OR EXISTS(SELECT 1 FROM device_pending_uninstalls WHERE device_id = ? AND package_name = ?)",
+        )
+        .bind(device_id)
+        .bind(package_name)
+        .bind(device_id)
+        .bind(package_name)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(true)
+}
+
+pub(crate) const PRODUCTION_LAUNCHER_REPOSITORY: &str = "msg087/kids-launcher-mdm";
+pub(crate) const PRODUCTION_LAUNCHER_PACKAGE: &str = "com.kidslauncher.mdm";
+pub(crate) const PRODUCTION_LAUNCHER_SIGNER_SHA256: &str =
+    "7212a57fc358f304fe775f3b227737355afb3f8a08969685e9fb571e6cbb5d8e";
+
+/// This is deliberately based only on immutable release evidence and stable
+/// production identity. `is_launcher`, package text, enabled state, and
+/// release metadata on the mutable catalog row are parent-editable UI state,
+/// not authority to make an app mandatory on every phone.
+pub(crate) fn is_verified_production_launcher(
+    app: &TrackedApp,
+    release: &crate::releases::StoredRelease,
+) -> bool {
+    is_verified_production_launcher_manifest(
+        app,
+        &release.source_type,
+        &release.source_tag,
+        &release.manifest,
+    )
+}
+
+pub(crate) fn is_verified_production_launcher_manifest(
+    app: &TrackedApp,
+    source_type: &str,
+    source_tag: &str,
+    manifest: &crate::releases::ReleaseManifest,
+) -> bool {
+    app.source_type == "github"
+        && app
+            .github_repo
+            .eq_ignore_ascii_case(PRODUCTION_LAUNCHER_REPOSITORY)
+        && source_type == "github"
+        && source_tag.starts_with("prd-v")
+        && manifest.package_name == PRODUCTION_LAUNCHER_PACKAGE
+        && manifest.signer_sha256 == PRODUCTION_LAUNCHER_SIGNER_SHA256
+}
+
+async fn authorized_release(
+    state: &AppState,
+    device_id: i64,
+    id: i64,
+    release_id: &str,
+) -> Option<(TrackedApp, crate::releases::StoredRelease)> {
+    let app = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()?;
+    let release = crate::releases::load(state, release_id).await?;
+    if release.tracked_app_id != app.id {
+        return None;
+    }
+    let canonical_launcher = is_verified_production_launcher(&app, &release);
+    (canonical_launcher
+        || (!app_is_blocked(state, device_id, &app.package_name).await
+            && app.enabled
+            && app_is_assigned(state, device_id, app.id).await))
+        .then_some((app, release))
 }
 
 /// Streams an APK from disk with its length set, so the phone can show download progress and the

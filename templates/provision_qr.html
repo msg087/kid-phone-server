@@ -9,7 +9,7 @@
     <div class="page-header">
         <h1>Provision {{ device.name }}</h1>
     </div>
-    <p class="subtitle">This QR code carries a fresh one-shot enrollment code for this device, plus your server URL and Tailscale key from <a href="/settings/provisioning">Provisioning settings</a> - scanning it does setup and enrollment in one step. It goes stale the moment you leave this page or generate another one, same as a plain enrollment code.</p>
+    <p class="subtitle">This QR carries an existing one-shot enrollment issuance. Reloading this page does not rotate it. Creating a new QR invalidates the previous issuance. Creating a QR proves only that issuance was created: it does not prove Device Owner, Home, or policy readiness.</p>
 
     {% if missing_server_url %}
     <div class="card" style="border-color:#dc2626;">
@@ -23,29 +23,33 @@
             {% if factory_ready %}
             <li><strong>Factory setup:</strong> on a supported setup wizard, tap the Welcome screen six times and scan. Android downloads the configured launcher and verifies its signing certificate.</li>
             {% else %}
-            <li><strong>In-app scan only. Factory provisioning is not ready.</strong> Check the HTTPS server URL and certificate pin in Provisioning settings. Mark exactly one enabled manual launcher or prd launcher feed and publish a matching signed standalone release.</li>
+            <li><strong>Factory provisioning is not ready.</strong> Check the HTTPS server URL and certificate pin in Provisioning settings. If the server hosts the APK, publish the verified, signed standalone production launcher release first.</li>
             {% endif %}
-            <li><strong>GrapheneOS, or anywhere the flow above isn't available:</strong> set up the device and grant Device Owner via <code>adb shell dpm set-device-owner</code> as usual, then open the launcher's Settings and use "Scan setup QR" - same code, same result, just triggered from inside the app instead of Android's own setup wizard.</li>
+            <li>The launcher's in-app scanner can enroll an already managed tablet with parent access. It cannot grant Device Owner; for a fresh tablet use Android's setup wizard.</li>
         </ol>
     </div>
 
     <div class="card">
         <h2>WiFi (optional, native flow only)</h2>
         <p class="subtitle">Only used by the stock-Android zero-touch flow, to join a network before the launcher downloads. Ignored by the in-app scanner, since the device is already online by that point.</p>
-        <form method="get" action="/devices/{{ device.id }}/provision">
+        <form method="post" action="/devices/{{ device.id }}/provision">
             <label for="wifi_ssid">Network name (SSID)</label>
             <input type="text" id="wifi_ssid" name="wifi_ssid" value="{{ wifi_ssid }}" autocomplete="off">
 
             <label for="wifi_password">Password</label>
-            <input type="text" id="wifi_password" name="wifi_password" autocomplete="off">
+            <input type="password" id="wifi_password" name="wifi_password" autocomplete="new-password">
 
-            <button type="submit">Regenerate QR code</button>
+            <button type="submit">Create or regenerate QR code</button>
         </form>
     </div>
 
     <div class="card">
         <h2>Scan this</h2>
+        {% if has_issuance %}
         <div class="qr-code">{{ qr_svg|safe }}</div>
+        {% else %}
+        <p class="subtitle">No valid QR issuance exists yet. Use the form above to create one.</p>
+        {% endif %}
     </div>
 </main>
 </body>

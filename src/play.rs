@@ -17,8 +17,9 @@ use tokio::sync::Mutex;
 
 use crate::AppState;
 
-/// gpapi's built-in Pixel 9a profile (arm64-v8a, Android 15): what Play is told the downloads are
-/// for. Matches every kid phone/tablet this project supports (arm64, Android 14+).
+/// gpapi needs one profile to request a server-side cache copy. This is *not*
+/// evidence that a tablet matches it: release offering must use reported
+/// device SDK/ABI capabilities once that C1 fixture is available.
 const DEVICE_PROFILE: &str = "px_9a";
 
 /// Google's AUTH tokens last about an hour - log in again a little before that.

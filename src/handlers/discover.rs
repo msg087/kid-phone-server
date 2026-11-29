@@ -182,7 +182,8 @@ async fn play_search(state: &AppState, device_id: i64, q: &str) -> Response {
     let catalog: Result<Vec<CatalogMatch>, _> = sqlx::query_as(
         "SELECT t.id, t.package_name, r.id IS NOT NULL AS eligible
          FROM tracked_apps t LEFT JOIN child_catalog_releases r ON t.id = r.id
-         WHERE t.family_catalog OR NOT t.enabled OR t.is_launcher ORDER BY eligible DESC, t.id",
+           WHERE t.self_selection_enabled OR NOT t.enabled
+          ORDER BY eligible DESC, t.id",
     )
     .fetch_all(&state.db)
     .await;
@@ -299,8 +300,13 @@ async fn select_or_request(
         let _ = state.command_notify.send(device_id);
         return Ok(Some(StatusCode::NO_CONTENT));
     }
-    let unavailable: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tracked_apps WHERE package_name = ? AND (family_catalog OR NOT enabled OR is_launcher))")
-        .bind(package).fetch_one(&mut *tx).await?;
+    let unavailable: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tracked_apps WHERE package_name = ?
+          AND (self_selection_enabled OR NOT enabled))",
+    )
+    .bind(package)
+    .fetch_one(&mut *tx)
+    .await?;
     if unavailable {
         return Ok(Some(StatusCode::FORBIDDEN));
     }
@@ -326,15 +332,24 @@ async fn select_or_request(
     let Some(app) = listing else {
         return Ok(None);
     };
-    sqlx::query(
+    let request_id: i64 = sqlx::query_scalar(
         "INSERT INTO app_requests (device_id, package_name, title, developer)
-         VALUES (?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?) RETURNING id",
     )
     .bind(device_id)
     .bind(package)
     .bind(&app.title)
     .bind(&app.developer)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
+    .await?;
+    crate::handlers::parent_events::record_request_event(
+        &mut tx,
+        device_id,
+        request_id,
+        "app_request_created",
+        package,
+        "action_required",
+    )
     .await?;
     tx.commit().await?;
     Ok(Some(StatusCode::NO_CONTENT))
@@ -405,6 +420,11 @@ mod tests {
         .fetch_one(&db)
         .await
         .unwrap();
+        // Publication and parent curation are distinct requirements for self-selection.
+        sqlx::query("INSERT INTO tracked_app_releases(release_id,tracked_app_id,package_name,version_code,signer_sha256,min_sdk,native_abis_json,files_json,source_type,source_tag) VALUES('fixture',?,'com.example.safe',1,'fixture-signer',34,'[]','[]','manual','v1')")
+            .bind(app_id).execute(&db).await.unwrap();
+        sqlx::query("UPDATE tracked_apps SET latest_release_id='fixture',self_selection_enabled=1 WHERE id=?")
+            .bind(app_id).execute(&db).await.unwrap();
         sqlx::query(
             "INSERT INTO device_catalog_blocks (device_id, package_name) VALUES (2, 'com.example.safe')",
         )
@@ -416,6 +436,7 @@ mod tests {
         let state = crate::AppState {
             db: db.clone(),
             trusted_proxies: vec![],
+            canonical_origin: "https://mdm.example".into(),
             shutdown,
             dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
             command_notify,

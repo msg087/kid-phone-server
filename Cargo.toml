@@ -53,6 +53,15 @@ libc = "0.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+# RFC 8188 payload encryption and VAPID request construction. The worker stays
+# fail-closed until a DNS-pinned transport is configured; never hand-roll this.
+web-push = { version = "0.11", default-features = false }
+url = "2.5"
+
+# Web Push uses OpenSSL through ece. The static release target cannot
+# link to the build host's glibc OpenSSL libraries.
+[target.'cfg(target_env = "musl")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
 
 [dev-dependencies]
 serde_urlencoded = "0.7"

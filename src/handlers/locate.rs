@@ -92,29 +92,36 @@ pub async fn locations_json(
     Json(locations)
 }
 
-/// Deletes any not-yet-delivered command for this device before inserting the
-/// new one - "your last action wins", and doubles as a way to cancel a
-/// queued-but-not-yet-delivered wipe by queuing something else before it
-/// lands. Once a command is delivered it's no longer touched by this.
-/// Broadcasts on `command_notify` afterwards so a connected device's SSE
-/// listener (see `device_api::commands_stream`) wakes it immediately instead
-/// of waiting for its next 2-minute poll - a `send` with no subscribers
-/// (device offline/asleep) is expected and harmless, it just falls back to
-/// that regular poll.
-async fn queue_command(state: &AppState, device_id: i64, command: &str) {
-    sqlx::query("DELETE FROM device_commands WHERE device_id = ? AND delivered_at IS NULL")
-        .bind(device_id)
-        .execute(&state.db)
-        .await
-        .ok();
-    sqlx::query("INSERT INTO device_commands (device_id, command) VALUES (?, ?)")
-        .bind(device_id)
-        .bind(command)
-        .execute(&state.db)
-        .await
-        .ok();
-
+/// Queues one durable command. Only a newer ring supersedes an older ring;
+/// independent work (lock/stop-ring/etc.) is never deleted. Wipe is intentionally
+/// rejected here until integration supplies fresh parent-auth proof.
+async fn queue_command(state: &AppState, device_id: i64, command: &str) -> Result<(), sqlx::Error> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if command == "ring" {
+        sqlx::query("UPDATE device_commands SET state = 'superseded', outcome_detail = 'superseded by newer ring' WHERE device_id = ? AND command = 'ring' AND state IN ('pending', 'delivered', 'accepted')")
+            .bind(device_id).execute(&mut *tx).await?;
+    }
+    sqlx::query("INSERT INTO device_commands(device_id, command, command_uuid, enrollment_generation, expires_at, state) SELECT ?, ?, lower(hex(randomblob(16))), enrollment_generation, datetime('now', '+10 minutes'), 'pending' FROM devices WHERE id = ?")
+        .bind(device_id).bind(command).bind(device_id).execute(&mut *tx).await?;
+    tx.commit().await?;
     let _ = state.command_notify.send(device_id);
+    Ok(())
+}
+
+async fn queue_safe_command(
+    state: &AppState,
+    device_id: i64,
+    command: &str,
+) -> Result<(), axum::response::Response> {
+    if let Err(error) = queue_command(state, device_id, command).await {
+        tracing::error!(device_id, command, "could not persist command: {error}");
+        return Err((
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Command was not queued",
+        )
+            .into_response());
+    }
+    Ok(())
 }
 
 pub async fn ring(
@@ -122,7 +129,9 @@ pub async fn ring(
     Path(id): Path<i64>,
     Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
 ) -> impl IntoResponse {
-    queue_command(&state, id, "ring").await;
+    if let Err(response) = queue_safe_command(&state, id, "ring").await {
+        return response;
+    }
     security::record_security_event(
         &state.db,
         "device_command_queued",
@@ -139,7 +148,9 @@ pub async fn stop_ring(
     Path(id): Path<i64>,
     Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
 ) -> impl IntoResponse {
-    queue_command(&state, id, "stop_ring").await;
+    if let Err(response) = queue_safe_command(&state, id, "stop_ring").await {
+        return response;
+    }
     security::record_security_event(
         &state.db,
         "device_command_queued",
@@ -156,7 +167,9 @@ pub async fn lock(
     Path(id): Path<i64>,
     Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
 ) -> impl IntoResponse {
-    queue_command(&state, id, "lock").await;
+    if let Err(response) = queue_safe_command(&state, id, "lock").await {
+        return response;
+    }
     security::record_security_event(
         &state.db,
         "device_command_queued",
@@ -176,7 +189,7 @@ pub async fn lock(
 pub async fn wipe(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
+    Extension(CurrentAdmin(_admin)): Extension<CurrentAdmin>,
     Form(form): Form<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let device = sqlx::query_as::<_, Device>("SELECT * FROM devices WHERE id = ?")
@@ -201,16 +214,15 @@ pub async fn wipe(
         .into_response();
     }
 
-    queue_command(&state, id, "wipe").await;
-    security::record_security_event(
-        &state.db,
-        "device_wipe_queued",
-        Some(&admin.username),
-        None,
-        Some(&device.name),
+    // No caller-controlled "fresh" boolean is accepted. The authentication
+    // boundary for a fresh destructive-action proof belongs to integration.
+    render_locate_page(
+        &state,
+        Some(id),
+        Some("Wipe was not queued: fresh parent proof is not wired yet.".to_string()),
     )
-    .await;
-    Redirect::to(&format!("/devices/locate?device={id}")).into_response()
+    .await
+    .into_response()
 }
 
 /// Keeps the location trail bounded - same shape as the other scheduled
@@ -224,5 +236,50 @@ pub async fn run_location_pruning(state: AppState) {
             .execute(&state.db)
             .await
             .ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::queue_command;
+
+    #[tokio::test]
+    async fn newer_ring_does_not_erase_lock_work() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO devices(name, enrollment_generation) VALUES ('fixture', 'enroll-a')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let (command_notify, _) = tokio::sync::broadcast::channel(1);
+        let state = crate::AppState {
+            db: db.clone(),
+            trusted_proxies: vec![],
+            canonical_origin: "https://mdm.example".into(),
+            shutdown,
+            dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
+            command_notify,
+        };
+        queue_command(&state, 1, "lock").await.unwrap();
+        queue_command(&state, 1, "ring").await.unwrap();
+        queue_command(&state, 1, "ring").await.unwrap();
+
+        let rows: Vec<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT command, state, command_uuid FROM device_commands ORDER BY id")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(rows[0].0, "lock");
+        assert_eq!(rows[0].1, "pending");
+        assert_eq!(rows[1].1, "superseded");
+        assert_eq!(rows[2].1, "pending");
+        assert!(rows.iter().all(|(_, _, uuid)| uuid.is_some()));
     }
 }

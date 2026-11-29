@@ -16,12 +16,27 @@
         <p>On the phone, open Settings and enter this code:</p>
         <p class="enrollment-code">{{ code }}</p>
         <p class="subtitle">This code expires soon. If it stops working before the phone is set up, generate a new one.</p>
+        {% if policy_setup_required %}
+        <p class="subtitle">Restrictions are not active yet. You can activate an empty app list now; no optional apps will be allowed until you select them later.</p>
+        <form method="post" action="/devices/{{ device.id }}/activate-empty-allowlist">
+            <button type="submit">Activate empty app list</button>
+        </form>
+        {% endif %}
         <form method="post" action="/devices/{{ device.id }}/regenerate-code">
             <button type="submit" class="button-secondary">Generate new code</button>
         </form>
         <a href="/devices/{{ device.id }}/provision" class="button-small">Provision by QR code instead</a>
     </div>
     {% else %}
+    {% if policy_setup_required %}
+    <div class="card">
+        <h2>Finish restrictions setup</h2>
+        <p class="subtitle">Activate an empty app list to protect this phone before it has reported its installed apps. You can add optional apps afterward.</p>
+        <form method="post" action="/devices/{{ device.id }}/activate-empty-allowlist">
+            <button type="submit">Activate empty app list</button>
+        </form>
+    </div>
+    {% endif %}
     <div class="card">
         <h2>Status</h2>
         {% if let Some(status) = latest_status %}

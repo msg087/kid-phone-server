@@ -128,7 +128,19 @@ async fn copy_profile(db: &sqlx::SqlitePool, id: i64, profile: i64) -> Result<bo
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    bump_policy_revision(db, id).await?;
     Ok(true)
+}
+
+async fn bump_policy_revision(db: &sqlx::SqlitePool, device_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE device_policy SET policy_revision = policy_revision + 1, \
+         updated_at = datetime('now') WHERE device_id = ?",
+    )
+    .bind(device_id)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 pub async fn apply_profile(
@@ -648,7 +660,18 @@ pub async fn save_device_settings(
     .await
     {
         tracing::error!("saving permission settings for device {id}: {error}");
-        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not save permissions")
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save permissions",
+        )
+            .into_response();
+    }
+    if let Err(error) = bump_policy_revision(&state.db, id).await {
+        tracing::error!("bumping permission policy revision for device {id}: {error}");
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save permissions",
+        )
             .into_response();
     }
     nudge_device(&state, id);
@@ -698,6 +721,14 @@ pub async fn save_named_default(
     };
     if let Err(error) = write {
         tracing::error!("saving named permission default for device {id}: {error}");
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save permissions",
+        )
+            .into_response();
+    }
+    if let Err(error) = bump_policy_revision(&state.db, id).await {
+        tracing::error!("bumping permission policy revision for device {id}: {error}");
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "Could not save permissions",
@@ -824,6 +855,9 @@ pub async fn save_app_permission_batch(
     }
     if let Err(e) = tx.commit().await {
         return profile_error(e);
+    }
+    if let Err(error) = bump_policy_revision(&state.db, id).await {
+        return profile_error(error);
     }
     nudge_device(&state, id);
     axum::http::StatusCode::NO_CONTENT.into_response()
@@ -980,6 +1014,12 @@ pub async fn save_tracked_app_override(
         }
     };
     for device_id in device_ids {
+        if let Err(error) = bump_policy_revision(&state.db, device_id).await {
+            tracing::error!(
+                "bumping catalog permission policy revision for device {device_id}: {error}"
+            );
+            continue;
+        }
         nudge_device(&state, device_id);
     }
     Redirect::to(&format!("/apps/tracked/{id}/permissions")).into_response()
@@ -1050,6 +1090,7 @@ mod tests {
         let state = AppState {
             db: db.clone(),
             trusted_proxies: vec![],
+            canonical_origin: "https://mdm.example".into(),
             shutdown: tokio::sync::watch::channel(false).0,
             dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
             command_notify: tokio::sync::broadcast::channel(1).0,

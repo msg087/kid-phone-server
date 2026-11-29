@@ -88,6 +88,7 @@ impl Decision {
 
 #[derive(sqlx::FromRow)]
 struct PendingRequest {
+    id: i64,
     device_id: i64,
     package_name: String,
     title: String,
@@ -97,13 +98,13 @@ struct PendingRequest {
 struct MatchingApp {
     id: i64,
     package_name: String,
-    is_launcher: bool,
     enabled: bool,
     family_catalog: bool,
+    self_selection_enabled: bool,
 }
 
 fn approval_conflict(app: &MatchingApp) -> Option<&'static str> {
-    if app.is_launcher || app.package_name == "com.kidslauncher.mdm" {
+    if app.package_name == crate::handlers::device_api::PRODUCTION_LAUNCHER_PACKAGE {
         Some("The system launcher cannot be approved through an app request.")
     } else if !app.enabled {
         Some("This app is disabled in the catalog and cannot be approved.")
@@ -136,7 +137,8 @@ pub async fn decide(
             .into_response();
     };
     let request = match sqlx::query_as::<_, PendingRequest>(
-        "SELECT device_id, package_name, title FROM app_requests WHERE id = ? AND status = 'pending'",
+        "SELECT id, device_id, package_name, title FROM app_requests
+         WHERE id = ? AND status = 'pending'",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -160,8 +162,8 @@ pub async fn decide(
     if !matches!(decision, Decision::Deny) {
         let family_catalog = matches!(decision, Decision::ApproveForFamily);
         let existing = match sqlx::query_as::<_, MatchingApp>(
-            "SELECT id, package_name, is_launcher, enabled, family_catalog FROM tracked_apps \
-             WHERE package_name = ? ORDER BY is_launcher DESC, id LIMIT 1",
+            "SELECT id, package_name, enabled, family_catalog, self_selection_enabled FROM tracked_apps \
+              WHERE package_name = ? ORDER BY id LIMIT 1",
         )
         .bind(&request.package_name)
         .fetch_optional(&mut *tx)
@@ -184,16 +186,20 @@ pub async fn decide(
                 // remains pending for a parent to resolve.
                 return (StatusCode::CONFLICT, message).into_response();
             }
-            // A parent explicitly adding a formerly private app makes it part
-            // of the family catalog. Never change `enabled`: a disabled app is
-            // an intentional parent safety choice.
+            // This is the sole explicit parent-curated self-selection grant.
+            // Catalog presence alone is inventory/publishing metadata, never a
+            // child's permission. Never change `enabled`: disabled remains an
+            // intentional parent safety choice.
             if family_catalog
-                && !app.family_catalog
-                && sqlx::query("UPDATE tracked_apps SET family_catalog = 1 WHERE id = ?")
-                    .bind(app.id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
+                && (!app.family_catalog || !app.self_selection_enabled)
+                && sqlx::query(
+                    "UPDATE tracked_apps
+                     SET family_catalog = 1, self_selection_enabled = 1 WHERE id = ?",
+                )
+                .bind(app.id)
+                .execute(&mut *tx)
+                .await
+                .is_err()
             {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -210,12 +216,14 @@ pub async fn decide(
             };
             let Ok(app) = sqlx::query_as::<_, MatchingApp>(
                 "INSERT INTO tracked_apps \
-                 (name, package_name, source_type, github_repo, hold_days, family_catalog) \
-                 VALUES (?, ?, 'play', '', 0, ?) \
-                 RETURNING id, package_name, is_launcher, enabled, family_catalog",
+                  (name, package_name, source_type, github_repo, hold_days, family_catalog,
+                   self_selection_enabled) \
+                  VALUES (?, ?, 'play', '', 0, ?, ?) \
+                   RETURNING id, package_name, enabled, family_catalog, self_selection_enabled",
             )
             .bind(name)
             .bind(&request.package_name)
+            .bind(family_catalog)
             .bind(family_catalog)
             .fetch_one(&mut *tx)
             .await
@@ -230,10 +238,10 @@ pub async fn decide(
             app
         };
 
-        // Launcher rows are hidden/system-managed and are already delivered to
-        // every device. Do not create a selectable assignment or alter their
-        // allowlist visibility.
-        if !app.is_launcher {
+        // The canonical production launcher is hidden/system-managed and is
+        // already delivered to every device. A mutable catalog flag must not
+        // make unrelated apps non-selectable.
+        if app.package_name != crate::handlers::device_api::PRODUCTION_LAUNCHER_PACKAGE {
             // A request never lets a child undo a parent block. An explicit
             // parent approval does, and also cancels the matching uninstall
             // which the block may have queued. Keep these beside assignment
@@ -294,6 +302,23 @@ pub async fn decide(
     if result.rows_affected() != 1 {
         return Redirect::to("/apps/requests").into_response();
     }
+    if let Err(error) = crate::handlers::parent_events::record_request_event(
+        &mut tx,
+        request.device_id,
+        request.id,
+        "app_request_decided",
+        &request.package_name,
+        "resolved",
+    )
+    .await
+    {
+        tracing::error!("recording app request decision event {id}: {error}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save the app request decision.",
+        )
+            .into_response();
+    }
 
     if tx.commit().await.is_err() {
         return (
@@ -330,13 +355,13 @@ mod tests {
     }
 
     #[test]
-    fn disabled_and_launcher_catalog_entries_refuse_approval() {
+    fn disabled_and_production_launcher_entries_refuse_approval() {
         let private_app = MatchingApp {
             id: 1,
             package_name: "example.private".to_string(),
-            is_launcher: false,
             enabled: true,
             family_catalog: false,
+            self_selection_enabled: false,
         };
         assert!(approval_conflict(&private_app).is_none());
 
@@ -350,7 +375,7 @@ mod tests {
         );
 
         let launcher = MatchingApp {
-            is_launcher: true,
+            package_name: crate::handlers::device_api::PRODUCTION_LAUNCHER_PACKAGE.to_string(),
             enabled: true,
             ..disabled
         };

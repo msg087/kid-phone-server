@@ -26,6 +26,11 @@ pub const MAX_FAILED_PER_IP: i64 = 15;
 pub const IP_FAILURE_WINDOW_MINUTES: i64 = 15;
 /// How long an IP ban lasts before auto-expiring.
 pub const IP_BAN_HOURS: i64 = 1;
+/// Pending password-authenticated MFA challenges are deliberately short-lived.
+pub const MFA_CHALLENGE_MINUTES: i64 = 5;
+pub const MAX_MFA_ATTEMPTS: i64 = 5;
+/// Prompt 02 can use this bounded proof window before destructive commands.
+pub const FRESH_AUTH_MINUTES: i64 = 10;
 
 pub fn hash_password(password: &str) -> String {
     let salt = SaltString::generate(&mut OsRng);
@@ -65,10 +70,22 @@ pub fn generate_device_token() -> String {
     hex::encode(bytes)
 }
 
+/// Per-session synchronizer token for state-changing parent-browser requests.
+/// Device bearer endpoints never use this mechanism.
+pub fn generate_csrf_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
 pub fn hash_token(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+pub fn valid_recovery_proof(proof: &str) -> bool {
+    proof.len() == 64 && proof.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub fn client_ip(headers: &HeaderMap, addr: SocketAddr, trusted: &[IpAddr]) -> String {
@@ -108,6 +125,13 @@ mod proxy_tests {
         assert_eq!(client_ip(&headers, peer, &trusted), "198.51.100.4");
         headers.insert("x-forwarded-for", "198.51.100.4, invalid".parse().unwrap());
         assert_eq!(client_ip(&headers, peer, &trusted), "192.0.2.1");
+    }
+
+    #[test]
+    fn enrollment_recovery_proof_requires_256_bits_of_hex() {
+        assert!(valid_recovery_proof(&"a".repeat(64)));
+        assert!(!valid_recovery_proof("a"));
+        assert!(!valid_recovery_proof(&"z".repeat(64)));
     }
 }
 
@@ -318,12 +342,66 @@ pub struct CurrentAdmin(pub AdminUser);
 
 async fn load_active_admin(state: &AppState, session: &Session) -> Option<AdminUser> {
     let admin_id: i64 = session.get("admin_id").await.ok().flatten()?;
-    sqlx::query_as::<_, AdminUser>("SELECT * FROM admin_users WHERE id = ?")
+    let session_version: i64 = session.get("auth_version").await.ok().flatten()?;
+    sqlx::query_as::<_, AdminUser>("SELECT * FROM admin_users WHERE id = ? AND auth_version = ?")
         .bind(admin_id)
+        .bind(session_version)
         .fetch_optional(&state.db)
         .await
         .ok()
         .flatten()
+}
+
+/// Start a new session identity before storing authentication state. This
+/// prevents a pre-login session id from becoming an authenticated one.
+pub async fn establish_session(
+    session: &Session,
+    admin: &AdminUser,
+) -> Result<(), tower_sessions::session::Error> {
+    session.flush().await?;
+    session.insert("admin_id", admin.id).await?;
+    session.insert("auth_version", admin.auth_version).await?;
+    session
+        .insert("authenticated_at", chrono::Utc::now().timestamp())
+        .await
+}
+
+/// Narrow guard for a sensitive action: callers must also be behind
+/// `require_full_auth`; this only establishes that full authentication was
+/// completed recently, not merely restored from a 30-day cookie.
+pub async fn has_fresh_auth(session: &Session) -> bool {
+    session
+        .get::<i64>("authenticated_at")
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|at| chrono::Utc::now().timestamp() - at <= FRESH_AUTH_MINUTES * 60)
+}
+
+pub async fn establish_pending_mfa(
+    session: &Session,
+    admin: &AdminUser,
+) -> Result<(), tower_sessions::session::Error> {
+    session.flush().await?;
+    session.insert("pending_admin_id", admin.id).await?;
+    session
+        .insert("pending_auth_version", admin.auth_version)
+        .await?;
+    session
+        .insert("pending_started_at", chrono::Utc::now().timestamp())
+        .await?;
+    session.insert("pending_attempts", 0_i64).await
+}
+
+pub async fn bump_auth_version(db: &sqlx::SqlitePool, admin_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query("UPDATE admin_users SET auth_version = auth_version + 1 WHERE id = ?")
+        .bind(admin_id)
+        .execute(db)
+        .await?;
+    sqlx::query_scalar("SELECT auth_version FROM admin_users WHERE id = ?")
+        .bind(admin_id)
+        .fetch_one(db)
+        .await
 }
 
 /// Requires a valid session, but does not enforce the forced-password-change
@@ -345,6 +423,33 @@ pub async fn require_session(
             Redirect::to("/login").into_response()
         }
     }
+}
+
+/// Cookie-authenticated mutations must come from the configured canonical
+/// origin. Device bearer endpoints are deliberately not behind this middleware.
+/// Origin validation complements SameSite=Strict; it does not claim that every
+/// browser cross-site POST reaches this point.
+pub async fn require_same_origin(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if matches!(
+        *request.method(),
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    ) {
+        let origin = request
+            .headers()
+            .get(axum::http::header::ORIGIN)
+            .and_then(|value| value.to_str().ok());
+        if origin != Some(state.canonical_origin.as_str()) {
+            return (axum::http::StatusCode::FORBIDDEN, "invalid request origin").into_response();
+        }
+    }
+    next.run(request).await
 }
 
 /// Requires a logged-in admin who has completed the forced password change

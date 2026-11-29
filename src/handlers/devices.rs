@@ -89,33 +89,41 @@ pub async fn create_device(
     Form(form): Form<CreateDeviceForm>,
 ) -> impl IntoResponse {
     let code = security::generate_enrollment_code();
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO devices (name, enrollment_code, enrollment_code_expires_at) \
-         VALUES (?, ?, datetime('now', ?)) RETURNING id",
-    )
-    .bind(&form.name)
-    .bind(&code)
-    .bind(format!("+{ENROLLMENT_CODE_MINUTES} minutes"))
-    .fetch_one(&state.db)
-    .await
-    .expect("failed to create device");
+    let result: Result<i64, sqlx::Error> = async {
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO devices (name, enrollment_code, enrollment_code_expires_at) \
+             VALUES (?, ?, datetime('now', ?)) RETURNING id",
+        )
+        .bind(&form.name)
+        .bind(&code)
+        .bind(format!("+{ENROLLMENT_CODE_MINUTES} minutes"))
+        .fetch_one(&mut *tx)
+        .await?;
 
-    // Kiosk mode on, with the full always-on feature set, is the default for every newly
-    // enrolled device now - previously every new device started wide open, requiring an admin to
-    // remember to turn kiosk mode on (and, before that got simplified too, separately check the
-    // notifications/power-button boxes) every single time. Still just a starting point, not
-    // mandatory: the "Restrict this phone to only the apps allowed below" checkbox on the device's
-    // own page is untouched, so unchecking it after enrollment still fully disables kiosk mode.
-    sqlx::query(
-        "INSERT INTO device_policy (device_id, kiosk_desired, lock_task_features) VALUES (?, 1, ?)",
-    )
-    .bind(id)
-    .bind(DEFAULT_LOCK_TASK_FEATURES)
-    .execute(&state.db)
-    .await
-    .ok();
-
-    Redirect::to(&format!("/devices/{id}"))
+        // A fresh device has a complete but deliberately inactive authority
+        // row. It remains setup_required until the parent explicitly chooses
+        // an access mode, including the explicit empty allowlist action.
+        sqlx::query(
+            "INSERT INTO device_policy \
+             (device_id, kiosk_desired, lock_task_features, policy_state, app_access_mode, policy_revision) \
+             VALUES (?, 1, ?, 'setup_required', 'allowlist', 1)",
+        )
+        .bind(id)
+        .bind(DEFAULT_LOCK_TASK_FEATURES)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+    .await;
+    match result {
+        Ok(id) => Redirect::to(&format!("/devices/{id}")).into_response(),
+        Err(error) => {
+            tracing::error!("could not create device and initial policy: {error}");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 pub async fn regenerate_code(
@@ -239,6 +247,7 @@ struct DeviceDetailTemplate {
     /// The "Apps that skip the content filter" checkboxes - see [set_vpn_bypass].
     vpn_bypass_apps: Vec<VpnBypassRow>,
     vpn_bypass_count: usize,
+    policy_setup_required: bool,
 }
 
 struct VpnBypassRow {
@@ -435,10 +444,23 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             .unwrap_or_default()
             .into_iter()
             .collect();
+    let pending_uninstalls: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT package_name FROM device_pending_uninstalls WHERE device_id = ?",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
     let all_tracked = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps ORDER BY name")
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
+    // `is_launcher` is a parent-editable catalog marker, not proof that a row
+    // is the device owner. Only the immutable release manifest for the
+    // canonical signed production launcher may make a row required.
+    let canonical_launcher_id = canonical_launcher_id(&state, &all_tracked).await;
     let selected_app_ids: std::collections::HashSet<i64> =
         sqlx::query_scalar("SELECT tracked_app_id FROM device_tracked_apps WHERE device_id = ?")
             .bind(id)
@@ -491,13 +513,21 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             .find(|t| !t.package_name.is_empty() && t.package_name == app.package_name);
         // An update on its way - only while it's downloading: once the phone reports 100% the
         // installed version is about to be replaced, so "Installed" is right again.
-        let updating = tracked_match
-            .and_then(|t| install_progress.get(&t.id))
+        // A block or already-queued uninstall wins over every catalog duplicate
+        // and its stale progress row. Re-selecting the package clears both.
+        let removal_requested = catalog_blocks.contains(&app.package_name)
+            || pending_uninstalls.contains(&app.package_name);
+        let updating = (!removal_requested)
+            .then(|| tracked_match.and_then(|t| install_progress.get(&t.id)))
+            .flatten()
             .filter(|(percent, failed, _, _)| !failed && *percent < 100);
         let checked = allowed.contains(&app.package_name);
         apps.push(UnifiedAppRow {
             preinstalled: app.preinstalled,
             status_label: match updating {
+                _ if removal_requested => {
+                    "Removal requested · still reported installed".to_string()
+                }
                 Some((percent, _, _, source)) => format!("Updating {percent}%{source}"),
                 // On the phone but not set up for this user - see InstalledApp::installed.
                 None if !app.installed && checked => "Setting up on the phone…".to_string(),
@@ -510,14 +540,11 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
                 {
                     "Paused - works in the background".to_string()
                 }
-                None if !app.preinstalled && catalog_blocks.contains(&app.package_name) => {
-                    "Removal requested · still reported installed".to_string()
-                }
                 None if app.preinstalled => "Preinstalled".to_string(),
                 None => "Installed".to_string(),
             },
             is_update: true,
-            catalog_blocked: catalog_blocks.contains(&app.package_name),
+            catalog_blocked: removal_requested,
             is_installing: updating.is_some(),
             install_failed: false,
             failure_text: String::new(),
@@ -536,20 +563,26 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     // package name typed yet, which can never match an installed app by name) - the launcher's
     // own row is handled separately below, it never belongs here.
     for t in &all_tracked {
-        if t.is_launcher {
+        if canonical_launcher_id == Some(t.id) {
             continue;
         }
         if !t.family_catalog
             && !selected_app_ids.contains(&t.id)
             && !catalog_blocks.contains(&t.package_name)
+            && !pending_uninstalls.contains(&t.package_name)
         {
             continue;
         }
         if !t.package_name.is_empty() && seen_packages.contains(&t.package_name) {
             continue;
         }
+        let blocked = catalog_blocks.contains(&t.package_name)
+            || pending_uninstalls.contains(&t.package_name);
+        let selected = selected_app_ids.contains(&t.id) && !blocked;
         let has_release = t.latest_release_tag.is_some();
-        let progress = install_progress.get(&t.id);
+        // A stale device report must never make a parent-removed app appear
+        // to be installing. Keep genuinely assigned apps' progress intact.
+        let progress = selected.then(|| install_progress.get(&t.id)).flatten();
         let (status_label, is_installing, install_failed) = match progress {
             Some((_, true, _, _)) => ("Install failed".to_string(), false, true),
             // The phone reports 100% once the download is done; Android's own install of a big
@@ -569,13 +602,13 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
         apps.push(UnifiedAppRow {
             preinstalled: false,
             status_label,
-            catalog_blocked: catalog_blocks.contains(&t.package_name),
+            catalog_blocked: blocked,
             is_installing,
             install_failed,
             failure_text,
             is_update: false,
-            awaiting_install: selected_app_ids.contains(&t.id) && has_release && !install_failed,
-            checked: selected_app_ids.contains(&t.id),
+            awaiting_install: selected && has_release && !install_failed,
+            checked: selected,
             tracked_app_id: Some(t.id),
             show_no_release_hint: !has_release,
             package_name: t.package_name.clone(),
@@ -585,7 +618,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     }
 
     // Keep an uninstall reversible even if the last inventory no longer lists the package.
-    for package in &catalog_blocks {
+    for package in catalog_blocks.union(&pending_uninstalls) {
         if apps.iter().any(|app| &app.package_name == package) {
             continue;
         }
@@ -612,7 +645,10 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     // else - it's not really "one app among many" the way the rest of this list is, it's the
     // thing enforcing the rest of this list, so calling that out up top reads better than letting
     // it land wherever its name happens to sort.
-    if let Some(launcher) = all_tracked.iter().find(|t| t.is_launcher) {
+    if let Some(launcher) = all_tracked
+        .iter()
+        .find(|app| canonical_launcher_id == Some(app.id))
+    {
         apps.insert(
             0,
             UnifiedAppRow {
@@ -695,11 +731,40 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             app_groups_note,
             vpn_bypass_apps,
             vpn_bypass_count,
+            policy_setup_required: policy.policy_state == "setup_required",
         }
         .render()
         .unwrap(),
     )
     .into_response()
+}
+
+/// Explicitly activates the safest usable policy: an active empty allowlist.
+/// This must be available before a phone has reported inventory or capability
+/// evidence; old launchers still fail closed on the resulting empty list.
+pub async fn activate_empty_allowlist(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    let result = sqlx::query(
+        "UPDATE device_policy SET allowlist_json = '[]', policy_state = 'active', \
+         app_access_mode = 'allowlist', policy_revision = policy_revision + 1, \
+         updated_at = datetime('now') WHERE device_id = ?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await;
+    match result {
+        Ok(done) if done.rows_affected() == 1 => {
+            let _ = state.command_notify.send(id);
+            Redirect::to(&format!("/devices/{id}")).into_response()
+        }
+        Ok(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            tracing::error!("could not activate empty allowlist for device {id}: {error}");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// Flips one row of the unified Apps list for one device - a standalone auto-submitting toggle
@@ -772,6 +837,17 @@ pub async fn apply_apps(
     if changes.is_empty() || changes.len() > 2048 {
         return (StatusCode::BAD_REQUEST, "Invalid number of app changes").into_response();
     }
+    let all_tracked = match sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps")
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(apps) => apps,
+        Err(error) => {
+            tracing::error!("loading catalog for device {id}: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let canonical_launcher_id = canonical_launcher_id(&state, &all_tracked).await;
     let result: Result<_, sqlx::Error> = async {
         let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
         let json: Option<String> = sqlx::query_scalar(
@@ -780,24 +856,43 @@ pub async fn apply_apps(
         let installed: Vec<InstalledApp> = serde_json::from_str(json.as_deref().unwrap_or("[]")).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         for change in changes {
             let pkg = change.package_name.as_str();
+            if (!pkg.is_empty() && !crate::permissions::is_valid_package_name(pkg)) || pkg.len() > 255 {
+                return Ok((StatusCode::BAD_REQUEST, "Invalid Android package name."));
+            }
             let phone_app = installed.iter().find(|a| a.package_name == pkg);
             if let Some(tid) = change.tracked_app_id {
-                let track: Option<(String,bool)> = sqlx::query_as("SELECT package_name,is_launcher FROM tracked_apps WHERE id=?")
+                let track: Option<String> = sqlx::query_scalar("SELECT package_name FROM tracked_apps WHERE id=?")
                     .bind(tid).fetch_optional(&mut *tx).await?;
-                if track != Some((pkg.to_owned(),false)) {
+                if track.as_deref() != Some(pkg) || canonical_launcher_id == Some(tid) {
                     return Ok((StatusCode::CONFLICT,"The catalog entry changed; review your selections."));
                 }
-            } else if phone_app.is_none() && !(change.checked && sqlx::query_scalar::<_,bool>(
-                "SELECT EXISTS(SELECT 1 FROM device_catalog_blocks WHERE device_id=? AND package_name=?)"
-            ).bind(id).bind(pkg).fetch_one(&mut *tx).await?) {
+            } else if phone_app.is_none()
+                && !(change.checked
+                    && sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM device_catalog_blocks WHERE device_id = ? AND package_name = ?) \
+                         OR EXISTS(SELECT 1 FROM device_pending_uninstalls WHERE device_id = ? AND package_name = ?)",
+                    )
+                    .bind(id)
+                    .bind(pkg)
+                    .bind(id)
+                    .bind(pkg)
+                    .fetch_one(&mut *tx)
+                    .await?)
+            {
                 return Ok((StatusCode::CONFLICT,"The app is no longer reported by the phone."));
             }
-            if pkg == "com.kidslauncher.mdm" || (!pkg.is_empty() && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM tracked_apps WHERE is_launcher AND package_name=?)").bind(pkg).fetch_one(&mut *tx).await?) {
+            if canonical_launcher_id.is_some()
+                && pkg == crate::handlers::device_api::PRODUCTION_LAUNCHER_PACKAGE
+            {
                 return Ok((StatusCode::BAD_REQUEST,"The device launcher must remain installed."));
             }
             save_app_selection(&mut tx,id,change.checked,change.tracked_app_id,pkg,
                 phone_app.is_some_and(|a| a.installed && !a.preinstalled)).await?;
         }
+        // App assignments/blocks are parent authority, not inventory authority.
+        // One committed revision covers the entire submitted batch.
+        sqlx::query("UPDATE device_policy SET policy_state = 'active', policy_revision = policy_revision + 1, updated_at = datetime('now') WHERE device_id = ?")
+            .bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok((StatusCode::NO_CONTENT,""))
     }.await;
@@ -855,16 +950,29 @@ async fn save_app_selection(
         }
     } else {
         if let Some(tid) = tracked_app_id {
-            sqlx::query(
-                "DELETE FROM device_tracked_apps WHERE device_id = ? AND tracked_app_id = ?",
-            )
-            .bind(id)
-            .bind(tid)
-            .execute(&mut *tx)
-            .await?;
+            if package_name.is_empty() {
+                sqlx::query(
+                    "DELETE FROM device_tracked_apps WHERE device_id = ? AND tracked_app_id = ?",
+                )
+                .bind(id)
+                .bind(tid)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                // Catalog duplicates must not keep an app installable after
+                // its package is blocked. They are one package-level choice.
+                sqlx::query(
+                    "DELETE FROM device_tracked_apps WHERE device_id = ? \
+                     AND tracked_app_id IN (SELECT id FROM tracked_apps WHERE package_name = ?)",
+                )
+                .bind(id)
+                .bind(package_name)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         if !package_name.is_empty() {
-            sqlx::query("UPDATE device_policy SET allowlist_json = (SELECT json_group_array(value) FROM json_each(allowlist_json) WHERE value != ?), updated_at = datetime('now') WHERE device_id = ? AND EXISTS (SELECT 1 FROM json_each(allowlist_json) WHERE value = ?)")
+            sqlx::query("UPDATE device_policy SET allowlist_json = (SELECT json_group_array(value) FROM json_each(allowlist_json) WHERE value != ?), policy_revision = policy_revision + 1, updated_at = datetime('now') WHERE device_id = ? AND EXISTS (SELECT 1 FROM json_each(allowlist_json) WHERE value = ?)")
                 .bind(&package_name).bind(id).bind(&package_name).execute(&mut *tx).await?;
             if uninstall {
                 sqlx::query(
@@ -880,6 +988,21 @@ async fn save_app_selection(
     }
 
     Ok(())
+}
+
+async fn canonical_launcher_id(state: &AppState, apps: &[TrackedApp]) -> Option<i64> {
+    for app in apps {
+        let Some(release_id) = app.latest_release_id.as_deref() else {
+            continue;
+        };
+        let Some(release) = crate::releases::load(state, release_id).await else {
+            continue;
+        };
+        if crate::handlers::device_api::is_verified_production_launcher(app, &release) {
+            return Some(app.id);
+        }
+    }
+    None
 }
 
 pub(crate) async fn assign_tracked_app(
@@ -1021,7 +1144,7 @@ pub async fn update_policy(
         "UPDATE device_policy SET kiosk_desired = 1, \
          lock_task_features = ?, override_pin_hash = ?, override_pin_salt = ?, \
          quick_controls_mask = ?, vpn_filter_enabled = ?, \
-         updated_at = datetime('now') WHERE device_id = ?",
+         policy_revision = policy_revision + 1, updated_at = datetime('now') WHERE device_id = ?",
     )
     .bind(lock_task_features)
     .bind(&override_pin_hash)
@@ -1084,7 +1207,7 @@ pub async fn set_lock_override(
 
     sqlx::query(
         "UPDATE device_policy SET lock_override = ?, lock_override_until_ms = ?, \
-         updated_at = datetime('now') WHERE device_id = ?",
+         policy_revision = policy_revision + 1, updated_at = datetime('now') WHERE device_id = ?",
     )
     .bind(mode)
     .bind(until_ms)
@@ -1120,8 +1243,8 @@ pub async fn set_vpn_bypass(
         .then(|| serde_json::to_string(&packages).unwrap_or_else(|_| "[]".to_string()));
 
     sqlx::query(
-        "UPDATE device_policy SET vpn_bypass_json = ?, updated_at = datetime('now') \
-         WHERE device_id = ?",
+        "UPDATE device_policy SET vpn_bypass_json = ?, policy_revision = policy_revision + 1, \
+         updated_at = datetime('now') WHERE device_id = ?",
     )
     .bind(json)
     .bind(id)

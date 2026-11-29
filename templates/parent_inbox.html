@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    {% include "partials/head.html" %}
+</head>
+<body>
+    {% include "partials/app_header.html" %}
+    <main class="container">
+        <div class="page-header">
+            <h1>Parent inbox</h1>
+            <a class="button-small button-secondary" href="/settings/alerts">Browser alerts</a>
+            <a class="button-small button-secondary" href="/apps/requests">Review app requests</a>
+        </div>
+        <p>Alerts can be delayed or not displayed by a push service or device. This inbox is the record of events.</p>
+        {% if events.is_empty() %}
+        <p class="empty-state">No parent events yet.</p>
+        {% else %}
+        <div class="device-list">
+            {% for event in events %}
+            <section class="device-card">
+                <span class="device-name">{{ event.event_type }}</span>
+                <span class="device-status">{{ event.device_name }} · {{ event.source }} · received {{ event.received_at }}</span>
+                {% match event.observed_at %}
+                {% when Some with (observed_at) %}
+                <span class="device-status">Observed {{ observed_at }}</span>
+                {% when None %}{% endmatch %}
+                <span class="device-status">State: {{ event.actionable_state }} · delivery: {{ event.delivery_health }}</span>
+                <span class="device-status">{% if event.read_at.is_some() %}Read{% else %}Unread{% endif %}</span>
+            </section>
+            {% endfor %}
+        </div>
+        {% endif %}
+        <p class="inline-controls">
+            {% match previous_page %}{% when Some with (page) %}<a class="button-small button-secondary" href="/inbox?page={{ page }}">Newer</a>{% when None %}{% endmatch %}
+            {% match next_page %}{% when Some with (page) %}<a class="button-small button-secondary" href="/inbox?page={{ page }}">Older</a>{% when None %}{% endmatch %}
+        </p>
+    </main>
+</body>
+</html>

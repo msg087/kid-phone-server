@@ -85,6 +85,9 @@ document.addEventListener("submit", (event) => {
                 const updated = fresh.get(key(row));
                 const label = row.querySelector(".app-status");
                 if (updated) {
+                    // An older poll can finish after Apply. Keep the saved
+                    // removal label until the snapshot reflects that choice.
+                    if (updated.dataset.blocked !== row.dataset.blocked) return;
                     const next = updated.querySelector(".app-status");
                     label.replaceWith(next.cloneNode(true));
                     row.dataset.onPhone = updated.dataset.onPhone;
@@ -95,7 +98,6 @@ document.addEventListener("submit", (event) => {
                 } else if (row.dataset.blocked === "true" && row.dataset.onPhone === "true") {
                     row.dataset.onPhone = "false";
                     label.textContent = "No longer reported installed";
-                    row.elements.selected.disabled = true;
                 }
             });
         } finally {
@@ -116,6 +118,12 @@ document.addEventListener("submit", (event) => {
             let reload = false;
             list.querySelectorAll(".app-status[data-tracked-app-id]").forEach((label) => {
                 const id = label.dataset.trackedAppId;
+                const row = label.closest("[data-app-row]");
+                if (!row || row.dataset.blocked === "true" || !row.elements.selected.defaultChecked) {
+                    delete tracked[id];
+                    delete firstSeen[id];
+                    return;
+                }
                 const entry = apps[id];
                 if (!entry) {
                     // It was installing and the phone stopped reporting: finished (or gave up) -
@@ -128,17 +136,10 @@ document.addEventListener("submit", (event) => {
                     return;
                 }
                 const update = label.dataset.update === "true";
-                if (update && entry.percent >= 100) {
-                    // The update's downloaded and handed to Android.
-                    if (tracked[id]) label.textContent = "Installed";
-                    delete tracked[id];
-                    label.dataset.installing = "false";
-                    return;
-                }
                 tracked[id] = true;
                 label.dataset.installing = "true";
                 if (entry.percent >= 100) {
-                    label.textContent = "Installing…";
+                    label.textContent = "Download complete · waiting for Android";
                     return;
                 }
                 const now = Date.now() / 1000;

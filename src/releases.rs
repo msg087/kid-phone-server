@@ -1,0 +1,334 @@
+//! Immutable release manifests. A catalog row says what a parent assigned; a
+//! release manifest says the exact verified bytes a device may receive.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+
+use crate::AppState;
+use crate::apk::ApkInfo;
+use crate::models::{ReleaseSplit, TrackedApp};
+
+const MAX_RELEASE_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReleaseFile {
+    pub role: String,
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReleaseManifest {
+    pub release_id: String,
+    pub package_name: String,
+    pub version_code: i64,
+    pub version_name: Option<String>,
+    pub signer_sha256: String,
+    pub min_sdk: Option<i64>,
+    pub native_abis: Vec<String>,
+    pub files: Vec<ReleaseFile>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredRelease {
+    pub tracked_app_id: i64,
+    pub manifest: ReleaseManifest,
+    pub source_type: String,
+    pub source_tag: String,
+    pub source_asset_id: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ReleaseRow {
+    release_id: String,
+    tracked_app_id: i64,
+    package_name: String,
+    version_code: i64,
+    version_name: Option<String>,
+    signer_sha256: String,
+    min_sdk: Option<i64>,
+    native_abis_json: String,
+    files_json: String,
+    source_type: String,
+    source_tag: String,
+    source_asset_id: Option<i64>,
+}
+
+/// Verifies every APK with the Android SDK verifier, then requires one package,
+/// version, and signing identity across base and splits. Key rotation is not
+/// accepted here: Android lineage evidence needs an explicit implementation,
+/// not a certificate mismatch approved in a web form.
+pub async fn verify_and_manifest(
+    base_path: &str,
+    splits: &[ReleaseSplit],
+) -> Result<(ApkInfo, ReleaseManifest), String> {
+    let base = verify_one(base_path).await?;
+    if base.package_name.is_empty() || base.version_code < 0 {
+        return Err("APK has no verified package name or has an invalid versionCode".into());
+    }
+    let signer = base
+        .cert_sha256
+        .clone()
+        .ok_or_else(|| "APK has no verified signing certificate".to_string())?;
+    let mut files = vec![fingerprint_file(base_path, "base", "base.apk").await?];
+    let mut seen_names = std::collections::HashSet::new();
+
+    for split in splits {
+        if split.name.is_empty() || !seen_names.insert(split.name.clone()) {
+            return Err("release has an empty or duplicate split name".into());
+        }
+        let info = verify_one(&split.path).await?;
+        if info.package_name != base.package_name
+            || info.version_code != base.version_code
+            || info.cert_sha256.as_deref() != Some(&signer)
+        {
+            return Err(format!(
+                "split '{}' does not have the base APK's package, versionCode, and signer",
+                split.name
+            ));
+        }
+        files.push(fingerprint_file(&split.path, "split", &split.name).await?);
+    }
+
+    let identity = ReleaseIdentity {
+        package_name: &base.package_name,
+        version_code: base.version_code,
+        version_name: base.version_name.as_deref(),
+        signer_sha256: &signer,
+        min_sdk: base.min_sdk,
+        native_abis: &base.native_abis,
+        files: files
+            .iter()
+            .map(ReleaseIdentityFile::from)
+            .collect::<Vec<_>>(),
+    };
+    let release_id = hex::encode(Sha256::digest(
+        serde_json::to_vec(&identity).map_err(|e| e.to_string())?,
+    ));
+    Ok((
+        base.clone(),
+        ReleaseManifest {
+            release_id,
+            package_name: base.package_name,
+            version_code: base.version_code,
+            version_name: base.version_name,
+            signer_sha256: signer,
+            min_sdk: base.min_sdk,
+            native_abis: base.native_abis,
+            files,
+        },
+    ))
+}
+
+#[derive(Serialize)]
+struct ReleaseIdentity<'a> {
+    package_name: &'a str,
+    version_code: i64,
+    version_name: Option<&'a str>,
+    signer_sha256: &'a str,
+    min_sdk: Option<i64>,
+    native_abis: &'a [String],
+    files: Vec<ReleaseIdentityFile<'a>>,
+}
+
+#[derive(Serialize)]
+struct ReleaseIdentityFile<'a> {
+    role: &'a str,
+    name: &'a str,
+    size: u64,
+    sha256: &'a str,
+}
+
+impl<'a> From<&'a ReleaseFile> for ReleaseIdentityFile<'a> {
+    fn from(file: &'a ReleaseFile) -> Self {
+        Self {
+            role: &file.role,
+            name: &file.name,
+            size: file.size,
+            sha256: &file.sha256,
+        }
+    }
+}
+
+async fn verify_one(path: &str) -> Result<ApkInfo, String> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| format!("release file is unavailable: {e}"))?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_RELEASE_FILE_BYTES {
+        return Err("release file has an unsupported size or is not a regular file".into());
+    }
+
+    let path_owned = std::path::PathBuf::from(path);
+    let info = tokio::task::spawn_blocking(move || crate::apk::analyze(&path_owned))
+        .await
+        .map_err(|e| e.to_string())??;
+    let output = tokio::process::Command::new("apksigner")
+        .args(["verify", "--print-certs", path])
+        .output()
+        .await
+        .map_err(|e| format!("cannot run apksigner: {e}"))?;
+    if !output.status.success() {
+        return Err("apksigner rejected the APK signature".into());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let digests: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| {
+            line.split_once(" certificate SHA-256 digest: ")
+                .map(|(_, d)| d)
+        })
+        .collect();
+    let Some(cert) = info.cert_sha256.as_deref() else {
+        return Err("APK has no readable signer certificate".into());
+    };
+    if digests != [cert] {
+        return Err("apksigner signer evidence does not match the APK manifest reader".into());
+    }
+    Ok(info)
+}
+
+async fn fingerprint_file(path: &str, role: &str, name: &str) -> Result<ReleaseFile, String> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut reader = crate::disk::CacheDroppingReader::new(file);
+    let mut hash = Sha256::new();
+    let mut size = 0_u64;
+    let mut buffer = vec![0_u8; 256 * 1024];
+    loop {
+        let count = reader.read(&mut buffer).await.map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+        size = size
+            .checked_add(count as u64)
+            .ok_or("release is too large")?;
+    }
+    if size == 0 || size > MAX_RELEASE_FILE_BYTES {
+        return Err("release file has an unsupported size".into());
+    }
+    let sha256 = hex::encode(hash.finalize());
+    crate::direct::save_fingerprint(path, &sha256, size).await;
+    Ok(ReleaseFile {
+        role: role.to_owned(),
+        name: name.to_owned(),
+        path: path.to_owned(),
+        size,
+        sha256,
+    })
+}
+
+/// Recheck immutable bytes immediately before delivery. A missing, replaced, or
+/// damaged retained file is retryable-unavailable, never silently substituted.
+pub async fn file_matches(file: &ReleaseFile) -> bool {
+    match fingerprint_file(&file.path, &file.role, &file.name).await {
+        Ok(actual) => actual.size == file.size && actual.sha256 == file.sha256,
+        Err(_) => false,
+    }
+}
+
+pub async fn persist(
+    state: &AppState,
+    app: &TrackedApp,
+    manifest: &ReleaseManifest,
+    tag: &str,
+    asset_id: Option<i64>,
+) -> Result<(), String> {
+    sqlx::query(
+        "INSERT INTO tracked_app_releases \
+         (release_id, tracked_app_id, package_name, version_code, version_name, signer_sha256, \
+          min_sdk, native_abis_json, files_json, source_type, source_tag, source_asset_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(release_id) DO NOTHING",
+    )
+    .bind(&manifest.release_id)
+    .bind(app.id)
+    .bind(&manifest.package_name)
+    .bind(manifest.version_code)
+    .bind(&manifest.version_name)
+    .bind(&manifest.signer_sha256)
+    .bind(manifest.min_sdk)
+    .bind(serde_json::to_string(&manifest.native_abis).map_err(|e| e.to_string())?)
+    .bind(serde_json::to_string(&manifest.files).map_err(|e| e.to_string())?)
+    .bind(&app.source_type)
+    .bind(tag)
+    .bind(asset_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn load(state: &AppState, release_id: &str) -> Option<StoredRelease> {
+    let row = sqlx::query_as::<_, ReleaseRow>(
+        "SELECT release_id, tracked_app_id, package_name, version_code, version_name, signer_sha256, min_sdk, \
+         native_abis_json, files_json, source_type, source_tag, source_asset_id \
+         FROM tracked_app_releases WHERE release_id = ?",
+    )
+    .bind(release_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()?;
+    Some(StoredRelease {
+        tracked_app_id: row.tracked_app_id,
+        manifest: ReleaseManifest {
+            release_id: row.release_id,
+            package_name: row.package_name,
+            version_code: row.version_code,
+            version_name: row.version_name,
+            signer_sha256: row.signer_sha256,
+            min_sdk: row.min_sdk,
+            native_abis: serde_json::from_str(&row.native_abis_json).ok()?,
+            files: serde_json::from_str(&row.files_json).ok()?,
+        },
+        source_type: row.source_type,
+        source_tag: row.source_tag,
+        source_asset_id: row.source_asset_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReleaseFile, ReleaseIdentity, ReleaseIdentityFile};
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn release_identity_changes_when_any_delivered_byte_changes() {
+        let files = vec![ReleaseFile {
+            role: "base".into(),
+            name: "base.apk".into(),
+            path: "ignored-on-wire".into(),
+            size: 12,
+            sha256: "a".repeat(64),
+        }];
+        let first = ReleaseIdentity {
+            package_name: "org.example.app",
+            version_code: 7,
+            version_name: Some("1.0"),
+            signer_sha256: "b",
+            min_sdk: Some(34),
+            native_abis: &[],
+            files: files.iter().map(ReleaseIdentityFile::from).collect(),
+        };
+        let mut changed = files.clone();
+        changed[0].sha256 = "c".repeat(64);
+        let second = ReleaseIdentity {
+            package_name: "org.example.app",
+            version_code: 7,
+            version_name: Some("1.0"),
+            signer_sha256: "b",
+            min_sdk: Some(34),
+            native_abis: &[],
+            files: changed.iter().map(ReleaseIdentityFile::from).collect(),
+        };
+        assert_ne!(
+            Sha256::digest(serde_json::to_vec(&first).unwrap()),
+            Sha256::digest(serde_json::to_vec(&second).unwrap())
+        );
+    }
+}

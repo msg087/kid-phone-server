@@ -19,5 +19,38 @@ self.addEventListener("activate", (event) => {
     event.waitUntil(self.clients.claim());
 });
 
-// No fetch handler at all - every request passes straight through to the
-// network untouched, exactly as if this service worker didn't exist.
+// There is deliberately no fetch handler: no authenticated page, event data,
+// or offline detail view is cached by this worker.
+self.addEventListener("push", (event) => {
+    let reference = "";
+    try {
+        const data = event.data ? event.data.json() : {};
+        if (typeof data.event_ref === "string" && /^[0-9]+$/.test(data.event_ref)) {
+            reference = data.event_ref;
+        }
+    } catch (_) {
+        // An unparseable provider payload must not turn into a sensitive alert.
+    }
+    const options = {
+        body: "Open Kids Device MDM to view an update.",
+        tag: reference ? "kids-mdm-event-" + reference : "kids-mdm-update",
+        data: { event_ref: reference },
+        renotify: false
+    };
+    event.waitUntil(self.registration.showNotification("Kids Device MDM", options));
+});
+
+self.addEventListener("notificationclick", (event) => {
+    event.notification.close();
+    const reference = event.notification.data && event.notification.data.event_ref;
+    const target = new URL(reference ? "/inbox/" + reference : "/inbox", self.location.origin);
+    event.waitUntil((async () => {
+        const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+        for (const client of clients) {
+            if (client.url === target.href && "focus" in client) {
+                return client.focus();
+            }
+        }
+        return self.clients.openWindow(target.href);
+    })());
+});

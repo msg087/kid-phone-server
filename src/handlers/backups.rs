@@ -32,6 +32,7 @@ const LIVE_MIRROR_DB: &str = "data/live_mirror.db";
 const FLAG_FILE: &str = "data/update_requested";
 /// A restore waiting for the app's next start (on a Box)
 const RESTORE_REQUEST: &str = "data/restore_requested";
+const PUSH_RECOVERY_MARKER: &str = "data/push_recovery_required";
 
 fn supervised_backups() -> bool {
     crate::container_deployment() || crate::box_api::socket().is_some()
@@ -827,6 +828,20 @@ async fn restore_on_restart(
     if pending.is_err() {
         let message = "Couldn't record the restore - nothing was restored.".to_string();
         return render_backups(None, Some(message)).await.into_response();
+    }
+    // Must survive replacing SQLite so parent push cannot replay a stale,
+    // pre-decision action after this backup is restored.
+    if tokio::fs::write(PUSH_RECOVERY_MARKER, b"restore")
+        .await
+        .is_err()
+    {
+        let _ = tokio::fs::remove_file(RESTORE_REQUEST).await;
+        return render_backups(
+            None,
+            Some("Couldn't prepare notification recovery; nothing was restored.".to_string()),
+        )
+        .await
+        .into_response();
     }
     security::record_security_event(
         &state.db,

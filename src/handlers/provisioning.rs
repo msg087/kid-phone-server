@@ -1,5 +1,5 @@
 use askama::Template;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Form, Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -48,39 +48,43 @@ pub(super) fn https_url(value: &str) -> bool {
 }
 
 // The public URL takes no app ID, path, enrollment code or release tag from a request.
-// Match the independently configured factory pin to the *published APK metadata*,
-// not the editable catalog package name or a pending upload.
-async fn hosted_launcher(db: &sqlx::SqlitePool) -> Result<Option<String>, sqlx::Error> {
+// Pre-immutable catalog releases are deliberately unavailable here: provisioning must
+// never fall back to a mutable filename or APK metadata after a verified rollout.
+async fn hosted_launcher(
+    state: &AppState,
+) -> Result<Option<crate::releases::ReleaseFile>, sqlx::Error> {
     let apps = sqlx::query_as::<_, TrackedApp>(
-        "SELECT a.* FROM tracked_apps a JOIN provisioning_settings s ON s.id = 1
-         WHERE a.is_launcher AND a.enabled AND (a.source_type = 'manual'
-           OR (a.source_type = 'github' AND lower(a.github_repo) = 'msg087/kids-launcher-mdm'
-               AND a.latest_release_tag GLOB 'prd-v*'))
-         AND s.launcher_apk_url = '' AND length(s.launcher_cert_sha256) = 64
-         AND a.signing_cert_sha256 = s.launcher_cert_sha256
-         AND json_extract(a.latest_apk_json, '$.package_name') = 'com.kidslauncher.mdm'
-         AND json_extract(a.latest_apk_json, '$.cert_sha256') = s.launcher_cert_sha256
-         AND (SELECT count(*) FROM tracked_apps WHERE is_launcher) = 1",
+        "SELECT * FROM tracked_apps WHERE latest_release_id IS NOT NULL",
     )
-    .fetch_optional(db)
+    .fetch_all(&state.db)
     .await?;
-    let Some(app) = apps else { return Ok(None) };
-    if !app.latest_splits().is_empty() {
-        return Ok(None);
+    for app in apps {
+        let Some(release_id) = app.latest_release_id.as_deref() else {
+            continue;
+        };
+        let Some(release) = crate::releases::load(state, release_id).await else {
+            continue;
+        };
+        if !super::device_api::is_verified_production_launcher(&app, &release)
+            || release.manifest.files.len() != 1
+        {
+            continue;
+        }
+        let file = &release.manifest.files[0];
+        if file.role != "base" || !crate::releases::file_matches(file).await {
+            continue;
+        }
+        return Ok(Some(file.clone()));
     }
-    let Some(file) = app.latest_release_file_path else {
-        return Ok(None);
-    };
-    let path = std::path::Path::new(&file);
-    let directory = format!("data/tracked_apps/{}", app.id);
-    Ok((path.parent() == Some(std::path::Path::new(&directory))
-        && path.extension().is_some_and(|s| s == "apk"))
-    .then_some(file))
+    Ok(None)
 }
 
 pub async fn download_launcher(State(state): State<AppState>) -> impl IntoResponse {
-    let mut response = match hosted_launcher(&state.db).await {
-        Ok(Some(path)) => super::device_api::send_apk(&path).await,
+    let mut response = match hosted_launcher(&state).await {
+        Ok(Some(file)) if crate::releases::file_matches(&file).await => {
+            super::device_api::send_apk(&file.path).await
+        }
+        Ok(Some(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => {
             tracing::error!("could not resolve factory launcher: {error}");
@@ -154,42 +158,83 @@ struct ProvisionQrTemplate {
     missing_server_url: bool,
     factory_ready: bool,
     wifi_ssid: String,
+    has_issuance: bool,
 }
 
 #[derive(Deserialize, Default)]
 pub struct ProvisionQueryParams {
-    #[serde(default)]
     wifi_ssid: String,
-    #[serde(default)]
     wifi_password: String,
 }
 
-/// Regenerates this device's enrollment code every time the page loads (same "always fresh"
-/// treatment `regenerate_code` already gives the plain-code flow) - simpler than reasoning about
-/// whether a previously-generated code is still unexpired, and this page has no reason to prefer
-/// reusing an old one. WiFi fields come in as query params from a plain GET form on the page
-/// itself (not a separate POST route) so filling them in and regenerating stays one handler.
 pub async fn provision_form(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Query(params): Query<ProvisionQueryParams>,
 ) -> impl IntoResponse {
-    let code = crate::security::generate_enrollment_code();
-    sqlx::query(
-        "UPDATE devices SET enrollment_code = ?, \
-         enrollment_code_expires_at = datetime('now', '+30 minutes') WHERE id = ?",
+    render_provision(&state, id, None, None).await
+}
+
+/// Issuance is intentionally a mutation: GET is safe to reload/prefetch.
+/// WiFi credentials stay in the POST body and are never reflected into a URL.
+pub async fn issue_provision(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(params): Form<ProvisionQueryParams>,
+) -> impl IntoResponse {
+    if params.wifi_ssid.as_bytes().len() > 32 || params.wifi_password.as_bytes().len() > 63 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "WiFi network name or password is too long for setup QR",
+        )
+            .into_response();
+    }
+    render_provision(
+        &state,
+        id,
+        Some(params.wifi_ssid),
+        Some(params.wifi_password),
     )
-    .bind(&code)
-    .bind(id)
-    .execute(&state.db)
     .await
-    .ok();
+}
+
+async fn render_provision(
+    state: &AppState,
+    id: i64,
+    wifi_ssid: Option<String>,
+    wifi_password: Option<String>,
+) -> axum::response::Response {
+    let issue = wifi_ssid.is_some();
+    if issue {
+        let code = crate::security::generate_enrollment_code();
+        if let Err(error) = sqlx::query(
+            "UPDATE devices SET enrollment_code = ?, enrollment_code_expires_at = datetime('now', '+30 minutes') WHERE id = ?",
+        )
+        .bind(code)
+        .bind(id)
+        .execute(&state.db)
+        .await
+        {
+            tracing::error!("could not issue provisioning code: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
 
     let device = sqlx::query_as::<_, Device>("SELECT * FROM devices WHERE id = ?")
         .bind(id)
-        .fetch_one(&state.db)
+        .fetch_optional(&state.db)
         .await
-        .expect("device must exist to provision it");
+        .ok()
+        .flatten();
+    let Some(device) = device else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let code = device.enrollment_code.clone().filter(|_| {
+        device
+            .enrollment_code_expires_at
+            .as_deref()
+            .is_some_and(|expiry| expiry > now.as_str())
+    });
 
     let settings = sqlx::query_as::<_, ProvisioningSettings>(
         "SELECT * FROM provisioning_settings WHERE id = 1",
@@ -200,12 +245,13 @@ pub async fn provision_form(
     .flatten()
     .unwrap_or_default();
 
-    let ssid = params.wifi_ssid.trim();
-    let password = params.wifi_password.trim();
+    let ssid = wifi_ssid.as_deref().unwrap_or("");
+    let password = wifi_password.as_deref().unwrap_or("");
 
-    let location = if settings.launcher_apk_url.is_empty() {
-        match hosted_launcher(&state.db).await {
-            Ok(Some(path)) if tokio::fs::metadata(&path).await.is_ok() => Some(format!(
+    let hosted = settings.launcher_apk_url.is_empty();
+    let location = if hosted {
+        match hosted_launcher(state).await {
+            Ok(Some(_)) => Some(format!(
                 "{}{LAUNCHER_PATH}",
                 settings.server_url.trim_end_matches('/')
             )),
@@ -214,13 +260,14 @@ pub async fn provision_form(
     } else {
         Some(settings.launcher_apk_url.clone())
     };
+    let signer_pin = if hosted {
+        super::device_api::PRODUCTION_LAUNCHER_SIGNER_SHA256
+    } else {
+        settings.launcher_cert_sha256.as_str()
+    };
     let factory = location
         .filter(|url| https_url(url) && https_url(&settings.server_url))
-        .zip(
-            hex::decode(&settings.launcher_cert_sha256)
-                .ok()
-                .filter(|pin| pin.len() == 32),
-        )
+        .zip(hex::decode(signer_pin).ok().filter(|pin| pin.len() == 32))
         .map(|(download_location, digest)| FactoryDownload {
             admin_component: ADMIN_COMPONENT,
             signature_checksum: URL_SAFE_NO_PAD.encode(digest),
@@ -249,18 +296,33 @@ pub async fn provision_form(
         admin_extras: AdminExtras {
             server_url: settings.server_url.clone(),
             tailscale_auth_key: settings.tailscale_auth_key,
-            enrollment_code: code,
+            enrollment_code: code.clone().unwrap_or_default(),
         },
     };
 
-    let json = serde_json::to_string(&payload).expect("provisioning payload always serializes");
-    let code = QrCode::new(json.as_bytes()).expect("provisioning payload always fits a QR code");
-    let qr_svg = code
-        .render()
-        .min_dimensions(320, 320)
-        .dark_color(svg::Color("#000000"))
-        .light_color(svg::Color("#ffffff"))
-        .build();
+    let json = match serde_json::to_string(&payload) {
+        Ok(json) => json,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let qr_svg = if code.is_some() {
+        match QrCode::new(json.as_bytes()) {
+            Ok(code) => code
+                .render()
+                .min_dimensions(320, 320)
+                .dark_color(svg::Color("#000000"))
+                .light_color(svg::Color("#ffffff"))
+                .build(),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Setup QR is too large; remove WiFi details or shorten settings.",
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        String::new()
+    };
 
     Html(
         ProvisionQrTemplate {
@@ -270,8 +332,10 @@ pub async fn provision_form(
             wifi_ssid: ssid.to_string(),
             device,
             qr_svg,
+            has_issuance: code.is_some(),
         }
         .render()
-        .unwrap(),
+        .unwrap_or_else(|_| "Could not render provisioning page".to_string()),
     )
+    .into_response()
 }

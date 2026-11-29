@@ -366,7 +366,11 @@ pub async fn create_group(
             .ok()
             .flatten();
     match new_id {
-        Some(gid) => Redirect::to(&format!("/devices/{id}/app-groups#group-{gid}")),
+        Some(gid) => {
+            bump_policy_revision(&state, id).await;
+            let _ = state.command_notify.send(id);
+            Redirect::to(&format!("/devices/{id}/app-groups#group-{gid}"))
+        }
         None => Redirect::to(&format!("/devices/{id}/app-groups")),
     }
 }
@@ -463,6 +467,7 @@ pub async fn update_group(
             .ok();
     }
 
+    bump_policy_revision(&state, id).await;
     let _ = state.command_notify.send(id);
     back
 }
@@ -472,13 +477,17 @@ pub async fn delete_group(
     Path((id, gid)): Path<(i64, i64)>,
     Extension(_admin): Extension<CurrentAdmin>,
 ) -> impl IntoResponse {
-    sqlx::query("DELETE FROM app_groups WHERE id = ? AND device_id = ?")
+    let deleted = sqlx::query("DELETE FROM app_groups WHERE id = ? AND device_id = ?")
         .bind(gid)
         .bind(id)
         .execute(&state.db)
         .await
-        .ok();
-    let _ = state.command_notify.send(id);
+        .map(|result| result.rows_affected() > 0)
+        .unwrap_or(false);
+    if deleted {
+        bump_policy_revision(&state, id).await;
+        let _ = state.command_notify.send(id);
+    }
     Redirect::to(&format!("/devices/{id}/app-groups"))
 }
 
@@ -528,8 +537,22 @@ pub async fn set_group_override(
     .await
     .ok();
 
+    bump_policy_revision(&state, id).await;
     let _ = state.command_notify.send(id);
     Redirect::to(&format!("/devices/{id}#app-groups"))
+}
+
+async fn bump_policy_revision(state: &AppState, device_id: i64) {
+    if let Err(error) = sqlx::query(
+        "UPDATE device_policy SET policy_revision = policy_revision + 1, \
+         updated_at = datetime('now') WHERE device_id = ?",
+    )
+    .bind(device_id)
+    .execute(&state.db)
+    .await
+    {
+        tracing::error!("bumping policy revision for device {device_id}: {error}");
+    }
 }
 
 #[cfg(test)]

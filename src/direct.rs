@@ -113,28 +113,38 @@ pub async fn backfill(apps: &[TrackedApp]) {
     }
 }
 
-/// Fresh links to `app`'s live release straight from Google Play / GitHub, with what each file
-/// must match. Err (with why, for the log) when there's no direct option - the phone then uses
-/// this server's copy.
-pub async fn direct_links(state: &AppState, app: &TrackedApp) -> Result<DirectDownloads, String> {
-    let tag = app.latest_release_tag.clone().ok_or("no live release")?;
-    let release_tag = match app.latest_release_asset_id {
-        Some(asset_id) => format!("{tag}@{asset_id}"),
-        None => tag,
+/// Direct links for one immutable persisted manifest, never whichever release
+/// happens to be current when the source lookup completes.
+pub async fn direct_links_for_release(
+    state: &AppState,
+    app: &TrackedApp,
+    release: &crate::releases::StoredRelease,
+) -> Result<DirectDownloads, String> {
+    let release_tag = match release.source_asset_id {
+        Some(asset_id) => format!("{}@{asset_id}", release.source_tag),
+        None => release.source_tag.clone(),
     };
 
     let mut fingerprints = Vec::new();
-    for path in live_files(app) {
-        fingerprints.push(
-            read_fingerprint(&path)
-                .await
-                .ok_or_else(|| format!("{path} has no fingerprint yet"))?,
-        );
+    for file in &release.manifest.files {
+        if !crate::releases::file_matches(file).await {
+            return Err(format!(
+                "{} no longer matches its immutable manifest",
+                file.name
+            ));
+        }
+        fingerprints.push((file.sha256.clone(), file.size));
     }
 
-    let (source, urls) = match app.source_type.as_str() {
-        "play" => ("google_play", play_urls(state, app).await?),
-        "github" => ("github", vec![github_url(app).await?]),
+    let (source, urls) = match release.source_type.as_str() {
+        "play" => (
+            "google_play",
+            play_urls_for_release(state, app, release).await?,
+        ),
+        "github" => (
+            "github",
+            vec![github_url(&app.github_repo, release.source_asset_id).await?],
+        ),
         other => return Err(format!("{other} apps have no direct source")),
     };
     if urls.len() != fingerprints.len() {
@@ -151,6 +161,7 @@ pub async fn direct_links(state: &AppState, app: &TrackedApp) -> Result<DirectDo
     Ok(DirectDownloads {
         source: source.to_string(),
         release_tag,
+        release_id: release.manifest.release_id.clone(),
         files: urls
             .into_iter()
             .zip(fingerprints)
@@ -159,21 +170,19 @@ pub async fn direct_links(state: &AppState, app: &TrackedApp) -> Result<DirectDo
     })
 }
 
-/// Google's links for the exact version that's live here - base APK, then the splits in this
-/// server's order (matched by Play's split name).
-async fn play_urls(state: &AppState, app: &TrackedApp) -> Result<Vec<String>, String> {
-    let version_code = app
-        .latest_apk()
-        .ok_or("the live release's version isn't known")?
-        .version_code;
+async fn play_urls_for_release(
+    state: &AppState,
+    app: &TrackedApp,
+    release: &crate::releases::StoredRelease,
+) -> Result<Vec<String>, String> {
     let files = tokio::time::timeout(
         LOOKUP_TIMEOUT,
-        crate::play::files(state, &app.package_name, version_code),
+        crate::play::files(state, &app.package_name, release.manifest.version_code),
     )
     .await
     .map_err(|_| "Google Play took too long".to_string())??;
     let mut urls = vec![files.main_url];
-    for split in app.latest_splits() {
+    for split in release.manifest.files.iter().skip(1) {
         let url = files
             .splits
             .iter()
@@ -191,10 +200,8 @@ struct GithubAsset {
 }
 
 /// The live release asset's public download link (GitHub's own links don't expire).
-async fn github_url(app: &TrackedApp) -> Result<String, String> {
-    let asset_id = app
-        .latest_release_asset_id
-        .ok_or("no GitHub asset id recorded")?;
+async fn github_url(github_repo: &str, asset_id: Option<i64>) -> Result<String, String> {
+    let asset_id = asset_id.ok_or("no GitHub asset id recorded")?;
     let client = reqwest::Client::builder()
         .user_agent("kid-phone-server (self-hosted, github.com)")
         .timeout(LOOKUP_TIMEOUT)
@@ -202,7 +209,7 @@ async fn github_url(app: &TrackedApp) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let url = format!(
         "https://api.github.com/repos/{}/releases/assets/{asset_id}",
-        app.github_repo
+        github_repo
     );
     let response = client.get(&url).send().await.map_err(|e| e.to_string())?;
     if !response.status().is_success() {

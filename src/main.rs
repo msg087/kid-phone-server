@@ -8,6 +8,7 @@ mod models;
 mod permission_labels;
 mod permissions;
 mod play;
+mod releases;
 mod security;
 
 use axum::Router;
@@ -28,6 +29,7 @@ use tower_sessions_sqlx_store::SqliteStore;
 pub struct AppState {
     pub db: SqlitePool,
     trusted_proxies: Vec<std::net::IpAddr>,
+    pub canonical_origin: String,
     shutdown: tokio::sync::watch::Sender<bool>,
     /// The compiled blocklist every device's on-device filter resolves its own effective list
     /// from - see `dns_engine::CompiledBlocklist`'s doc comment. This server no longer runs a
@@ -137,13 +139,45 @@ async fn main() {
                 .expect("TRUSTED_PROXY_IPS must contain IP addresses")
         })
         .collect();
+    let configured_origin = match std::env::var("CANONICAL_ORIGIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        Some(origin) => origin,
+        None => sqlx::query_scalar::<_, String>(
+            "SELECT server_url FROM provisioning_settings WHERE id = 1",
+        )
+        .fetch_one(&db)
+        .await
+        .expect("read configured provisioning origin"),
+    };
+    let canonical_origin =
+        if configured_origin.is_empty() || configured_origin == "http://localhost:3100" {
+            "http://localhost:3100".to_string()
+        } else {
+            let url = reqwest::Url::parse(&configured_origin)
+                .ok()
+                .filter(|url| {
+                    url.scheme() == "https"
+                        && url.has_host()
+                        && url.path() == "/"
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                })
+                .expect("set CANONICAL_ORIGIN to the parent site's HTTPS origin");
+            url.origin().ascii_serialization()
+        };
     let state = AppState {
         db: db.clone(),
         trusted_proxies,
+        canonical_origin,
         shutdown: shutdown.clone(),
         dns_compiled: dns_engine::empty_compiled_blocklist(),
         command_notify,
     };
+    handlers::parent_events::apply_restore_marker(&state).await;
     dns_engine::compile_blocklist(&state, &state.dns_compiled).await;
 
     // Reachable without any session at all. /sw.js lives here too - a
@@ -162,7 +196,11 @@ async fn main() {
             "/auth/verify-2fa",
             get(handlers::auth::verify_2fa_form).post(handlers::auth::verify_2fa),
         )
-        .route("/sw.js", get(handlers::sw::serve_sw));
+        .route("/sw.js", get(handlers::sw::serve_sw))
+        .layer(from_fn_with_state(
+            state.clone(),
+            security::require_same_origin,
+        ));
 
     // Reachable with a valid session, even mid-onboarding (forced password
     // change / mandatory 2FA setup) - these routes ARE the onboarding gate,
@@ -177,7 +215,11 @@ async fn main() {
             get(handlers::auth::setup_2fa_form).post(handlers::auth::setup_2fa_verify),
         )
         .route("/logout", post(handlers::auth::logout))
-        .layer(from_fn_with_state(state.clone(), security::require_session));
+        .layer(from_fn_with_state(state.clone(), security::require_session))
+        .layer(from_fn_with_state(
+            state.clone(),
+            security::require_same_origin,
+        ));
 
     let admin_routes = Router::new()
         .route("/", get(|| async { Redirect::to("/devices") }))
@@ -197,9 +239,14 @@ async fn main() {
         )
         .route(
             "/devices/{id}/provision",
-            get(handlers::provisioning::provision_form),
+            get(handlers::provisioning::provision_form)
+                .post(handlers::provisioning::issue_provision),
         )
         .route("/devices/{id}", get(handlers::devices::view_device))
+        .route(
+            "/devices/{id}/activate-empty-allowlist",
+            post(handlers::devices::activate_empty_allowlist),
+        )
         .route(
             "/devices/{id}/permissions",
             get(handlers::permissions::show_device_permissions),
@@ -419,6 +466,17 @@ async fn main() {
         )
         .route("/apps/requests", get(handlers::app_requests::inbox))
         .route("/apps/requests/{id}", post(handlers::app_requests::decide))
+        .route("/inbox", get(handlers::parent_events::inbox))
+        .route("/inbox/{id}", get(handlers::parent_events::detail))
+        .route("/settings/alerts", get(handlers::parent_events::alerts))
+        .route(
+            "/api/parent/push-subscriptions",
+            post(handlers::parent_events::subscribe),
+        )
+        .route(
+            "/api/parent/push-subscriptions/revoke",
+            post(handlers::parent_events::revoke_subscription),
+        )
         .route(
             "/apps/play/new",
             get(handlers::google_play::add_form).post(handlers::google_play::add_app),
@@ -474,6 +532,10 @@ async fn main() {
         .layer(from_fn_with_state(
             state.clone(),
             security::require_full_auth,
+        ))
+        .layer(from_fn_with_state(
+            state.clone(),
+            security::require_same_origin,
         ));
 
     // Device-facing API. Enrollment is unauthenticated (the enrollment code
@@ -489,6 +551,8 @@ async fn main() {
         )
         .route("/api/devices/policy", get(handlers::device_api::policy))
         .route("/api/devices/status", post(handlers::device_api::status))
+        // Pack 09 integration hunk: authenticated durable child event ingestion.
+        .route("/api/devices/events", post(handlers::parent_events::ingest))
         .route(
             "/api/devices/play-signin",
             post(handlers::device_api::play_signin),
@@ -520,6 +584,18 @@ async fn main() {
         .route(
             "/api/devices/apps/{id}/direct",
             get(handlers::device_api::tracked_app_direct),
+        )
+        .route(
+            "/api/devices/apps/{id}/releases/{release_id}/manifest",
+            get(handlers::device_api::tracked_app_release_manifest),
+        )
+        .route(
+            "/api/devices/apps/{id}/releases/{release_id}/files/{index}",
+            get(handlers::device_api::tracked_app_release_file),
+        )
+        .route(
+            "/api/devices/apps/{id}/releases/{release_id}/direct",
+            get(handlers::device_api::tracked_app_release_direct),
         )
         .route(
             "/api/devices/apps/progress",
@@ -559,6 +635,7 @@ async fn main() {
     tokio::task::spawn(handlers::dns_filter::run_blocklist_refresh(state.clone()));
     tokio::task::spawn(handlers::dns_filter::run_dns_event_pruning(state.clone()));
     tokio::task::spawn(handlers::locate::run_location_pruning(state.clone()));
+    tokio::task::spawn(handlers::parent_events::run_push_worker(state.clone()));
 
     let app = Router::new()
         .merge(public_routes)

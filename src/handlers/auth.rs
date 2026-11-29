@@ -124,13 +124,17 @@ pub async fn login(
     }
 
     let admin = admin.unwrap();
-    security::reset_failed_login(&state.db, admin.id).await;
-
     if admin.totp_enabled {
         // Password is correct, but 2FA is enrolled - hold the login in a
         // "pending" state (deliberately NOT "admin_id") until a fresh TOTP
         // code also passes, so every login requires both factors.
-        session.insert("pending_admin_id", admin.id).await.ok();
+        if security::establish_pending_mfa(&session, &admin)
+            .await
+            .is_err()
+        {
+            tracing::error!("could not persist pending MFA session");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         Redirect::to("/auth/verify-2fa").into_response()
     } else {
         // Not yet enrolled in 2FA - password alone is the full login so this
@@ -144,7 +148,10 @@ pub async fn login(
             None,
         )
         .await;
-        session.insert("admin_id", admin.id).await.ok();
+        if security::establish_session(&session, &admin).await.is_err() {
+            tracing::error!("could not persist authenticated session");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         Redirect::to("/").into_response()
     }
 }
@@ -205,6 +212,21 @@ pub async fn verify_2fa(
     let Some(admin_id): Option<i64> = session.get("pending_admin_id").await.ok().flatten() else {
         return Redirect::to("/login").into_response();
     };
+    let pending_version: Option<i64> = session.get("pending_auth_version").await.ok().flatten();
+    let started_at: Option<i64> = session.get("pending_started_at").await.ok().flatten();
+    let attempts: i64 = session
+        .get("pending_attempts")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    if started_at
+        .is_none_or(|at| chrono::Utc::now().timestamp() - at > security::MFA_CHALLENGE_MINUTES * 60)
+        || attempts >= security::MAX_MFA_ATTEMPTS
+    {
+        session.flush().await.ok();
+        return Redirect::to("/login").into_response();
+    }
 
     let admin = sqlx::query_as::<_, AdminUser>("SELECT * FROM admin_users WHERE id = ?")
         .bind(admin_id)
@@ -217,6 +239,10 @@ pub async fn verify_2fa(
         session.flush().await.ok();
         return Redirect::to("/login").into_response();
     };
+    if pending_version != Some(admin.auth_version) {
+        session.flush().await.ok();
+        return Redirect::to("/login").into_response();
+    }
 
     if security::is_account_locked(&state.db, admin.id).await {
         session.flush().await.ok();
@@ -240,8 +266,13 @@ pub async fn verify_2fa(
     // Copying a code from a phone's authenticator app commonly brings along
     // a trailing space or newline, which would otherwise fail verification
     // even though the digits are correct.
-    let valid = totp.check_current(form.code.trim()).unwrap_or(false);
+    let step = chrono::Utc::now().timestamp() / 30;
+    let valid = totp
+        .generate_current()
+        .is_ok_and(|code| code == form.code.trim())
+        && admin.last_totp_step != Some(step);
     if !valid {
+        session.insert("pending_attempts", attempts + 1).await.ok();
         security::record_failed_login(&state.db, admin.id).await;
         security::record_security_event(
             &state.db,
@@ -274,8 +305,22 @@ pub async fn verify_2fa(
     )
     .await;
 
-    session.remove::<i64>("pending_admin_id").await.ok();
-    session.insert("admin_id", admin.id).await.ok();
+    let used = sqlx::query(
+        "UPDATE admin_users SET last_totp_step = ? WHERE id = ? AND (last_totp_step IS NULL OR last_totp_step < ?)",
+    )
+    .bind(step)
+    .bind(admin.id)
+    .bind(step)
+    .execute(&state.db)
+    .await;
+    if used.map(|r| r.rows_affected()).unwrap_or(0) != 1 {
+        session.flush().await.ok();
+        return Redirect::to("/login").into_response();
+    }
+    security::reset_failed_login(&state.db, admin.id).await;
+    if security::establish_session(&session, &admin).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     Redirect::to("/").into_response()
 }
 
@@ -317,7 +362,8 @@ pub struct ChangePasswordForm {
 
 pub async fn change_password(
     State(state): State<AppState>,
-    Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
+    session: Session,
+    Extension(CurrentAdmin(mut admin)): Extension<CurrentAdmin>,
     Form(form): Form<ChangePasswordForm>,
 ) -> impl IntoResponse {
     let render_error = |msg: &str| -> axum::response::Response {
@@ -343,12 +389,18 @@ pub async fn change_password(
     }
 
     let new_hash = security::hash_password(&form.new_password);
-    sqlx::query("UPDATE admin_users SET password_hash = ?, must_change_password = 0 WHERE id = ?")
+    let changed = sqlx::query("UPDATE admin_users SET password_hash = ?, must_change_password = 0, auth_version = auth_version + 1 WHERE id = ?")
         .bind(&new_hash)
         .bind(admin.id)
         .execute(&state.db)
-        .await
-        .ok();
+        .await;
+    if changed.is_err() {
+        return render_error("Password change could not be saved. Nothing was changed.");
+    }
+    admin.auth_version += 1;
+    if security::establish_session(&session, &admin).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
 
     Redirect::to("/").into_response()
 }
@@ -489,7 +541,8 @@ pub struct UpdatePasswordForm {
 
 pub async fn update_account_password(
     State(state): State<AppState>,
-    Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
+    session: Session,
+    Extension(CurrentAdmin(mut admin)): Extension<CurrentAdmin>,
     Form(form): Form<UpdatePasswordForm>,
 ) -> impl IntoResponse {
     if !security::verify_password(&form.current_password, &admin.password_hash) {
@@ -511,12 +564,24 @@ pub async fn update_account_password(
     }
 
     let new_hash = security::hash_password(&form.new_password);
-    sqlx::query("UPDATE admin_users SET password_hash = ? WHERE id = ?")
-        .bind(&new_hash)
-        .bind(admin.id)
-        .execute(&state.db)
-        .await
-        .ok();
+    let changed = sqlx::query(
+        "UPDATE admin_users SET password_hash = ?, auth_version = auth_version + 1 WHERE id = ?",
+    )
+    .bind(&new_hash)
+    .bind(admin.id)
+    .execute(&state.db)
+    .await;
+    if changed.is_err() {
+        return render_account(
+            &admin,
+            Some("Password change could not be saved. Nothing was changed.".to_string()),
+            None,
+        );
+    }
+    admin.auth_version += 1;
+    if security::establish_session(&session, &admin).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
 
     security::record_security_event(
         &state.db,
@@ -536,15 +601,36 @@ pub async fn update_account_password(
 /// brand-new QR code - the recovery path for a lost/uninstalled
 /// authenticator app, since there's no other way back in once the old
 /// secret is unusable.
+#[derive(Deserialize)]
+pub struct ResetTotpForm {
+    current_password: String,
+}
+
 pub async fn reset_totp(
     State(state): State<AppState>,
-    Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
+    session: Session,
+    Extension(CurrentAdmin(mut admin)): Extension<CurrentAdmin>,
+    Form(form): Form<ResetTotpForm>,
 ) -> impl IntoResponse {
-    sqlx::query("UPDATE admin_users SET totp_secret = NULL, totp_enabled = 0 WHERE id = ?")
+    if !security::verify_password(&form.current_password, &admin.password_hash) {
+        return render_account(
+            &admin,
+            Some("Enter your current password to reset two-factor login.".to_string()),
+            None,
+        )
+        .into_response();
+    }
+    let changed = sqlx::query("UPDATE admin_users SET totp_secret = NULL, totp_enabled = 0, auth_version = auth_version + 1 WHERE id = ?")
         .bind(admin.id)
         .execute(&state.db)
-        .await
-        .ok();
+        .await;
+    if changed.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    admin.auth_version += 1;
+    if security::establish_session(&session, &admin).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
 
     security::record_security_event(&state.db, "totp_reset", Some(&admin.username), None, None)
         .await;

@@ -77,8 +77,13 @@
                 row.querySelector("[data-app-preview]").textContent = "";
                 const status = row.querySelector(".app-status");
                 status.dataset.awaiting = String(checked && row.dataset.onPhone !== "true" && !!row.elements.tracked_app_id);
-                if (!checked && row.dataset.onPhone === "true" && row.dataset.preinstalled !== "true") {
-                    status.textContent = "Uninstall requested · waiting for phone";
+                if (!checked) {
+                    status.dataset.installing = "false";
+                    status.dataset.failed = "false";
+                    row.querySelector("[data-failure-detail]")?.remove();
+                    status.textContent = row.dataset.preinstalled === "true" ? "Blocked · preinstalled app" :
+                        row.dataset.onPhone === "true" ? "Uninstall requested · waiting for phone" :
+                        "Blocked · not reported installed";
                 } else if (status.dataset.awaiting === "true") {
                     status.textContent = "Install requested · waiting for phone";
                 }

@@ -240,7 +240,8 @@ fn review_reasons(
 
 const CLEAR_PENDING: &str = "pending_release_tag = NULL, pending_release_asset_id = NULL, \
      pending_release_file_path = NULL, pending_apk_json = NULL, pending_review_reasons = NULL, \
-     pending_publish_after = NULL, pending_found_at = NULL, pending_release_splits_json = NULL";
+     pending_publish_after = NULL, pending_found_at = NULL, pending_release_splits_json = NULL, \
+     pending_release_id = NULL";
 
 /// Decides what happens to a release that was just downloaded or uploaded: published straight
 /// away, or held as this app's one pending release (replacing any older pending one) - for the
@@ -248,9 +249,17 @@ const CLEAR_PENDING: &str = "pending_release_tag = NULL, pending_release_asset_i
 async fn stage_release(
     state: &AppState,
     app: &TrackedApp,
-    release: StagedRelease,
+    mut release: StagedRelease,
     from_admin_upload: bool,
 ) -> Result<(), String> {
+    // Review is never a substitute for cryptographic verification. Staged
+    // files are untrusted until apksigner has accepted every base/split and
+    // their finalized hashes form one immutable manifest.
+    let (verified_apk, manifest) =
+        crate::releases::verify_and_manifest(&release.file_path, &release.splits).await?;
+    enforce_continuity(app, &verified_apk)?;
+    crate::releases::persist(state, app, &manifest, &release.tag, release.asset_id).await?;
+    release.apk = Ok(verified_apk);
     let reasons = review_reasons(
         app.latest_apk().as_ref(),
         app.signing_cert_sha256.as_deref(),
@@ -259,7 +268,13 @@ async fn stage_release(
         from_admin_upload,
     );
     // The launcher enforces everything else on the phone, so its own fixes are never delayed.
-    let hold_days = if app.is_launcher || from_admin_upload {
+    let canonical_launcher = crate::handlers::device_api::is_verified_production_launcher_manifest(
+        app,
+        &app.source_type,
+        &release.tag,
+        &manifest,
+    );
+    let hold_days = if canonical_launcher || from_admin_upload {
         0
     } else {
         app.hold_days.max(0)
@@ -274,7 +289,8 @@ async fn stage_release(
         "UPDATE tracked_apps SET pending_release_tag = ?, pending_release_asset_id = ?, \
          pending_release_file_path = ?, pending_apk_json = ?, pending_review_reasons = ?, \
          pending_publish_after = CASE WHEN ? IS NULL THEN NULL ELSE datetime('now', ?) END, \
-         pending_found_at = datetime('now'), pending_release_splits_json = ? WHERE id = ?",
+         pending_found_at = datetime('now'), pending_release_splits_json = ?, \
+         pending_release_id = ? WHERE id = ?",
     )
     .bind(&release.tag)
     .bind(release.asset_id)
@@ -290,15 +306,46 @@ async fn stage_release(
     .bind(&publish_after_modifier)
     .bind(&publish_after_modifier)
     .bind(splits_json(&release.splits))
+    .bind(&manifest.release_id)
     .bind(app.id)
     .execute(&state.db)
     .await
     .map_err(|e| e.to_string())?;
 
-    if let Some(old) = &app.pending_release_file_path {
-        if old != &release.file_path {
-            remove_release_files(old, &app.pending_splits()).await;
+    // Retention is intentionally decoupled from publication. Deleting the
+    // previous bytes here races an in-flight install that already fetched its
+    // immutable manifest.
+    Ok(())
+}
+
+/// A changed signing certificate is not accepted merely because an admin
+/// clicked approval. Android signing-lineage support requires verified lineage
+/// evidence; until that rule is implemented, an unknown successor is rejected.
+fn enforce_continuity(app: &TrackedApp, apk: &ApkInfo) -> Result<(), String> {
+    let cert = apk
+        .cert_sha256
+        .as_deref()
+        .ok_or_else(|| "APK has no verified signing certificate".to_string())?;
+    if let Some(pin) = app.signing_cert_sha256.as_deref() {
+        if pin != cert {
+            return Err(
+                "APK signer differs from the pinned signer; verified Android signing lineage is unsupported"
+                    .into(),
+            );
         }
+    }
+    if let Some(live) = app.latest_apk() {
+        if live.package_name != apk.package_name {
+            return Err("APK package differs from the published release".into());
+        }
+        if apk.version_code <= live.version_code {
+            return Err("APK versionCode must increase over the published release".into());
+        }
+    } else if app.latest_release_file_path.is_some() {
+        return Err(
+            "published release lacks verified metadata; re-verify it before accepting an update"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -320,10 +367,13 @@ fn validate_prd_manifest(
     Ok(())
 }
 
-/// Makes `release` the live one devices download, replacing (and deleting) the previous live
-/// file and clearing any pending release. A release signed with a new key moves the pin to that
-/// key - reaching here with one means the parent approved it.
+/// Makes `release` the live one devices download, atomically selecting its
+/// immutable manifest while retaining prior files for in-flight installs.
 async fn publish(state: &AppState, app: &TrackedApp, release: StagedRelease) -> Result<(), String> {
+    let (verified_apk, manifest) =
+        crate::releases::verify_and_manifest(&release.file_path, &release.splits).await?;
+    enforce_continuity(app, &verified_apk)?;
+    crate::releases::persist(state, app, &manifest, &release.tag, release.asset_id).await?;
     let prd = (app.source_type == "github")
         .then(|| prd_package(&app.github_repo))
         .flatten();
@@ -353,12 +403,13 @@ async fn publish(state: &AppState, app: &TrackedApp, release: StagedRelease) -> 
         }
         Some(apk)
     } else {
-        release.apk.ok()
+        Some(verified_apk)
     };
     let changed = sqlx::query(&format!(
         "UPDATE tracked_apps SET latest_release_tag = ?, latest_release_asset_id = ?, \
          latest_release_file_path = ?, latest_apk_json = ?, latest_release_splits_json = ?, \
-         signing_cert_sha256 = COALESCE(?, signing_cert_sha256), {CLEAR_PENDING} WHERE id = ?
+          signing_cert_sha256 = COALESCE(?, signing_cert_sha256), latest_release_id = ?, \
+          {CLEAR_PENDING}, pending_release_id = NULL WHERE id = ?
          AND (? IS NULL OR latest_release_file_path IS NULL OR json_extract(latest_apk_json, '$.version_code') < ?)"
     ))
     .bind(&release.tag)
@@ -367,6 +418,7 @@ async fn publish(state: &AppState, app: &TrackedApp, release: StagedRelease) -> 
     .bind(apk.as_ref().and_then(|a| serde_json::to_string(a).ok()))
     .bind(splits_json(&release.splits))
     .bind(apk.as_ref().and_then(|a| a.cert_sha256.clone()))
+    .bind(&manifest.release_id)
     .bind(app.id)
     .bind(prd.map(|_| true))
     .bind(apk.as_ref().map(|a| a.version_code))
@@ -377,23 +429,22 @@ async fn publish(state: &AppState, app: &TrackedApp, release: StagedRelease) -> 
         return Err("prd versionCode must increase over the current published release".into());
     }
 
-    if let Some(old) = &app.pending_release_file_path {
-        if old != &release.file_path {
-            remove_release_files(old, &app.pending_splits()).await;
-        }
-    }
-    if let Some(old) = &app.latest_release_file_path {
-        if old != &release.file_path {
-            remove_release_files(old, &app.latest_splits()).await;
-        }
-    }
+    // Do not remove the former live/pending files here. A cleanup job may
+    // remove only expired, unreferenced immutable releases after checking
+    // durable install attempts; publication itself must leave in-flight bytes.
     if let Some(apk) = &apk {
         fill_package_name(state, app, &apk.package_name).await;
     }
 
     // Nudge the phones that get this app to sync now rather than at their next poll - the same
     // data-free SSE nudge a policy save sends (see AppState::command_notify).
-    let device_ids: Vec<i64> = if app.is_launcher {
+    let canonical_launcher = crate::handlers::device_api::is_verified_production_launcher_manifest(
+        app,
+        &app.source_type,
+        &release.tag,
+        &manifest,
+    );
+    let device_ids: Vec<i64> = if canonical_launcher {
         sqlx::query_scalar("SELECT id FROM devices")
             .fetch_all(&state.db)
             .await
@@ -468,13 +519,13 @@ async fn publish_due_releases(state: &AppState) {
     }
 }
 
-/// Reads the live release of any app that has one but hasn't been read yet - every app cached
-/// before the review step existed. Pins the signing key from it, so those apps' next update is
-/// checked against the key their phones already have rather than treated as brand new.
+/// Re-verifies a pre-immutable live release at startup. A legacy row stays
+/// withheld unless apksigner and finalized hashes can produce an immutable
+/// manifest; historical ZIP/manifest metadata is not delivery authority.
 async fn backfill_release_info(state: &AppState) {
     let apps = sqlx::query_as::<_, TrackedApp>(
         "SELECT * FROM tracked_apps WHERE latest_release_file_path IS NOT NULL \
-         AND latest_apk_json IS NULL",
+          AND latest_release_id IS NULL",
     )
     .fetch_all(&state.db)
     .await
@@ -483,23 +534,47 @@ async fn backfill_release_info(state: &AppState) {
         let Some(path) = &app.latest_release_file_path else {
             continue;
         };
-        let apk = match analyze_file(path).await {
-            Ok(apk) => apk,
-            Err(e) => {
-                tracing::warn!("couldn't read cached APK of '{}': {e}", app.name);
-                continue;
-            }
-        };
-        sqlx::query(
-            "UPDATE tracked_apps SET latest_apk_json = ?, \
-             signing_cert_sha256 = COALESCE(signing_cert_sha256, ?) WHERE id = ?",
+        let (apk, manifest) =
+            match crate::releases::verify_and_manifest(path, &app.latest_splits()).await {
+                Ok(verified) => verified,
+                Err(e) => {
+                    tracing::warn!(
+                        "couldn't verify cached release of '{}'; withholding it: {e}",
+                        app.name
+                    );
+                    continue;
+                }
+            };
+        if let Err(e) = crate::releases::persist(
+            state,
+            &app,
+            &manifest,
+            app.latest_release_tag.as_deref().unwrap_or("legacy"),
+            app.latest_release_asset_id,
         )
+        .await
+        {
+            tracing::warn!(
+                "couldn't persist immutable release of '{}'; withholding it: {e}",
+                app.name
+            );
+            continue;
+        }
+        if let Err(e) = sqlx::query(
+            "UPDATE tracked_apps SET latest_release_id = ?, latest_apk_json = ?, \
+             signing_cert_sha256 = COALESCE(signing_cert_sha256, ?) WHERE id = ? \
+             AND latest_release_id IS NULL",
+        )
+        .bind(&manifest.release_id)
         .bind(serde_json::to_string(&apk).ok())
         .bind(&apk.cert_sha256)
         .bind(app.id)
         .execute(&state.db)
         .await
-        .ok();
+        {
+            tracing::warn!("couldn't select immutable release of '{}': {e}", app.name);
+            continue;
+        }
         fill_package_name(state, &app, &apk.package_name).await;
     }
 }
@@ -1446,26 +1521,59 @@ pub async fn update_tracked_app(
     Redirect::to(&format!("/apps/tracked/{id}"))
 }
 
-/// Explicit admin-facing way to mark/unmark the one row that is the launcher itself - see
-/// migrations/0013_device_tracked_apps.sql's doc comment for what this flag does. Exists because
-/// the migration's one-time best-effort `UPDATE ... WHERE package_name = 'com.kidslauncher.mdm'`
-/// missed the real row on a live install whose actual package name was the debug-suffixed
-/// `com.kidslauncher.mdm.debug` (every build shipped so far has been the debug variant - see
-/// kids-launcher-mdm's `app/build.gradle.kts`) - a plain heuristic match on package name is too
-/// fragile to be the only way to set this, so there needed to be a direct way to fix it without a
-/// new migration or shell access to the Pi.
+/// Legacy UI compatibility only. A mutable checkbox cannot grant every-device
+/// launcher authority: that comes exclusively from the canonical immutable
+/// production release. Clear historical flags from ordinary catalog rows.
 pub async fn set_is_launcher(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Form(form): Form<HashMap<String, String>>,
+    Form(_form): Form<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let is_launcher = form.contains_key("is_launcher");
-    sqlx::query("UPDATE tracked_apps SET is_launcher = ? WHERE id = ?")
-        .bind(is_launcher)
+    let app = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps WHERE id = ?")
         .bind(id)
-        .execute(&state.db)
+        .fetch_optional(&state.db)
         .await
-        .ok();
+        .ok()
+        .flatten();
+    let canonical = match app
+        .as_ref()
+        .and_then(|app| app.latest_release_id.as_deref())
+    {
+        Some(release_id) => {
+            crate::releases::load(&state, release_id)
+                .await
+                .is_some_and(|release| {
+                    crate::handlers::device_api::is_verified_production_launcher(
+                        app.as_ref().expect("app is present"),
+                        &release,
+                    )
+                })
+        }
+        None => false,
+    };
+    if canonical {
+        let result: Result<(), sqlx::Error> = async {
+            let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("UPDATE tracked_apps SET is_launcher = 0")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE tracked_apps SET is_launcher = 1 WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::error!("could not normalize launcher catalog flags: {error}");
+        }
+    } else {
+        sqlx::query("UPDATE tracked_apps SET is_launcher = 0 WHERE id = ?")
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .ok();
+    }
 
     Redirect::to(&format!("/apps/tracked/{id}"))
 }
@@ -1475,7 +1583,30 @@ pub async fn set_enabled(
     Path(id): Path<i64>,
     Form(form): Form<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let enabled = form.contains_key("enabled");
+    let requested_enabled = form.contains_key("enabled");
+    let app = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+    let canonical = match app
+        .as_ref()
+        .and_then(|app| app.latest_release_id.as_deref())
+    {
+        Some(release_id) => {
+            crate::releases::load(&state, release_id)
+                .await
+                .is_some_and(|release| {
+                    crate::handlers::device_api::is_verified_production_launcher(
+                        app.as_ref().expect("app is present"),
+                        &release,
+                    )
+                })
+        }
+        None => false,
+    };
+    let enabled = canonical || requested_enabled;
     sqlx::query("UPDATE tracked_apps SET enabled = ? WHERE id = ?")
         .bind(enabled)
         .bind(id)
@@ -1537,7 +1668,17 @@ pub async fn delete_tracked_app(
     let Some(app) = app else {
         return Redirect::to("/apps");
     };
-    if app.is_launcher {
+    let canonical = match app.latest_release_id.as_deref() {
+        Some(release_id) => {
+            crate::releases::load(&state, release_id)
+                .await
+                .is_some_and(|release| {
+                    crate::handlers::device_api::is_verified_production_launcher(&app, &release)
+                })
+        }
+        None => false,
+    };
+    if canonical {
         return Redirect::to(&format!("/apps/tracked/{id}"));
     }
 
