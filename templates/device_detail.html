@@ -50,6 +50,33 @@
         {% endif %}
     </div>
 
+    <section class="card" id="compliance">
+        <h2>Compliance report</h2>
+        {% match compliance %}
+        {% when Ok with (Some(report)) %}
+        <p class="subtitle">Last reported {{ report.reported_at }} UTC{% if let Some(revision) = report.last_applied_policy_revision %} · Last applied policy revision: {{ revision }}{% endif %}</p>
+        {% if let Some(failures) = report.failures() %}
+            {% if failures.is_empty() %}
+            <p>No control failures were reported in this check-in.</p>
+            {% else %}
+            <p>The launcher reported problems applying these controls:</p>
+            <ul>
+            {% for failure in failures %}
+                <li>{% if failure.control == "package_suspension" %}<strong>App pause or resume failed</strong> (<code>package_suspension</code>){% else %}<strong>{{ failure.control }}</strong>{% endif %}
+                {% if let Some(packages) = failure.reason.strip_prefix("failed_packages=") %}
+                    {% if packages.is_empty() || failure.reason == "failed_packages=null" %}— Android did not identify the package.{% else %}— Android reported: <code>{{ packages }}</code>{% endif %}
+                {% else if !failure.reason.is_empty() %}— {{ failure.reason }}{% endif %}</li>
+            {% endfor %}
+            </ul>
+            {% endif %}
+        {% else %}
+        <p>This check-in did not include control failure details.</p>
+        {% endif %}
+        {% when Ok with (None) %}<p>No compliance report received from this device yet.</p>
+        {% when Err with (_) %}<p>The saved compliance report could not be read.</p>
+        {% endmatch %}
+    </section>
+
     <div class="card">
         <h2>Screen time lock</h2>
         {% if let Some(mode) = lock_override %}

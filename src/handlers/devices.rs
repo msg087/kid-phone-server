@@ -6,7 +6,10 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::handlers::app_groups::{self, AppGroupSummary};
-use crate::models::{Device, DevicePolicy, DeviceStatus, InstalledApp, TrackedApp, now_epoch_ms};
+use crate::models::{
+    ControlFailureReport, Device, DevicePolicy, DeviceStatus, InstalledApp, TrackedApp,
+    now_epoch_ms,
+};
 use crate::security::{self, CurrentAdmin};
 
 /// How long a freshly-generated enrollment code stays valid before it must
@@ -219,6 +222,21 @@ const QUICK_CONTROL_WIFI: i64 = 1;
 const QUICK_CONTROL_BLUETOOTH: i64 = 2;
 const QUICK_CONTROL_BRIGHTNESS: i64 = 4;
 
+#[derive(sqlx::FromRow)]
+struct ComplianceReport {
+    reported_at: String,
+    last_applied_policy_revision: Option<i64>,
+    control_failures_json: Option<sqlx::types::Json<Vec<ControlFailureReport>>>,
+}
+
+impl ComplianceReport {
+    fn failures(&self) -> Option<&[ControlFailureReport]> {
+        self.control_failures_json
+            .as_ref()
+            .map(|list| list.0.as_slice())
+    }
+}
+
 #[derive(Template)]
 #[template(path = "device_detail.html")]
 struct DeviceDetailTemplate {
@@ -232,6 +250,7 @@ struct DeviceDetailTemplate {
     quick_control_bluetooth: bool,
     quick_control_brightness: bool,
     latest_status: Option<DeviceStatus>,
+    compliance: Result<Option<ComplianceReport>, ()>,
     /// The parent's "Lock now"/"Unlock now" currently in effect (`"lock"`/`"unlock"`), None when
     /// following the schedule (including once an override has expired).
     lock_override: Option<String>,
@@ -415,6 +434,15 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     .await
     .ok()
     .flatten();
+
+    let compliance = sqlx::query_as::<_, ComplianceReport>(
+        "SELECT reported_at, last_applied_policy_revision, control_failures_json
+         FROM device_compliance WHERE device_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|error| tracing::warn!(device_id = id, %error, "could not read compliance report"));
 
     let allowed: std::collections::HashSet<String> = policy
         .allowlist_json
@@ -724,6 +752,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             device,
             apps,
             latest_status,
+            compliance,
             lock_override,
             lock_override_remaining,
             lock_state_label,
@@ -1269,6 +1298,62 @@ pub async fn delete_device(
         .ok();
 
     Redirect::to("/")
+}
+
+#[cfg(test)]
+mod compliance_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn device_page_shows_only_its_latest_report_and_distinguishes_missing_evidence() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            trusted_proxies: vec![],
+            canonical_origin: "https://example.test".into(),
+            shutdown: tokio::sync::watch::channel(false).0,
+            command_notify: tokio::sync::broadcast::channel(1).0,
+            dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
+        };
+        sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Tablet'),(2,'Other')")
+            .execute(&db)
+            .await
+            .unwrap();
+        async fn page(state: &AppState, id: i64) -> String {
+            let response = view_device(State(state.clone()), Path(id))
+                .await
+                .into_response();
+            assert!(response.status().is_success());
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+        sqlx::query("INSERT INTO device_compliance(device_id, control_failures_json, reported_at) VALUES(1, ?, '2026-11-29 12:34:56')")
+            .bind(r#"[{"control":"package_suspension","reason":"failed_packages=com.example.protected"}]"#).execute(&db).await.unwrap();
+        let reported = page(&state, 1).await;
+        assert!(reported.contains("2026-11-29 12:34:56 UTC"));
+        assert!(reported.contains("<code>com.example.protected</code>"));
+        let other = page(&state, 2).await;
+        assert!(other.contains("No compliance report received"));
+        assert!(!other.contains("com.example.protected"));
+        for (json, expected) in [
+            (None, "did not include control failure details"),
+            (Some("[]"), "No control failures were reported"),
+            (
+                Some("bad json"),
+                "saved compliance report could not be read",
+            ),
+        ] {
+            sqlx::query("UPDATE device_compliance SET control_failures_json=? WHERE device_id=1")
+                .bind(json)
+                .execute(&db)
+                .await
+                .unwrap();
+            assert!(page(&state, 1).await.contains(expected));
+        }
+    }
 }
 
 #[cfg(test)]
