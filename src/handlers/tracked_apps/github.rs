@@ -303,6 +303,13 @@ pub async fn releases(repo: &str) -> Result<Vec<Release>, String> {
         .await
 }
 
+pub async fn latest_release(repo: &str) -> Result<Release, String> {
+    validate_repo(repo)?;
+    Client::production()?
+        .json(&format!("/repos/{repo}/releases/latest"))
+        .await
+}
+
 pub async fn download_asset(repo: &str, asset_id: i64) -> Result<Response, String> {
     validate_repo(repo)?;
     Client::production()?.asset_bytes(repo, asset_id).await

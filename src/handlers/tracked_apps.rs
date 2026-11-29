@@ -46,26 +46,34 @@ fn prd_version(tag: &str) -> Option<&str> {
     })
 }
 
-/// Hits the Releases *list* endpoint rather than `/releases/latest` - the
-/// latter only ever returns the newest non-prerelease, non-draft release,
-/// which would never find anything for a repo (like this project's own
-/// kids-launcher-mdm) that only ever publishes to a rolling prerelease tag.
-/// The list is already newest-first, so after filtering the first match is
-/// the one we want - same approach Obtainium uses for this exact problem.
+fn newest_prd(releases: impl Iterator<Item = github::Release>) -> Option<github::Release> {
+    releases.filter(|r| !r.draft && !r.prerelease).filter_map(|release| {
+        let parts = prd_version(&release.tag_name)?.split('.')
+            .map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok()?;
+        Some((parts, release))
+    }).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, release)| release)
+}
+
+/// The release list can lag the latest-release endpoint after publication. Check both for
+/// production repos; ordinary repos still use list order and their configured prerelease rule.
 async fn fetch_latest_release(
     github_repo: &str,
     include_prereleases: bool,
 ) -> Result<github::Release, String> {
+    if prd_package(github_repo).is_some() {
+        let (listed, latest) = tokio::join!(github::releases(github_repo), github::latest_release(github_repo));
+        let candidates = match (listed, latest) {
+            (Ok(list), latest) => list.into_iter().chain(latest.ok()).collect(),
+            (Err(_), Ok(latest)) => vec![latest],
+            (Err(list_error), Err(latest_error)) => return Err(format!("{list_error}; latest release: {latest_error}")),
+        };
+        return newest_prd(candidates.into_iter()).ok_or_else(|| "no published prd release found".into());
+    }
     github::releases(github_repo)
         .await?
         .into_iter()
         .find(|release| {
-            !release.draft
-                && if prd_package(github_repo).is_some() {
-                    !release.prerelease && prd_version(&release.tag_name).is_some()
-                } else {
-                    include_prereleases || !release.prerelease
-                }
+            !release.draft && (include_prereleases || !release.prerelease)
         })
         .ok_or_else(|| "no matching release found".to_string())
 }
@@ -1725,6 +1733,21 @@ pub async fn delete_tracked_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_discovery_selects_newer_stable_version_across_feeds() {
+        let release = |tag: &str, draft, prerelease| github::Release {
+            tag_name: tag.into(), draft, prerelease, assets: vec![],
+        };
+        let feeds = [
+            release("prd-v0.59.10", false, false),
+            release("prd-v0.59.11", true, false),
+            release("prd-v0.60.0", false, true),
+            release("nightly", false, false),
+            release("prd-v0.59.9", false, false),
+        ];
+        assert_eq!(newest_prd(feeds.into_iter()).unwrap().tag_name, "prd-v0.59.10");
+    }
 
     fn apk(version_code: i64, permissions: &[&str], cert: &str) -> ApkInfo {
         ApkInfo {

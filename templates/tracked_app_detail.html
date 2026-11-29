@@ -90,7 +90,7 @@
         <p>Source: manually uploaded</p>
         {% endif %}
         {% if let Some(tag) = app.latest_release_tag %}
-        <p>Release on phones: <strong>{{ tag }}</strong></p>
+        <p>Published for devices: <strong>{{ tag }}</strong></p>
         {% let split_count = app.latest_splits().len() %}
         {% if split_count > 0 %}
         <p class="subtitle">Comes as {{ split_count + 1 }} pieces (a main APK plus {{ split_count }} split APKs), installed together - phones need launcher v0.55.0 or newer for this app.</p>
@@ -105,6 +105,7 @@
         <div class="error">Last update check failed: {{ e }}</div>
         {% endif %}
         {% if app.source_type == "play" %}
+        {% else if app.is_launcher && app.latest_apk().is_some() %}
         {% else if app.package_name.is_empty() %}
         <p class="subtitle">Android package: not detected yet - fills in automatically the first time a device reports this app newly installed.</p>
         {% else %}
