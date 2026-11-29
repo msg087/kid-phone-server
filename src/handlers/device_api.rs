@@ -169,6 +169,9 @@ pub async fn policy(
             ("setup_required", "allowlist", None) if v2 => Some(Vec::new()),
             _ => return Err(sqlx::Error::Protocol("missing allowlist authority".into())),
         };
+        if let Some(packages) = &mut allowlist {
+            packages.retain(|package| package != "com.android.settings");
+        }
         // An older launcher can omit its capability bit and interpret [] as unrestricted.
         // For an explicitly active minimal policy, the mandatory HOME package alone
         // expresses the same zero-optional-app policy without sending an ambiguous [].
@@ -213,8 +216,8 @@ pub async fn policy(
             allowlist, policy_state, app_access_mode, policy_revision, policy_epoch,
             weekday_start_minutes, weekday_end_minutes, weekend_start_minutes, weekend_end_minutes,
             bedtime_start_minutes, bedtime_end_minutes, kiosk_desired: policy.kiosk_desired,
-            lock_task_features: policy.lock_task_features.unwrap_or(0), override_pin_hash: policy.override_pin_hash,
-            override_pin_salt: policy.override_pin_salt, quick_controls_mask: policy.quick_controls_mask,
+            lock_task_features: policy.lock_task_features.unwrap_or(0) & !2, override_pin_hash: policy.override_pin_hash,
+            override_pin_salt: policy.override_pin_salt, quick_controls_mask: 0,
             pending_command, vpn_filter_enabled: policy.vpn_filter_enabled,
             dns_filter_version: compute_dns_filter_version_strict(&state, device.id).await?, dns_upstream_provider,
             packages_to_uninstall, lock_override, lock_override_until_ms,

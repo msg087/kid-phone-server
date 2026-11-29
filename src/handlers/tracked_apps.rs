@@ -794,18 +794,29 @@ async fn sync_play_app(state: &AppState, app: &TrackedApp) -> Result<(), String>
     let is_live = app.latest_release_tag.as_deref() == Some(tag.as_str());
     let is_pending = app.pending_release_tag.as_deref() == Some(tag.as_str());
     let mut repair_live = false;
+    let mut repair_manifest = None;
     if is_live {
-        let base = app.latest_release_file_path.clone().unwrap_or_default();
-        match verify_release_files(&base, &app.latest_splits()).await {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                tracing::warn!(
-                    "'{}' live release is damaged, downloading again: {e}",
-                    app.name
-                );
-                repair_live = true;
+        if let Some(id) = &app.latest_release_id {
+            let release = crate::releases::load(state, id).await
+                .filter(|r| r.tracked_app_id == app.id && r.source_type == "play")
+                .ok_or("Cannot load this app's published release manifest")?;
+            // Test the same paths and hashes used by the device file endpoint, not just
+            // whether the catalog paths contain a ZIP with an AndroidManifest.xml.
+            let mut intact = true;
+            for file in &release.manifest.files {
+                if !crate::releases::file_matches(file).await {
+                    intact = false;
+                    break;
+                }
             }
+            if intact {
+                return Ok(());
+            }
+            repair_manifest = Some(release.manifest);
+        } else if verify_release_files(app.latest_release_file_path.as_deref().unwrap_or_default(), &app.latest_splits()).await.is_ok() {
+            return Ok(());
         }
+        repair_live = true;
     } else if is_pending {
         let base = app.pending_release_file_path.clone().unwrap_or_default();
         if verify_release_files(&base, &app.pending_splits())
@@ -833,10 +844,9 @@ async fn sync_play_app(state: &AppState, app: &TrackedApp) -> Result<(), String>
     let _download_slot = wait_for_download_slot(app.id).await;
     // Each Play release gets its own folder (base + splits), so removing it later is one folder.
     let release_dir = format!(
-        "{TRACKED_APPS_DIR}/{}/play-{}",
-        app.id, listing.version_code
+        "{TRACKED_APPS_DIR}/{}/play-{}-{}",
+        app.id, listing.version_code, random_label()
     );
-    tokio::fs::remove_dir_all(&release_dir).await.ok();
     tokio::fs::create_dir_all(&release_dir)
         .await
         .map_err(|e| e.to_string())?;
@@ -876,6 +886,11 @@ async fn sync_play_app(state: &AppState, app: &TrackedApp) -> Result<(), String>
         return Err(e);
     }
 
+    if let Some(manifest) = repair_manifest {
+        let result = crate::releases::restore_published_play_files(&manifest, &file_path, &splits).await;
+        tokio::fs::remove_dir_all(&release_dir).await.ok();
+        return result;
+    }
     if repair_live {
         // Same version, fresh intact files at the same place - point the live release at them.
         // Phones that failed to install it retry on their own (after their hour's back-off).

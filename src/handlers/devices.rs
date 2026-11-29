@@ -197,7 +197,6 @@ struct UnifiedAppRow {
 /// Not exposing `LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK` (64) - no
 /// clear parent-facing meaning.
 const LOCK_FEATURE_SYSTEM_INFO: i64 = 1;
-const LOCK_FEATURE_NOTIFICATIONS: i64 = 2;
 const LOCK_FEATURE_HOME: i64 = 4;
 const LOCK_FEATURE_OVERVIEW: i64 = 8;
 const LOCK_FEATURE_GLOBAL_ACTIONS: i64 = 16;
@@ -211,16 +210,7 @@ const DEFAULT_LOCK_TASK_FEATURES: i64 = LOCK_FEATURE_SYSTEM_INFO
     | LOCK_FEATURE_HOME
     | LOCK_FEATURE_OVERVIEW
     | LOCK_FEATURE_KEYGUARD
-    | LOCK_FEATURE_NOTIFICATIONS
     | LOCK_FEATURE_GLOBAL_ACTIONS;
-
-/// Bits for `quick_controls_mask` - which switches show up on the launcher's
-/// swipe-left-from-home "Quick Controls" screen (see kids-launcher-mdm's
-/// `ui/quickcontrols/QuickControlsActivity`), the kid-facing replacement for
-/// Android's native Quick Settings shade.
-const QUICK_CONTROL_WIFI: i64 = 1;
-const QUICK_CONTROL_BLUETOOTH: i64 = 2;
-const QUICK_CONTROL_BRIGHTNESS: i64 = 4;
 
 #[derive(sqlx::FromRow)]
 struct ComplianceReport {
@@ -246,9 +236,6 @@ struct DeviceDetailTemplate {
     pin_configured: bool,
     offline_override_used: bool,
     vpn_filter_enabled: bool,
-    quick_control_wifi: bool,
-    quick_control_bluetooth: bool,
-    quick_control_brightness: bool,
     latest_status: Option<DeviceStatus>,
     compliance: Result<Option<ComplianceReport>, ()>,
     /// The parent's "Lock now"/"Unlock now" currently in effect (`"lock"`/`"unlock"`), None when
@@ -749,9 +736,6 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             pin_configured: policy.override_pin_hash.is_some(),
             offline_override_used,
             vpn_filter_enabled: policy.vpn_filter_enabled,
-            quick_control_wifi: policy.quick_controls_mask & QUICK_CONTROL_WIFI != 0,
-            quick_control_bluetooth: policy.quick_controls_mask & QUICK_CONTROL_BLUETOOTH != 0,
-            quick_control_brightness: policy.quick_controls_mask & QUICK_CONTROL_BRIGHTNESS != 0,
             device,
             apps,
             latest_status,
@@ -888,6 +872,9 @@ pub async fn apply_apps(
         let installed: Vec<InstalledApp> = serde_json::from_str(json.as_deref().unwrap_or("[]")).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         for change in changes {
             let pkg = change.package_name.as_str();
+            if change.checked && pkg == "com.android.settings" {
+                return Ok((StatusCode::BAD_REQUEST, "Android Settings is reserved for parent maintenance."));
+            }
             if (!pkg.is_empty() && !crate::permissions::is_valid_package_name(pkg)) || pkg.len() > 255 {
                 return Ok((StatusCode::BAD_REQUEST, "Invalid Android package name."));
             }
@@ -1116,17 +1103,6 @@ pub async fn update_policy(
     // sleep, not just after a reboot - Android doesn't expose those as separate bits.
     let lock_task_features: i64 = DEFAULT_LOCK_TASK_FEATURES;
 
-    let mut quick_controls_mask: i64 = 0;
-    if fields.contains_key("quick_control_wifi") {
-        quick_controls_mask |= QUICK_CONTROL_WIFI;
-    }
-    if fields.contains_key("quick_control_bluetooth") {
-        quick_controls_mask |= QUICK_CONTROL_BLUETOOTH;
-    }
-    if fields.contains_key("quick_control_brightness") {
-        quick_controls_mask |= QUICK_CONTROL_BRIGHTNESS;
-    }
-
     let vpn_filter_enabled = fields.contains_key("vpn_filter_enabled");
 
     // The PIN fields are optional on every save (this form saves everything
@@ -1181,7 +1157,7 @@ pub async fn update_policy(
     .bind(lock_task_features)
     .bind(&override_pin_hash)
     .bind(&override_pin_salt)
-    .bind(quick_controls_mask)
+    .bind(0_i64)
     .bind(vpn_filter_enabled)
     .bind(id)
     .execute(&state.db)

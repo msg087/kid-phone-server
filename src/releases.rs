@@ -228,9 +228,47 @@ async fn fingerprint_file(path: &str, role: &str, name: &str) -> Result<ReleaseF
 /// damaged retained file is retryable-unavailable, never silently substituted.
 pub async fn file_matches(file: &ReleaseFile) -> bool {
     match fingerprint_file(&file.path, &file.role, &file.name).await {
-        Ok(actual) => actual.size == file.size && actual.sha256 == file.sha256,
-        Err(_) => false,
+        Ok(actual) if actual.size == file.size && actual.sha256 == file.sha256 => true,
+        Ok(actual) => {
+            tracing::warn!(path = %file.path, expected_bytes = file.size, actual_bytes = actual.size,
+                "Withholding release file: size or SHA-256 differs from published manifest");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(path = %file.path, %error, "Withholding unreadable release file");
+            false
+        }
     }
+}
+
+/// Restore only the exact published bytes, at the paths used by outstanding device URLs.
+/// Each replacement is atomic. If disk I/O fails between files the next check can safely retry.
+pub(crate) async fn restore_published_play_files(
+    manifest: &ReleaseManifest,
+    base: &str,
+    splits: &[ReleaseSplit],
+) -> Result<(), String> {
+    let ordered: Vec<_> = manifest.files.iter().skip(1).map(|file| {
+        splits.iter().find(|split| split.name == file.name).cloned()
+            .ok_or_else(|| format!("Google Play no longer offers the published split {}", file.name))
+    }).collect::<Result<_, _>>()?;
+    if ordered.len() != splits.len() {
+        return Err("Google Play returned a different split set for the published version".into());
+    }
+    let (_, candidate) = verify_and_manifest(base, &ordered).await?;
+    if candidate.release_id != manifest.release_id {
+        return Err("Google Play returned different bytes for the published release; repair withheld".into());
+    }
+    for (source, target) in candidate.files.iter().zip(&manifest.files) {
+        if file_matches(target).await {
+            continue;
+        }
+        let parent = std::path::Path::new(&target.path).parent().ok_or("Missing release directory")?;
+        tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+        tokio::fs::rename(&source.path, &target.path).await.map_err(|e| format!("Cannot restore {}: {e}", target.name))?;
+        crate::direct::save_fingerprint(&target.path, &target.sha256, target.size).await;
+    }
+    Ok(())
 }
 
 pub async fn persist(
@@ -424,8 +462,15 @@ mod tests {
             ])
             .arg(&apk)
             .arg(&unsigned));
-        let verified = verify_and_manifest(apk.to_str().unwrap(), &[]).await;
-        assert_eq!(verified.unwrap().0.package_name, "org.example.fixture");
+        let (info, published) = verify_and_manifest(apk.to_str().unwrap(), &[]).await.unwrap();
+        assert_eq!(info.package_name, "org.example.fixture");
+        let replacement = directory.join("replacement.apk");
+        std::fs::copy(&apk, &replacement).unwrap();
+        std::fs::remove_file(&apk).unwrap();
+        assert!(!super::file_matches(&published.files[0]).await);
+        super::restore_published_play_files(&published, replacement.to_str().unwrap(), &[])
+            .await.unwrap();
+        assert!(super::file_matches(&published.files[0]).await);
 
         std::fs::OpenOptions::new()
             .append(true)
