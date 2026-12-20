@@ -3,6 +3,7 @@ use axum::extract::{Path, State};
 use axum::response::{Html, IntoResponse, Redirect};
 use axum::{Extension, Form};
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
 use crate::handlers::app_groups::{self, AppGroupSummary};
@@ -18,10 +19,98 @@ use crate::security::{self, CurrentAdmin};
 /// standing credential.
 const ENROLLMENT_CODE_MINUTES: i64 = 30;
 
+#[derive(sqlx::FromRow)]
+struct DeviceOverviewRecord {
+    id: i64,
+    name: String,
+    enrolled: bool,
+    last_seen_at: Option<String>,
+    lock_reason: Option<String>,
+    reported_at: Option<String>,
+    policy_state: Option<String>,
+    custom_schedule_enabled: Option<bool>,
+    vpn_filter_enabled: Option<bool>,
+    used_minutes: Option<i64>,
+    pending_requests: i64,
+}
+
 struct DeviceListRow {
     id: i64,
     name: String,
+    initial: String,
     status_text: String,
+    online: bool,
+    enrolled: bool,
+    restriction_text: String,
+    schedule_text: String,
+    filter_text: String,
+    usage_text: String,
+    pending_requests: i64,
+}
+
+fn overview_row(record: DeviceOverviewRecord, now: chrono::NaiveDateTime) -> DeviceListRow {
+    let seen = record.last_seen_at.as_deref().and_then(parse_report_time);
+    let elapsed = seen.map(|seen| (now - seen).num_seconds().max(0));
+    let online = record.enrolled && elapsed.is_some_and(|seconds| seconds <= 600);
+    let status_text = if !record.enrolled {
+        "Setup needed".into()
+    } else {
+        match elapsed {
+            Some(0..=59) => "Seen just now".into(),
+            Some(seconds @ 60..=3599) => format!("Seen {} min ago", seconds / 60),
+            Some(seconds @ 3600..=86399) => format!("Seen {} h ago", seconds / 3600),
+            Some(seconds) => format!("Seen {} days ago", seconds / 86400),
+            None => "Waiting for first check-in".into(),
+        }
+    };
+    // Policy intent and observed enforcement are different. Only call a restriction current
+    // when the device has recently reported it; an old lock report is not live evidence.
+    let fresh_status = record.reported_at.as_deref().and_then(parse_report_time)
+        .is_some_and(|reported| (now - reported).num_seconds().abs() <= 600);
+    let restriction_text = if !record.enrolled {
+        "Finish device setup".into()
+    } else if record.policy_state.as_deref() != Some("active") {
+        "Restrictions need setup".into()
+    } else if !fresh_status {
+        "Awaiting current device status".into()
+    } else {
+        match record.lock_reason.as_deref() {
+            Some("NONE") => "Unlocked at last check-in".into(),
+            Some("PARENT") => "Locked by you".into(),
+            Some("BEDTIME") => "Bedtime".into(),
+            Some("OUTSIDE_HOURS") | Some("SCHEDULE") => "Outside allowed hours".into(),
+            Some(_) => "Screen time locked".into(),
+            None => "Awaiting device status".into(),
+        }
+    };
+    DeviceListRow {
+        id: record.id,
+        initial: record.name.chars().next().unwrap_or('?').to_uppercase().collect(),
+        name: record.name,
+        status_text,
+        online,
+        enrolled: record.enrolled,
+        restriction_text,
+        schedule_text: if record.custom_schedule_enabled == Some(true) {
+            "Device schedule".into()
+        } else {
+            "Family schedule".into()
+        },
+        filter_text: match record.vpn_filter_enabled {
+            Some(true) => "Content filter on".into(),
+            Some(false) => "Content filter off".into(),
+            None => "Filter not configured".into(),
+        },
+        // Group usage is not total screen time. Never present this partial metric as a total.
+        usage_text: record.used_minutes.map(|minutes| format!("{} min in app groups today", minutes.max(0)))
+            .unwrap_or_else(|| "App time not reported today".into()),
+        pending_requests: record.pending_requests,
+    }
+}
+
+fn parse_report_time(value: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S").ok()
+        .or_else(|| chrono::DateTime::parse_from_rfc3339(value).ok().map(|time| time.naive_utc()))
 }
 
 #[derive(sqlx::FromRow, serde::Serialize)]
@@ -78,41 +167,56 @@ pub async fn parent_dashboard(
 struct DevicesListTemplate {
     title: String,
     devices: Vec<DeviceListRow>,
+    online_count: usize,
+    pending_requests: i64,
+    unread_alerts: i64,
 }
 
 pub async fn list_devices(State(state): State<AppState>) -> impl IntoResponse {
-    let devices = sqlx::query_as::<_, Device>("SELECT * FROM devices ORDER BY name")
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let devices = sqlx::query_as::<_, DeviceOverviewRecord>(
+        "SELECT d.id, d.name, d.enrolled_at IS NOT NULL AS enrolled, d.last_seen_at,
+                s.lock_reason, s.reported_at, p.policy_state, p.custom_schedule_enabled,
+                p.vpn_filter_enabled,
+                (SELECT SUM(g.used_minutes) FROM app_groups g
+                 WHERE g.device_id=d.id AND g.usage_day=?) AS used_minutes,
+                (SELECT COUNT(*) FROM app_requests r
+                 WHERE r.device_id=d.id AND r.status='pending') AS pending_requests
+         FROM devices d
+         LEFT JOIN device_policy p ON p.device_id=d.id
+         LEFT JOIN device_status s ON s.id=(
+             SELECT id FROM device_status WHERE device_id=d.id ORDER BY reported_at DESC,id DESC LIMIT 1
+         )
+         ORDER BY d.name COLLATE NOCASE, d.id"
+    )
+        .bind(today)
         .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-
-    let rows = devices
-        .into_iter()
-        .map(|d| {
-            let status_text = if d.enrolled_at.is_none() {
-                "Not enrolled yet".to_string()
-            } else {
-                match &d.last_seen_at {
-                    Some(t) => format!("Last seen {t}"),
-                    None => "Enrolled, not seen yet".to_string(),
-                }
-            };
-            DeviceListRow {
-                id: d.id,
-                name: d.name,
-                status_text,
-            }
-        })
-        .collect();
+        .await;
+    let Ok(devices) = devices else {
+        tracing::error!("could not load family overview");
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not load your devices. Please try again.").into_response();
+    };
+    let unread_alerts = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM parent_events WHERE read_at IS NULL")
+        .fetch_one(&state.db).await;
+    let Ok(unread_alerts) = unread_alerts else {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not load family alerts. Please try again.").into_response();
+    };
+    let now = chrono::Utc::now().naive_utc();
+    let rows: Vec<_> = devices.into_iter().map(|d| overview_row(d, now)).collect();
+    let online_count = rows.iter().filter(|d| d.online).count();
+    let pending_requests = rows.iter().map(|d| d.pending_requests).sum();
 
     Html(
         DevicesListTemplate {
-            title: "Devices".to_string(),
+            title: "Family overview".to_string(),
             devices: rows,
+            online_count,
+            pending_requests,
+            unread_alerts,
         }
         .render()
         .unwrap(),
-    )
+    ).into_response()
 }
 
 #[derive(Template)]
@@ -207,6 +311,7 @@ pub async fn regenerate_code(
 /// for yet - it can never be matched against a real installed app by name, so it always shows as
 /// `NotInstalled` until an admin adds one (see `tracked_apps.rs`).
 struct UnifiedAppRow {
+    icon_url: Option<String>,
     preinstalled: bool,
     catalog_blocked: bool,
     package_name: String,
@@ -302,9 +407,12 @@ struct DeviceDetailTemplate {
     title: String,
     device: Device,
     apps: Vec<UnifiedAppRow>,
+    app_evidence: HashMap<String, String>,
+    protected_apps: HashSet<String>,
     pin_configured: bool,
     offline_override_used: bool,
     vpn_filter_enabled: bool,
+    google_play_compatibility: bool,
     latest_status: Option<DeviceStatus>,
     compliance: Result<Option<ComplianceReport>, ()>,
     /// The parent's "Lock now"/"Unlock now" currently in effect (`"lock"`/`"unlock"`), None when
@@ -608,6 +716,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             .filter(|(percent, failed, _, _)| !failed && *percent < 100);
         let checked = allowed.contains(&app.package_name);
         apps.push(UnifiedAppRow {
+            icon_url: tracked_match.and_then(|t| t.play_icon_url.clone()),
             preinstalled: app.preinstalled,
             status_label: match updating {
                 _ if removal_requested => {
@@ -623,7 +732,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
                     && !checked
                     && launcher_version_code >= PLAY_STORE_PAUSE_LAUNCHER_VERSION_CODE =>
                 {
-                    "Paused - works in the background".to_string()
+                    "Foreground paused · licensing compatibility unverified".to_string()
                 }
                 None if app.preinstalled => "Preinstalled".to_string(),
                 None => "Installed".to_string(),
@@ -688,6 +797,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             _ => String::new(),
         };
         apps.push(UnifiedAppRow {
+            icon_url: t.play_icon_url.clone(),
             preinstalled: false,
             status_label,
             catalog_blocked: blocked,
@@ -711,6 +821,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             continue;
         }
         apps.push(UnifiedAppRow {
+            icon_url: None,
             preinstalled: false,
             status_label: "Not reported installed · no catalog installer".into(),
             catalog_blocked: true,
@@ -740,6 +851,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
         apps.insert(
             0,
             UnifiedAppRow {
+                icon_url: launcher.play_icon_url.clone(),
                 preinstalled: false,
                 catalog_blocked: false,
                 status_label: "Installed".to_string(),
@@ -800,8 +912,29 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     let app_groups_note = app_groups::usage_note(&groups, latest_status.as_ref());
     let app_groups = app_groups::summaries(&groups, now_ms, &today);
 
+    let protected_apps: HashSet<String> = installed.iter()
+        .filter(|app| app.access_class.as_deref() == Some("protected_service"))
+        .map(|app| app.package_name.clone()).collect();
+    let network_labels = super::network::policy_labels(&state,id).await;
+    let app_evidence: HashMap<String,String> = apps.iter().map(|row| {
+        let evidence = installed.iter().find(|app| app.package_name == row.package_name)
+            .map(|app| format!("Reported hidden: {} · suspended: {}",
+                app.observed_hidden.map(|v| if v {"yes"} else {"no"}).unwrap_or("unknown"),
+                app.observed_suspended.map(|v| if v {"yes"} else {"no"}).unwrap_or("unknown")))
+            .unwrap_or_else(|| "No observed application-state report".into());
+        let network = network_labels.as_ref().map(|(default, global, local)| {
+            let (minutes, source) = local.get(&row.package_name).map(|m| (*m,"device override"))
+                .or_else(|| global.get(&row.package_name).map(|m| (*m,"inherited app rule")))
+                .unwrap_or((*default,"inherited device default"));
+            let mode = match minutes { -1 => "allowed".into(), 0 => "blocked".into(), n => format!("{n}-minute launch window") };
+            format!("Desired network: {mode} ({source}); live connectivity not inferred")
+        }).unwrap_or_else(|| "Network policy unavailable".into());
+        (row.package_name.clone(),format!("{evidence} · {network}"))
+    }).collect();
     Html(
         DeviceDetailTemplate {
+            app_evidence,
+            protected_apps,
             volume_limits: [
                 ("speaker_max".into(), "Built-in speakers".into(), policy.speaker_max),
                 ("wired_max".into(), "Wired / USB headphones".into(), policy.wired_max),
@@ -811,6 +944,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             pin_configured: policy.override_pin_hash.is_some(),
             offline_override_used,
             vpn_filter_enabled: policy.vpn_filter_enabled,
+            google_play_compatibility: policy.google_play_compatibility,
             device,
             apps,
             latest_status,
@@ -947,13 +1081,16 @@ pub async fn apply_apps(
         let installed: Vec<InstalledApp> = serde_json::from_str(json.as_deref().unwrap_or("[]")).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         for change in changes {
             let pkg = change.package_name.as_str();
-            if change.checked && pkg == "com.android.settings" {
-                return Ok((StatusCode::BAD_REQUEST, "Android Settings is reserved for parent maintenance."));
+            if change.checked && matches!(pkg, "com.android.settings" | "com.android.vending" | "com.google.android.gms" | "com.google.android.gsf") {
+                return Ok((StatusCode::BAD_REQUEST, "Android Settings and Google Play Store are reserved for parent maintenance."));
             }
             if (!pkg.is_empty() && !crate::permissions::is_valid_package_name(pkg)) || pkg.len() > 255 {
                 return Ok((StatusCode::BAD_REQUEST, "Invalid Android package name."));
             }
             let phone_app = installed.iter().find(|a| a.package_name == pkg);
+            if phone_app.is_some_and(|app| app.access_class.as_deref() == Some("protected_service")) {
+                return Ok((StatusCode::BAD_REQUEST,"This package provides an enabled protected system service; its foreground UI is not approved here."));
+            }
             if let Some(tid) = change.tracked_app_id {
                 let track: Option<String> = sqlx::query_scalar("SELECT package_name FROM tracked_apps WHERE id=?")
                     .bind(tid).fetch_optional(&mut *tx).await?;
@@ -1226,7 +1363,7 @@ pub async fn update_policy(
     sqlx::query(
         "UPDATE device_policy SET kiosk_desired = 1, \
          lock_task_features = ?, override_pin_hash = ?, override_pin_salt = ?, \
-         quick_controls_mask = ?, vpn_filter_enabled = ?, \
+          quick_controls_mask = ?, vpn_filter_enabled = ?, google_play_compatibility = ?, \
          policy_revision = policy_revision + 1, updated_at = datetime('now') WHERE device_id = ?",
     )
     .bind(lock_task_features)
@@ -1234,6 +1371,7 @@ pub async fn update_policy(
     .bind(&override_pin_salt)
     .bind(0_i64)
     .bind(vpn_filter_enabled)
+    .bind(fields.contains_key("google_play_compatibility"))
     .bind(id)
     .execute(&state.db)
     .await
@@ -1358,6 +1496,32 @@ pub async fn delete_device(
 mod compliance_tests {
     use super::*;
 
+    #[test]
+    fn legacy_inventory_does_not_claim_observed_enforcement() {
+        let app:InstalledApp=serde_json::from_str(r#"{"package_name":"school.app","label":"School"}"#).unwrap();
+        assert!(app.access_class.is_none());
+        assert!(app.observed_hidden.is_none());
+        assert!(app.observed_suspended.is_none());
+    }
+
+    #[tokio::test]
+    async fn secure_default_migration_preserves_approvals_and_network_policy() {
+        let db=sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Existing'),(2,'Approved')")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO device_policy(device_id,policy_state,app_access_mode,allowlist_json,network_default_minutes) VALUES(1,'active','unrestricted','[\"approved.app\",\"com.android.vending\"]',0),(2,'active','allowlist','[\"school.app\"]',-1)")
+            .execute(&db).await.unwrap();
+        sqlx::query(include_str!("../../migrations/0053_secure_application_defaults.sql"))
+            .execute(&db).await.unwrap();
+        let row:(String,String,i64)=sqlx::query_as("SELECT app_access_mode,allowlist_json,network_default_minutes FROM device_policy WHERE device_id=1")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(row,("allowlist".into(),"[\"approved.app\"]".into(),0));
+        let untouched:(String,i64)=sqlx::query_as("SELECT allowlist_json,policy_revision FROM device_policy WHERE device_id=2")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(untouched,("[\"school.app\"]".into(),1));
+    }
+
     #[tokio::test]
     async fn device_page_shows_only_its_latest_report_and_distinguishes_missing_evidence() {
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -1429,5 +1593,80 @@ mod install_failure_tests {
         assert!(text.starts_with("needs a newer Android version"));
         assert!(text.contains("current version is #34"));
         assert_eq!(install_failure_text("something new"), "something new");
+    }
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    fn record() -> DeviceOverviewRecord {
+        DeviceOverviewRecord {
+            id: 1, name: "Alex's tablet".into(), enrolled: true,
+            last_seen_at: Some("2026-12-20 10:59:00".into()),
+            lock_reason: Some("NONE".into()),
+            reported_at: Some("2026-12-20 10:59:00".into()),
+            policy_state: Some("active".into()), custom_schedule_enabled: Some(false),
+            vpn_filter_enabled: Some(true), used_minutes: Some(42), pending_requests: 2,
+        }
+    }
+
+    fn now() -> chrono::NaiveDateTime {
+        parse_report_time("2026-12-20 11:00:00").unwrap()
+    }
+
+    #[test]
+    fn overview_distinguishes_recent_presence_from_current_restriction_evidence() {
+        let row = overview_row(record(), now());
+        assert!(row.online);
+        assert_eq!(row.usage_text, "42 min in app groups today");
+        assert_eq!(row.restriction_text, "Unlocked at last check-in");
+        let mut old = record();
+        old.lock_reason = Some("PARENT".into());
+        old.reported_at = Some("2026-12-19 09:00:00".into());
+        let row = overview_row(old, now());
+        assert!(row.online); // A locked-boot heartbeat can be recent while status is old.
+        assert_eq!(row.restriction_text, "Awaiting current device status");
+    }
+
+    #[test]
+    fn overview_does_not_imply_usage_or_protection_when_setup_is_incomplete() {
+        let mut missing = record();
+        missing.enrolled = false;
+        missing.used_minutes = None;
+        let row = overview_row(missing, now());
+        assert!(!row.online);
+        assert_eq!(row.status_text, "Setup needed");
+        assert_eq!(row.usage_text, "App time not reported today");
+        assert_eq!(row.restriction_text, "Finish device setup");
+        let mut inactive = record();
+        inactive.policy_state = None;
+        assert_eq!(overview_row(inactive, now()).restriction_text, "Restrictions need setup");
+    }
+
+    #[tokio::test]
+    async fn overview_renders_real_scoped_usage_and_escapes_device_names() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query("INSERT INTO devices(id,name,enrolled_at,last_seen_at) VALUES(1,'<Alex>',datetime('now'),datetime('now')),(2,'Sam',datetime('now'),datetime('now','-1 day'))")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO device_policy(device_id,policy_state) VALUES(1,'active'),(2,'active')")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO app_groups(device_id,name,packages_json,usage_day,used_minutes) VALUES(1,'Games','[]',date('now','localtime'),42),(2,'Games','[]','2000-01-01',500)")
+            .execute(&db).await.unwrap();
+        let state = AppState {
+            db: db.clone(), trusted_proxies: vec![], canonical_origin: "https://example.test".into(),
+            shutdown: tokio::sync::watch::channel(false).0,
+            command_notify: tokio::sync::broadcast::channel(1).0,
+            dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
+        };
+        let response = list_devices(State(state)).await.into_response();
+        assert!(response.status().is_success());
+        let html = String::from_utf8(axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("42 min in app groups today"));
+        assert!(!html.contains("500 min"));
+        assert!(!html.contains("<Alex>"));
+        assert!(html.contains("Battery"));
+        assert!(html.contains("Not reported"));
     }
 }

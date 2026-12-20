@@ -2,14 +2,12 @@
 <html lang="en">
 <head>
 {% include "partials/head.html" %}
+<link rel="stylesheet" href="/static/store-product.css?v=2">
 </head>
 <body>
 {% include "partials/app_header.html" %}
 <main class="container storefront">
-    <p class="catalog-kicker">Family app store</p>
-    <h1>Discover apps</h1>
-    <p class="subtitle">Pick an interest to explore, or search for something your family enjoys.</p>
-    <p class="store-library-links"><a href="/apps/saved">Saved apps</a> · <a href="/apps">My catalog</a> · <a href="/apps/requests">App requests</a> · <a href="/store/devices">Manage Store devices</a></p>
+    <header class="store-hero"><p class="store-kicker">Family app store</p><h1>Find a great next app</h1><p class="store-lede">Explore by interest, then choose where an app belongs. Nothing goes to a phone without your decision.</p><nav class="store-links" aria-label="Store library"><a href="/apps/saved">Saved apps</a> <a href="/apps">My catalog</a> <a href="/apps/requests">App requests</a> <a href="/store/devices">Store devices</a></nav></header>
     {% if !signed_in %}
     <div class="card">
         <p>You can browse family picks now. Connect Google Play for live results and to add apps.</p>
@@ -29,8 +27,8 @@
         <a href="/apps/play/new?q=language+learning">Languages</a>
     </div>
     {% endif %}
-    <form method="get" action="/apps/play/new" class="inline-controls">
-        <input type="search" name="q" value="{{ query }}" placeholder="Try astronomy, drawing or logic puzzles…" aria-label="Search apps by interest or name" style="flex:1; min-width:12em;" required>
+    <form method="get" action="/apps/play/new" class="store-search">
+        <input type="search" name="q" value="{{ query }}" placeholder="Try astronomy, drawing or logic puzzles…" aria-label="Search apps by interest or name" required>
         <button type="submit" class="button-small">Search</button>
     </form>
     <p id="browse-status" role="status" aria-live="polite"></p>
@@ -38,7 +36,7 @@
     {% if found.is_none() %}
     <form method="post" action="/apps/play/selection" data-load-live="{{ load_live }}">
         <h2>{{ heading }}</h2>
-        <div class="catalog-results">
+        <div class="catalog-results" aria-live="polite">
         {% for app in results %}
         <label class="catalog-choice">
             <span class="store-cover">
@@ -46,7 +44,8 @@
             <img src="{{ icon }}" alt="" width="76" height="76" loading="lazy" referrerpolicy="no-referrer">
             {% else %}<span aria-hidden="true">{{ app.badge }}</span>{% endif %}
             </span>
-            <span><strong>{{ app.title }}</strong><small>{{ app.description }}</small><small>{{ app.developer }}</small><small>{{ app.package_name }}</small></span>
+            <span><strong>{{ app.title }}</strong><small>{{ app.description }}</small><small>{{ app.developer }}</small></span>
+            {% if signed_in %}<a href="/apps/play/new?q={{ app.package_name }}" class="catalog-detail-link">View details</a>{% endif %}
             {% if signed_in %}<input type="checkbox" name="app:{{ app.package_name }}" value="{{ app.title }}" aria-label="Select {{ app.title }}">{% endif %}
         </label>
         {% endfor %}
@@ -71,8 +70,8 @@
     {% endif %}
 
     {% if let Some(app) = found %}
-    <div class="card" style="margin-top:16px;">
-        <div class="app-group-title">
+    <div class="card product-card" style="margin-top:16px;">
+        <div class="product-head">
             {% if let Some(icon) = app.icon_url %}
             <img src="{{ icon }}" alt="" width="56" height="56" style="border-radius:12px;" referrerpolicy="no-referrer">
             {% endif %}
@@ -81,7 +80,7 @@
                 <p class="subtitle" style="margin:0;">{{ app.developer }}</p>
             </div>
         </div>
-        <p class="subtitle">Version {{ app.version_name }}{% if !size_label.is_empty() %} · about {{ size_label }}{% endif %} · <code>{{ app.package_name }}</code></p>
+        <p class="subtitle">Version {{ app.version_name }}{% if !size_label.is_empty() %} · about {{ size_label }}{% endif %}</p>
         {% if let Some(existing) = existing %}
         {% if existing.1 %}
         <p>Already in your catalog.</p>

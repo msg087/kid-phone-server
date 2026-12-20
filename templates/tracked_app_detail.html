@@ -2,16 +2,18 @@
 <html lang="en">
 <head>
 {% include "partials/head.html" %}
+<link rel="stylesheet" href="/static/store-product.css?v=2">
 {% if progress.is_some() %}
 <meta http-equiv="refresh" content="3">
 {% endif %}
 </head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container">
-    <div class="page-header">
-        <h1>{{ app.name }}</h1>
-    </div>
+<main class="container app-product">
+    <header class="product-head">
+        <span class="product-art">{% if let Some(icon) = app.play_icon_url %}<img src="{{ icon }}" alt="" referrerpolicy="no-referrer">{% else %}▦{% endif %}</span>
+        <div><p class="store-kicker">App library</p><h1>{{ app.name }}</h1><p>{% if app.is_launcher %}The launcher that keeps this phone family working.{% else if app.enabled %}Available in your family app library.{% else %}This app is paused and will not be sent to phones.{% endif %}</p><a href="/apps" class="button-small button-secondary">Back to apps</a></div>
+    </header>
 
     {% if let Some(e) = error %}
     <div class="error">{{ e }}</div>
@@ -61,8 +63,9 @@
     </div>
     {% endif %}
 
-    <div class="card">
-        <h2>Details</h2>
+    <div class="product-layout">
+    <section class="card product-card">
+        <h2>App name and source</h2>
         <form method="post" action="/apps/tracked/{{ app.id }}/edit">
             <label for="name">Name</label>
             <input type="text" id="name" name="name" value="{{ app.name }}" required>
@@ -78,25 +81,16 @@
 
             <button type="submit">Save</button>
         </form>
-    </div>
+    </section>
 
-    <div class="card">
-        <h2>Status</h2>
-        {% if app.source_type == "github" %}
-        <p>Source: <a href="https://github.com/{{ app.github_repo }}">{{ app.github_repo }}</a></p>
-        {% else if app.source_type == "play" %}
-        <p>Source: Google Play - <a href="https://play.google.com/store/apps/details?id={{ app.package_name }}" target="_blank" rel="noopener">{{ app.package_name }}</a> <span class="subtitle">(via the account in <a href="/settings/google-play">Settings → Google Play</a>)</span></p>
-        {% else %}
-        <p>Source: manually uploaded</p>
-        {% endif %}
+    <section class="card product-card">
+        <h2>Release status</h2>
+        {% if app.source_type == "play" %}<p>From Google Play. <a href="/settings/google-play">Manage Play connection</a></p>{% else if app.source_type == "manual" %}<p>Updates are added by your family.</p>{% else %}<p>Updates are checked from the source you chose.</p>{% endif %}
         {% if let Some(tag) = app.latest_release_tag %}
         <p>Published for devices: <strong>{{ tag }}</strong></p>
         {% let split_count = app.latest_splits().len() %}
         {% if split_count > 0 %}
         <p class="subtitle">Comes as {{ split_count + 1 }} pieces (a main APK plus {{ split_count }} split APKs), installed together - phones need launcher v0.55.0 or newer for this app.</p>
-        {% endif %}
-        {% if let Some(apk) = app.latest_apk() %}
-        {% include "partials/apk_facts.html" %}
         {% endif %}
         {% else %}
         <p class="subtitle">No release published yet.</p>
@@ -104,36 +98,30 @@
         {% if let Some(e) = app.last_check_error %}
         <div class="error">Last update check failed: {{ e }}</div>
         {% endif %}
-        {% if app.source_type == "play" %}
-        {% else if app.is_launcher && app.latest_apk().is_some() %}
-        {% else if app.package_name.is_empty() %}
-        <p class="subtitle">Android package: not detected yet - fills in automatically the first time a device reports this app newly installed.</p>
-        {% else %}
-        <p>Android package: <strong>{{ app.package_name }}</strong> <span class="subtitle">(detected automatically, not typed in)</span></p>
-        <form method="post" action="/apps/tracked/{{ app.id }}/forget-package-name" style="display:inline;">
-            <button type="submit" class="button-secondary">Wrong app? Forget detected package</button>
-        </form>
-        {% endif %}
-        {% if let Some(checked) = app.last_checked_at %}
-        <p class="subtitle">Last checked {{ checked }}</p>
-        {% endif %}
+        <details class="product-settings"><summary>Technical details</summary>
+            {% if app.source_type == "github" %}<p>Source: <a href="https://github.com/{{ app.github_repo }}">{{ app.github_repo }}</a></p>{% else if app.source_type == "play" %}<p><a href="https://play.google.com/store/apps/details?id={{ app.package_name }}" target="_blank" rel="noopener">Open in Google Play</a></p>{% endif %}
+            {% if let Some(apk) = app.latest_apk() %}{% include "partials/apk_facts.html" %}{% endif %}
+            {% if !app.is_launcher && !app.package_name.is_empty() %}<form method="post" action="/apps/tracked/{{ app.id }}/forget-package-name"><button type="submit" class="button-secondary">Forget detected package</button></form>{% endif %}
+            {% if let Some(checked) = app.last_checked_at %}<p class="subtitle">Last checked {{ checked }}</p>{% endif %}
+        </details>
+    </section>
     </div>
 
-    <div class="card">
+    <div class="card product-card">
         <h2>Permissions</h2>
         <p class="subtitle">Set catalog-wide defaults for runtime permissions declared by this app. Individual devices can use their own exceptions.</p>
         <a href="/apps/tracked/{{ app.id }}/permissions" class="button-small">Manage permissions</a>
     </div>
 
     {% if app.source_type == "github" || app.source_type == "play" %}
-    <div class="card">
+    <div class="card product-card">
         <form method="post" action="/apps/tracked/{{ app.id }}/check">
             <button type="submit" data-busy="Starting…" {% if progress.is_some() %}disabled{% endif %}>Check now</button>
         </form>
     </div>
 
     {% if !app.is_launcher %}
-    <div class="card">
+    <div class="card product-card">
         <form method="post" action="/apps/tracked/{{ app.id }}/hold-days">
             <label for="hold_days">Wait before updating phones (days)</label>
             <input type="number" id="hold_days" name="hold_days" min="0" max="30" value="{{ app.hold_days }}" onchange="this.form.submit()">
@@ -143,7 +131,7 @@
     {% endif %}
 
     {% if app.source_type == "github" %}
-    <div class="card">
+    <div class="card product-card">
         <form method="post" action="/apps/tracked/{{ app.id }}/include-prereleases">
             <label class="checkbox-row">
                 <input type="checkbox" name="include_prereleases" value="on" {% if app.include_prereleases %}checked{% endif %} onchange="this.form.submit()">
@@ -154,7 +142,7 @@
     </div>
     {% endif %}
     {% else %}
-    <div class="card">
+    <div class="card product-card">
         <h2>Upload a new release</h2>
         <form method="post" action="/apps/tracked/{{ app.id }}/upload" enctype="multipart/form-data" data-upload-progress>
             <label for="release_label">Release label</label>
@@ -170,7 +158,7 @@
     </div>
     {% endif %}
 
-    <div class="card">
+    <div class="card product-card">
         <form method="post" action="/apps/tracked/{{ app.id }}/enabled">
             <label class="checkbox-row">
                 <input type="checkbox" name="enabled" value="on" {% if app.enabled %}checked{% endif %} onchange="this.form.submit()">
@@ -179,7 +167,7 @@
         </form>
     </div>
 
-    <div class="card">
+    <div class="card product-card">
         <form method="post" action="/apps/tracked/{{ app.id }}/is-launcher">
             <label class="checkbox-row">
                 <input type="checkbox" name="is_launcher" value="on" {% if app.is_launcher %}checked{% endif %} onchange="this.form.submit()">
@@ -190,7 +178,7 @@
     </div>
 
     {% if !app.is_launcher %}
-    <div class="card">
+    <div class="card product-card">
         <details>
             <summary class="button-danger" style="display:inline-block; cursor:pointer; list-style:none;">Remove this app&hellip;</summary>
             <form method="post" action="/apps/tracked/{{ app.id }}/delete" style="margin-top:12px;">

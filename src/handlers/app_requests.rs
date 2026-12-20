@@ -19,9 +19,9 @@ use crate::security::CurrentAdmin;
 struct AppRequestRow {
     id: i64,
     device_name: String,
-    package_name: String,
     title: String,
     developer: String,
+    icon_url: Option<String>,
 }
 
 #[derive(Template)]
@@ -35,7 +35,7 @@ struct AppRequestsTemplate {
 /// are deliberately kept out of the UI rather than inviting a second decision.
 pub async fn inbox(State(state): State<AppState>) -> axum::response::Response {
     let requests = match sqlx::query_as::<_, AppRequestRow>(
-        "SELECT r.id, d.name AS device_name, r.package_name, r.title, r.developer \
+        "SELECT r.id, d.name AS device_name, r.title, r.developer, r.play_icon_url AS icon_url \
          FROM app_requests r JOIN devices d ON d.id = r.device_id \
          WHERE r.status = 'pending' ORDER BY r.id",
     )

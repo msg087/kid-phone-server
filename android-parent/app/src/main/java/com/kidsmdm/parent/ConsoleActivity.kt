@@ -6,11 +6,14 @@ import android.content.pm.PackageManager
 import android.provider.Settings
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
@@ -58,6 +61,15 @@ class ConsoleActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // This only establishes the system-default loading surface. The parent
+        // console's local manual appearance setting remains entirely web-owned.
+        val darkSystem = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = if (darkSystem) Color.rgb(22, 21, 34) else Color.rgb(247, 247, 252)
+        window.insetsController?.setSystemBarsAppearance(
+            if (darkSystem) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+        )
         val home = "https://${BuildConfig.PARENT_HOST}/devices"
         val signingInForShare = intent.getBooleanExtra("share_sign_in", false)
         val item = intent.getLongExtra("inbox_id",0)
@@ -66,6 +78,7 @@ class ConsoleActivity : Activity() {
         InboxNotifications.prepare(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         web = WebView(this).apply {
+            setBackgroundColor(if (darkSystem) Color.rgb(22, 21, 34) else Color.rgb(247, 247, 252))
             settings.userAgentString = "${settings.userAgentString} KidsMDMParentAndroid"
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true

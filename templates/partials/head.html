@@ -1,12 +1,22 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{{ title }} · Kids Device MDM</title>
-<link rel="stylesheet" href="/static/style.css?v=8">
+<meta name="theme-color" content="#6658e8">
+<script>
+try {
+    var savedTheme = localStorage.getItem("kids-mdm-theme") || "system";
+    if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
+        document.documentElement.dataset.theme = savedTheme;
+        var darkTheme = savedTheme === "dark" || (savedTheme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.querySelector('meta[name="theme-color"]').content = darkTheme ? "#161522" : "#f7f7fc";
+    }
+} catch (_) {}
+</script>
+<link rel="stylesheet" href="/static/style.css?v=11">
 
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="icon" href="/static/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
-<meta name="theme-color" content="#2563eb">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -15,3 +25,4 @@
 <script src="/static/busy.js?v=1" defer></script>
 <script src="/static/progress.js?v=4" defer></script>
 <script src="/static/app-management.js?v=2" defer></script>
+<script src="/static/product-ui.js?v=2" defer></script>

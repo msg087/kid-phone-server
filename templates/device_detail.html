@@ -5,15 +5,21 @@
 </head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container">
+<main class="container device-detail">
     <div class="page-header">
-        <h1>{{ device.name }}</h1>
-        <a class="button-small" href="/devices/{{ device.id }}/network">Network access &amp; data usage</a>
-        <a class="button-small" href="/devices/{{ device.id }}/permissions">App permissions</a>
+        <div><p class="eyebrow">Device</p><h1>{{ device.name }}</h1></div>
+        <div class="page-actions"><a class="button-small button-secondary" href="/devices/{{ device.id }}/network">Network</a><a class="button-small button-secondary" href="/devices/{{ device.id }}/permissions">Permissions</a></div>
     </div>
+    <nav class="device-section-nav" aria-label="Device settings sections">
+        <button type="button" id="device-tab-overview" data-device-tab="overview" aria-controls="device-section-overview" aria-pressed="true">Overview</button>
+        <button type="button" id="device-tab-applications" data-device-tab="applications" aria-controls="device-section-applications" aria-pressed="false">Applications</button>
+        <button type="button" id="device-tab-controls" data-device-tab="controls" aria-controls="device-section-controls" aria-pressed="false">Controls</button>
+        <button type="button" id="device-tab-activity" data-device-tab="activity" aria-controls="device-section-activity" aria-pressed="false">Activity</button>
+        <button type="button" id="device-tab-advanced" data-device-tab="advanced" aria-controls="device-section-advanced" aria-pressed="false">Advanced</button>
+    </nav>
 
     {% if let Some(code) = device.enrollment_code %}
-    <div class="card enrollment-card">
+    <div class="card enrollment-card" data-device-section="overview">
         <h2>Not enrolled yet</h2>
         <p>On the phone, open Settings and enter this code:</p>
         <p class="enrollment-code">{{ code }}</p>
@@ -31,7 +37,7 @@
     </div>
     {% else %}
     {% if policy_setup_required %}
-    <div class="card">
+    <div class="card" data-device-section="overview">
         <h2>Finish restrictions setup</h2>
         <p class="subtitle">Activate an empty app list to protect this phone before it has reported its installed apps. You can add optional apps afterward.</p>
         <form method="post" action="/devices/{{ device.id }}/activate-empty-allowlist">
@@ -39,28 +45,28 @@
         </form>
     </div>
     {% endif %}
-    <div class="card">
+    <div class="card" data-device-section="overview">
         <h2>Status</h2>
         {% if let Some(status) = latest_status %}
         <p>Lock state: <strong>{{ lock_state_label }}</strong></p>
-        {% if let Some(v) = status.app_version %}
-        <p>App version: {{ v }}</p>
-        {% endif %}
         <p class="subtitle">Last reported {{ status.reported_at }}</p>
-        <p>DNS filter policy: {% if vpn_filter_enabled %}Enabled{% else %}Disabled{% endif %}.
-        At last check-in: {% match status.dns_forwarding_status.as_deref() %}
-        {% when Some with ("forwarded") %}Last allowed DNS query forwarded successfully.
-        {% when Some with ("forward_failed") %}Last allowed DNS query failed.
-        {% when Some with ("no_tunnel") %}No filter tunnel running.
-        {% when Some with ("not_observed") %}Tunnel open; no forwarding result yet.
-        {% else %}Forwarding health not reported.
-        {% endmatch %}</p>
+        <p class="subtitle">Use quick actions below for an immediate change, or review technical diagnostics in Advanced.</p>
         {% else %}
         <p class="subtitle">No status reported yet.</p>
         {% endif %}
     </div>
 
-    <section class="card" id="volume">
+    <section class="card quick-actions" data-device-section="overview">
+        <h2>Quick actions</h2>
+        <p class="subtitle">Changes are sent when the phone is online.</p>
+        <div class="inline-controls">
+            <form method="post" action="/devices/{{ device.id }}/lock-override"><input type="hidden" name="duration_minutes" value="60"><button type="submit" name="action" value="lock" class="button-small">Lock for 1 hour</button></form>
+            <form method="post" action="/devices/{{ device.id }}/lock-override"><input type="hidden" name="duration_minutes" value="60"><button type="submit" name="action" value="unlock" class="button-small button-secondary">Unlock for 1 hour</button></form>
+            <a class="button-small button-secondary" href="/devices/locate?device={{ device.id }}">Locate, ring, or lock</a>
+        </div>
+    </section>
+
+    <section class="card" id="volume" data-device-section="controls">
         <h2>Media volume</h2>
         {% if let Some(status) = latest_status %}
         {% if let Some(percent) = status.media_volume %}
@@ -81,7 +87,7 @@
         </form>
         <script defer src="/static/media-volume.js"></script>
     </section>
-    <section class="card" id="compliance">
+    <section class="card" id="compliance" data-device-section="advanced">
         <h2>Compliance report</h2>
         {% match compliance %}
         {% when Ok with (Some(report)) %}
@@ -119,7 +125,7 @@
         {% endmatch %}
     </section>
 
-    <div class="card">
+    <div class="card" data-device-section="controls">
         <h2>Screen time lock</h2>
         {% if let Some(mode) = lock_override %}
         {% if mode == "lock" %}
@@ -147,7 +153,7 @@
         </form>
     </div>
 
-    <div class="card" id="app-groups">
+    <div class="card" id="app-groups" data-device-section="applications">
         <h2>App groups</h2>
         {% if app_groups.is_empty() %}
         <p class="subtitle">Put apps into groups - like Streaming or Games - to give each group a shared daily time limit and allowed hours, or pause a whole group at once. The apps stay installed; they just can't be opened while their group is blocked.</p>
@@ -185,38 +191,43 @@
     </div>
     {% endif %}
 
-    <div class="card">
+    <div class="card" data-device-section="controls">
         <h2>Schedule</h2>
         <p class="subtitle">This device follows the global default schedule unless you give it a custom one.</p>
         <a href="/schedules?device={{ device.id }}" class="button-small">Configure schedule</a>
     </div>
 
-    <div class="card">
+    <div class="card" data-device-section="applications">
         <h2>App permissions</h2>
         <p class="subtitle">Set phone-wide camera, microphone, and runtime-permission defaults, then make exceptions for individual catalog apps. See whether the phone applied, refused, or has not yet received each change.</p>
         <a href="/devices/{{ device.id }}/permissions" class="button-small">Manage app permissions</a>
     </div>
 
-    <div class="card">
+    <div class="card" data-device-section="activity">
         <h2>Conversations</h2>
         <p class="subtitle">Messages, photos/videos, and calls synced from this device's messenger, if it's running one that supports the journal integration.</p>
         <a href="/devices/{{ device.id }}/journal" class="button-small">View conversations</a>
     </div>
 
-    <div class="card">
+    <div class="card" data-device-section="activity">
         <h2>Browsing history</h2>
         <p class="subtitle">URLs visited on this device, if it's running the browser fork with the history-journal integration.</p>
         <a href="/devices/{{ device.id }}/browser-history" class="button-small">View history</a>
     </div>
 
-    <div class="card">
+    <div class="card" data-device-section="applications">
         <h2 id="apps">Apps</h2>
-        <p class="subtitle">Choose the apps you want, then apply your changes together. Removing an installed app requests an uninstall and blocks self-install. Preinstalled apps stay on the phone; removing access blocks their use instead.</p>
+        <p class="subtitle">Choose apps, then apply your changes together.</p>
+        <details class="app-management-help"><summary>Approval, blocking and uninstalling</summary>
+            <p class="subtitle">Checked means desired parent approval, not proof of enforcement. Unapproved apps are blocked by default. System services may remain running without permission to open their UI. Network access is independent; its page shows inherited rules and device overrides. <a href="#compliance">Advanced reports</a> show observed control failures and applied revision.</p>
+            <p class="subtitle">Removing an installed app requests an uninstall and blocks self-install. Preinstalled apps stay on the phone; removing access blocks their use instead. App groups pause usage without removing an app.</p>
+        </details>
         {% if apps.is_empty() %}
         <p class="subtitle">Nothing to show yet - the phone hasn't reported its installed apps, and nothing's been added to the <a href="/apps">Apps</a> catalog either.</p>
         {% else %}
         <div class="app-batch-toolbar" id="app-changes">
             <label>Find an app <input type="search" data-app-search placeholder="Name or package"></label>
+            <label>Show <select data-device-app-filter aria-label="Filter applications"><option value="all">All apps</option><option value="installed">Installed</option><option value="available">Available</option><option value="blocked">Blocked</option><option value="installing">Installing</option></select></label>
             <button type="button" data-app-apply disabled>Apply changes</button>
             <button type="button" data-app-discard disabled>Discard</button>
             <span role="status" data-app-message></span>
@@ -226,11 +237,20 @@
             {% if app.is_launcher %}
             <label class="checkbox-row">
                 <input type="checkbox" checked disabled>
-                {{ app.label }} (launcher - always installed)
+                {% if let Some(icon_url) = app.icon_url.as_deref() %}
+                <img class="app-row-icon" src="{{ icon_url }}" alt="" loading="lazy">
+                {% else %}
+                <span class="app-row-icon app-row-icon-fallback" aria-hidden="true">▦</span>
+                {% endif %}
+                <span class="app-row-title">{{ app.label }} (launcher - always installed)</span>
                 <span class="app-status">{{ app.status_label }}</span>
             </label>
-            {% else if app.package_name == "com.android.settings" %}
+            {% else if app.package_name == "com.android.settings" || app.package_name == "com.android.vending" %}
             <p>{{ app.label }} · Parent settings only</p>
+            {% if let Some(evidence) = app_evidence.get(app.package_name.as_str()) %}<p class="subtitle">{{ evidence }}</p>{% endif %}
+            {% else if protected_apps.contains(app.package_name.as_str()) %}
+            <p>{{ app.label }} · Protected service dependency · foreground approval is separate</p>
+            {% if let Some(evidence) = app_evidence.get(app.package_name.as_str()) %}<p class="subtitle">{{ evidence }}</p>{% endif %}
             {% else %}
             <form method="post" action="/devices/{{ device.id }}/apps/toggle" data-app-row data-preinstalled="{{ app.preinstalled }}" data-on-phone="{{ app.is_update }}" data-blocked="{{ app.catalog_blocked }}">
                 <input type="hidden" name="package_name" value="{{ app.package_name }}">
@@ -239,14 +259,27 @@
                 {% endif %}
                 <label class="checkbox-row">
                     <input type="checkbox" name="selected" {% if app.checked %}checked{% endif %}>
-                    <span data-app-name>{{ app.label }}</span>
+                    {% if let Some(icon_url) = app.icon_url.as_deref() %}
+                    <img class="app-row-icon" src="{{ icon_url }}" alt="" loading="lazy" referrerpolicy="no-referrer">
+                    {% else %}
+                    <span class="app-row-icon app-row-icon-fallback" aria-hidden="true">▦</span>
+                    {% endif %}
+                    <span class="app-row-title" data-app-name>{{ app.label }}</span>
+                    <span class="app-access-label subtitle">{% if app.checked %}Desired: approved{% else %}Desired: blocked{% endif %}</span>
                     <strong data-block-label {% if !app.catalog_blocked %}hidden{% endif %}>Blocked on this phone</strong>
                     <span class="app-status" data-installing="{{ app.is_installing }}" data-failed="{{ app.install_failed }}" data-awaiting="{{ app.awaiting_install }}" data-update="{{ app.is_update }}"{% if let Some(tid) = app.tracked_app_id %} data-tracked-app-id="{{ tid }}"{% endif %}>{{ app.status_label }}</span>
                     {% if app.show_no_release_hint %} <span class="subtitle">(requires a verified release before installation)</span>{% endif %}
                 </label>
+                {% if app.checked %}<p class="app-choice-hint subtitle">Turning off access {% if app.is_update %}requests an uninstall and blocks future installation{% else %}blocks this app on the phone{% endif %}.</p>{% endif %}
                 {% if !app.package_name.is_empty() %}
-                <button type="button" data-app-remove class="button-small button-secondary" {% if app.checked || app.catalog_blocked %}hidden{% endif %}>{% if app.preinstalled %}Block on this phone{% else if app.is_update %}Uninstall and block{% else %}Block on this phone{% endif %}</button>
-                {% if app.is_update || app.tracked_app_id.is_some() %}<a href="/devices/{{ device.id }}/permissions#package-{{ app.package_name }}" class="button-small button-secondary">Permissions</a>{% endif %}
+                <details class="app-row-details"><summary>Manage app</summary>
+                    <p>To pause use without removing the app, use <a href="#app-groups">App groups</a>.</p>
+                    {% if app.is_update || app.tracked_app_id.is_some() %}<a href="/devices/{{ device.id }}/permissions#package-{{ app.package_name }}" class="button-small button-secondary">Permissions</a>{% endif %}
+                    <a href="/devices/{{ device.id }}/network#network-{{ app.package_name }}" class="button-small button-secondary">Network rules</a>
+                    {% if let Some(evidence) = app_evidence.get(app.package_name.as_str()) %}<details><summary>Device report &amp; effective network</summary><p>{{ evidence }}</p></details>{% endif %}
+                    <button type="button" data-app-remove class="button-small button-danger" {% if app.checked || app.catalog_blocked %}hidden{% endif %}>{% if app.preinstalled %}Block on this phone{% else if app.is_update %}Uninstall and block{% else %}Block on this phone{% endif %}</button>
+                    <details><summary>Technical details</summary><code>{{ app.package_name }}</code></details>
+                </details>
                 {% endif %}
                 <strong data-app-preview></strong>
                 <noscript><button type="submit">Apply this app</button></noscript>
@@ -263,7 +296,7 @@
     {# Live install progress (no full reloads): static/progress.js polls this device's reported
        install status while an app is being installed or waiting to be. #}
 
-    <form method="post" action="/devices/{{ device.id }}/policy" class="card">
+    <form method="post" action="/devices/{{ device.id }}/policy" class="card" data-device-section="advanced">
         <h2>Ad/content filtering (VPN)</h2>
         <p class="subtitle">The launcher runs its own on-device VPN to filter ads/content locally (see the <a href="/dns">DNS/Filters</a> tab for blocklists and what's been blocked). Turning this off disables that filtering on this device entirely - the device still syncs normally, it just stops blocking anything. There's no on-device way for a kid to turn this off themselves.</p>
         <label class="checkbox-row">
@@ -271,6 +304,9 @@
             Enable ad/content filtering on this device
         </label>
 
+        <h2>Optional Google Play compatibility</h2>
+        <label class="checkbox-row"><input type="checkbox" name="google_play_compatibility" value="on" {% if google_play_compatibility %}checked{% endif %}>Keep Play client available for background licensing (experimental compatibility)</label>
+        <p class="subtitle">Off by default. This does not sign in the tablet, approve storefront access, or prove Play Pass entitlement. A parent can initiate a five-minute Google account setup from the tablet's PIN-gated Settings. Google receives device/account/network data; DNS and network policies still apply. Licensing requires physical-device verification.</p>
         <h2>Offline override PIN</h2>
         <p class="subtitle">A failsafe for when the phone can't reach the server at all. Entering this PIN directly on the phone temporarily lifts every restriction; it reasserts automatically the moment the phone can sync again.</p>
         {% if pin_configured %}
@@ -293,7 +329,22 @@
         <button type="submit">Save changes</button>
     </form>
 
-    <div class="card" id="vpn-bypass">
+    <section class="card" data-device-section="advanced">
+        <h2>Connection diagnostics</h2>
+        {% if let Some(status) = latest_status %}
+        {% if let Some(v) = status.app_version %}<p>Launcher version: {{ v }}</p>{% endif %}
+        <p>DNS filter policy: {% if vpn_filter_enabled %}Enabled{% else %}Disabled{% endif %}. At last check-in: {% match status.dns_forwarding_status.as_deref() %}
+        {% when Some with ("forwarded") %}Last allowed DNS query forwarded successfully.
+        {% when Some with ("forward_failed") %}Last allowed DNS query failed.
+        {% when Some with ("no_tunnel") %}No filter tunnel running.
+        {% when Some with ("not_observed") %}Tunnel open; no forwarding result yet.
+        {% else %}Forwarding health not reported.
+        {% endmatch %}</p>
+        <p class="subtitle">Last detailed device report: {{ status.reported_at }}</p>
+        {% else %}<p class="subtitle">No device diagnostics have been reported yet.</p>{% endif %}
+    </section>
+
+    <div class="card" id="vpn-bypass" data-device-section="advanced">
         <h2>Apps that skip the content filter</h2>
         <p class="subtitle">For apps that refuse to work while a VPN is running. A ticked app is left out of the launcher's filter entirely, so the phone tells it there's no VPN - but ads and blocked sites aren't filtered for that app. Most apps can be fooled this way; a few look for the VPN another way and still notice it. Needs launcher v0.57.0 or newer.</p>
         {% if vpn_bypass_apps.is_empty() %}
@@ -313,7 +364,7 @@
         {% endif %}
     </div>
 
-    <div class="card">
+    <div class="card danger-zone" data-device-section="advanced">
         <details>
             <summary class="button-danger" style="display:inline-block; cursor:pointer; list-style:none;">Remove this device&hellip;</summary>
             <form method="post" action="/devices/{{ device.id }}/delete" style="margin-top:12px;">

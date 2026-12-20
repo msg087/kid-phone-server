@@ -2,23 +2,22 @@
 <html lang="en">
 <head>
 {% include "partials/head.html" %}
+<link rel="stylesheet" href="/static/store-product.css?v=2">
 </head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container">
-    <div class="page-header">
-        <h1>App requests</h1>
-        <a href="/apps" class="button-small button-secondary">Back to apps</a>
-    </div>
+<main class="container request-inbox">
+    <header class="store-hero"><p class="store-kicker">Parent decisions</p><h1>App requests</h1><p class="store-lede">A request does not install anything by itself. Choose the right level of approval for your family.</p><a href="/apps" class="button-small button-secondary">Back to app library</a></header>
     {% if requests.is_empty() %}
     <p class="empty-state">No app requests waiting for your decision.</p>
     {% else %}
-    <div class="device-list">
+    <div class="app-catalog-grid">
         {% for request in requests %}
-        <section class="device-card">
-            <span class="device-name">{{ request.title }}</span>
-            <span class="device-status">{{ request.developer }} · <code>{{ request.package_name }}</code> · requested for {{ request.device_name }}</span>
-            <form method="post" action="/apps/requests/{{ request.id }}" class="inline-controls" style="margin-top:12px;">
+        <section class="request-card">
+            <span class="catalog-art">{% if let Some(icon) = request.icon_url %}<img src="{{ icon }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% else %}▦{% endif %}</span>
+            <h2>{{ request.title }}</h2>
+            <p class="request-meta">{{ request.developer }} · Requested for {{ request.device_name }}</p>
+            <form method="post" action="/apps/requests/{{ request.id }}" class="request-actions">
                 <button type="submit" name="decision" value="approve" class="button-small">Approve for this phone</button>
                 <button type="submit" name="decision" value="family" class="button-small button-secondary">Approve and allow family self-selection</button>
                 <button type="submit" name="decision" value="deny" class="button-small button-secondary">Deny</button>

@@ -233,6 +233,7 @@ pub async fn policy(
             lock_task_features: policy.lock_task_features.unwrap_or(0) & !2, override_pin_hash: policy.override_pin_hash,
             override_pin_salt: policy.override_pin_salt, quick_controls_mask: 0,
             pending_command, vpn_filter_enabled: policy.vpn_filter_enabled,
+            google_play_compatibility: policy.google_play_compatibility,
             dns_filter_version, dns_upstream_provider,
             packages_to_uninstall, lock_override, lock_override_until_ms,
             app_groups: groups.iter().map(|g| AppGroupPolicy::from_group(g, now_ms)).collect(),
@@ -929,6 +930,7 @@ mod permission_result_tests {
                 .unwrap();
             let policy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(policy["policy_state"], "active");
+            assert_eq!(policy["google_play_compatibility"], false);
             let expected = if capable {
                 vec![]
             } else {

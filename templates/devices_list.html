@@ -2,28 +2,61 @@
 <html lang="en">
 <head>
 {% include "partials/head.html" %}
+<link rel="stylesheet" href="/static/family-overview.css?v=1">
 </head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container">
+<main class="container family-overview" id="main-content">
     <div class="page-header">
-        <h1>Devices</h1>
+        <div><p class="eyebrow">YOUR FAMILY, AT A GLANCE</p><h1>A little peace of mind.</h1></div>
         <a href="/devices/new" class="button">Add a device</a>
     </div>
-    <p class="subtitle">Add a device below, then use its own page to provision it by QR code or adb - each device's QR carries its own enrollment code plus the server URL/Tailscale key from <a href="/settings/provisioning">Provisioning settings</a>.</p>
-
+    <div class="family-summary" aria-label="Family summary">
+        <div><strong>{{ devices.len() }}</strong><span>family devices</span></div>
+        <div><strong>{{ online_count }}</strong><span>recently online</span></div>
+        <a href="/apps/requests"><strong>{{ pending_requests }}</strong><span>pending requests</span></a>
+        <a href="/inbox"><strong>{{ unread_alerts }}</strong><span>unread alerts</span></a>
+    </div>
+    {% if pending_requests > 0 %}
+    <a class="family-attention" href="/apps/requests"><span><strong>A little help from you</strong><br>{{ pending_requests }} app request{% if pending_requests != 1 %}s{% endif %} waiting for a decision</span><span aria-hidden="true">→</span></a>
+    {% endif %}
+    <div class="family-section-heading"><h2>Your devices</h2><a href="/devices/locate">Find a device →</a></div>
     {% if devices.is_empty() %}
-    <p class="empty-state">No devices yet. Add one to get started.</p>
+    <section class="card family-empty"><span class="family-device-art" aria-hidden="true">♡</span><h2>Welcome to your family space</h2><p>Add your child's device to set up apps, daily routines and a little more independence.</p><a href="/devices/new" class="button">Set up your first device</a></section>
     {% else %}
-    <div class="device-list">
+    <div class="family-device-grid">
         {% for d in devices %}
-        <a class="device-card" href="/devices/{{ d.id }}">
-            <span class="device-name">{{ d.name }}</span>
-            <span class="device-status">{{ d.status_text }}</span>
-        </a>
+        <article class="card family-device">
+            <div class="family-device-heading">
+                <span class="family-avatar" aria-hidden="true">{{ d.initial }}</span>
+                <div><h3><a href="/devices/{{ d.id }}">{{ d.name }}</a></h3><p>{{ d.status_text }}</p></div>
+                <span class="family-presence{% if d.online %} is-online{% endif %}">{% if d.online %}Online{% else if d.enrolled %}Offline{% else %}New{% endif %}</span>
+            </div>
+            <p class="family-restriction">{{ d.restriction_text }}</p>
+            <dl class="family-metrics">
+                <div><dt>App time</dt><dd>{{ d.usage_text }}</dd></div>
+                <div><dt>Battery</dt><dd>Not reported</dd></div>
+            </dl>
+            <div class="family-rule-tags"><a href="/schedules?device={{ d.id }}">{{ d.schedule_text }}</a><span>{{ d.filter_text }}</span></div>
+            {% if d.pending_requests > 0 %}<a class="family-request-link" href="/apps/requests">{{ d.pending_requests }} pending app request{% if d.pending_requests != 1 %}s{% endif %} →</a>{% endif %}
+            {% if d.enrolled %}
+            <div class="family-quick-actions" aria-label="Quick actions for {{ d.name }}">
+                <form method="post" action="/devices/{{ d.id }}/lock-override"><input type="hidden" name="duration_minutes" value="60"><button class="button-secondary" name="action" value="lock">Lock 1 h</button></form>
+                <form method="post" action="/devices/{{ d.id }}/lock-override"><input type="hidden" name="duration_minutes" value="30"><button class="button-secondary" name="action" value="unlock">Allow 30 min</button></form>
+                <a class="button-small button-secondary" href="/devices/locate?device={{ d.id }}">Locate</a>
+            </div>
+            {% if !d.online %}<p class="family-action-note">Changes take effect when the device reconnects.</p>{% endif %}
+            {% endif %}
+            <a href="/devices/{{ d.id }}" class="family-manage">{% if d.enrolled %}Manage device{% else %}Continue setup{% endif %}<span aria-hidden="true">→</span></a>
+        </article>
         {% endfor %}
     </div>
     {% endif %}
+    <nav class="family-shortcuts" aria-label="Family controls">
+        <a href="/schedules"><span aria-hidden="true">◷</span><strong>Daily routines</strong><small>Schedules &amp; screen time</small></a>
+        <a href="/apps/play/new"><span aria-hidden="true">▦</span><strong>Find their next favorite</strong><small>Explore the family store</small></a>
+        <a href="/dns"><span aria-hidden="true">◇</span><strong>Safer browsing</strong><small>Content filters &amp; exceptions</small></a>
+    </nav>
 </main>
 </body>
 </html>

@@ -48,6 +48,7 @@ pub struct DevicePolicy {
     pub override_pin_salt: Option<String>,
     pub quick_controls_mask: i64,
     pub vpn_filter_enabled: bool,
+    pub google_play_compatibility: bool,
     /// Whether this device's own weekday/weekend/bedtime *_minutes columns above are actually
     /// used - if false (the default), it follows [GlobalSchedule] instead and its own columns are
     /// just whatever was last configured, ignored until this is turned on. See
@@ -191,6 +192,9 @@ pub struct TrackedApp {
     pub family_catalog: bool,
     pub name: String,
     pub package_name: String,
+    /// Artwork returned by Google Play and retained for the family catalog.
+    /// Older/manual rows legitimately have no artwork.
+    pub play_icon_url: Option<String>,
     /// "github" or "manual" - see migrations/0008_tracked_apps_source_type.sql.
     pub source_type: String,
     /// Empty string (not NULL) for manual-source apps - avoids a SQLite
@@ -394,6 +398,12 @@ pub struct DeviceCommand {
 /// fail to deserialize.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct InstalledApp {
+    #[serde(default)]
+    pub access_class: Option<String>,
+    #[serde(default)]
+    pub observed_hidden: Option<bool>,
+    #[serde(default)]
+    pub observed_suspended: Option<bool>,
     pub package_name: String,
     /// None means this launcher hasn't reported the app's runtime permissions yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,6 +473,7 @@ pub struct PolicyResponse {
     /// client. Defaults true; a parent can turn it off per kid from the
     /// device detail page.
     pub vpn_filter_enabled: bool,
+    pub google_play_compatibility: bool,
     /// Opaque token summarizing this device's fully-resolved blocklist
     /// (global feeds + this device's overrides + global/device-scoped custom
     /// domains). The client compares this against its last-fetched value and

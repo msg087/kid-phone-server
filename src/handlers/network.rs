@@ -9,6 +9,17 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Presentation of the existing rule hierarchy, not a second policy authority.
+pub(super) async fn policy_labels(state: &AppState, id:i64) -> Option<(i64,BTreeMap<String,i64>,BTreeMap<String,i64>)> {
+    let default=sqlx::query_scalar("SELECT network_default_minutes FROM device_policy WHERE device_id=?")
+        .bind(id).fetch_one(&state.db).await.ok()?;
+    let global=sqlx::query_as::<_,(String,i64)>("SELECT package_name,minutes FROM app_network_defaults")
+        .fetch_all(&state.db).await.ok()?.into_iter().collect();
+    let local=sqlx::query_as::<_,(String,i64)>("SELECT package_name,minutes FROM device_network_rules WHERE device_id=?")
+        .bind(id).fetch_all(&state.db).await.ok()?.into_iter().collect();
+    Some((default,global,local))
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Counter {
     name: String,

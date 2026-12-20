@@ -3,3 +3,7 @@
 .env
 run_stdout.log
 run_stderr.log
+
+gs-graphify-out
+
+.gographify-cache
