@@ -259,6 +259,7 @@ async fn main() {
 
     let admin_routes = Router::new()
         .route("/", get(|| async { Redirect::to("/devices") }))
+        .route("/api/parent/dashboard", get(handlers::devices::parent_dashboard))
         .route("/devices", get(handlers::devices::list_devices))
         .route(
             "/store/devices",
@@ -371,6 +372,8 @@ async fn main() {
             get(handlers::locate::locations_json),
         )
         .route("/devices/{id}/command/ring", post(handlers::locate::ring))
+        .route("/devices/{id}/volume", post(handlers::locate::set_volume))
+        .route("/devices/{id}/volume-limits", post(handlers::locate::volume_limits))
         .route(
             "/devices/{id}/command/stop-ring",
             post(handlers::locate::stop_ring),
@@ -527,6 +530,7 @@ async fn main() {
             "/apps/play/new",
             get(handlers::google_play::add_form).post(handlers::google_play::add_app),
         )
+        .route("/apps/play/selection", post(handlers::google_play::add_selected))
         .route(
             "/settings/provisioning",
             get(handlers::settings::provisioning_settings_form)

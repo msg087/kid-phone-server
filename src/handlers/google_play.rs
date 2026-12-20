@@ -166,6 +166,11 @@ struct PlayAppAddTemplate {
     signed_in: bool,
     query: String,
     found: Option<PlayApp>,
+    results: Vec<play::SearchApp>,
+    topics: &'static [(&'static str, &'static str, &'static str)],
+    heading: String,
+    devices: Vec<(i64, String)>,
+    store_devices: Vec<(i64, String)>,
     /// Human-readable download size, e.g. "48 MB" - empty if Play didn't say.
     size_label: String,
     /// Catalog id and visibility if this package is already being tracked.
@@ -177,6 +182,8 @@ struct PlayAppAddTemplate {
 pub struct LookupQuery {
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    collection: String,
 }
 
 /// Apps → "Add from Google Play": paste a Play Store link or a package name, see a preview, add.
@@ -190,16 +197,35 @@ pub async fn add_form(
         signed_in,
         query: query.q.trim().to_string(),
         found: None,
+        results: Vec::new(),
+        topics: play::STORE_TOPICS,
+        heading: if query.q.trim().is_empty() {
+            play::STORE_TOPICS.iter().find(|(id, _, _)| *id == query.collection)
+                .map(|(_, label, _)| *label).unwrap_or("Featured apps").to_owned()
+        } else { format!("Results for “{}”", query.q.trim()) },
+        devices: Vec::new(),
+        store_devices: Vec::new(),
         size_label: String::new(),
         existing: None,
         error: String::new(),
     };
-    if signed_in && !template.query.is_empty() {
+    if signed_in {
         match play::parse_package(&template.query) {
+            None if template.query.len() > 200 => template.error = "Use a shorter search.".into(),
             None => {
-                template.error = "That doesn't look like a Google Play link or package name. \
-                                  Open the app on play.google.com and copy the address."
-                    .to_string()
+                let response = if template.query.is_empty() { play::browse(&state, &query.collection).await }
+                    else { play::search(&state, &template.query).await };
+                match response {
+                    Ok(results) if results.is_empty() => template.error = "No apps available here. Try another collection.".into(),
+                    Ok(results) => {
+                        template.results = results;
+                        template.devices = sqlx::query_as("SELECT d.id,d.name FROM devices d JOIN device_policy p ON p.device_id=d.id ORDER BY d.name")
+                            .fetch_all(&state.db).await.unwrap_or_default();
+                        template.store_devices = sqlx::query_as("SELECT id,name FROM store_devices WHERE state!='revoked' ORDER BY name")
+                            .fetch_all(&state.db).await.unwrap_or_default();
+                    }
+                    Err(error) => template.error = error,
+                }
             }
             Some(package) => {
                 template.existing = sqlx::query_as(
@@ -246,8 +272,9 @@ pub async fn add_app(
         "" => package.clone(),
         n => n.to_string(),
     };
-    match add_family_play_app(&state.db, &package, &name).await {
-        Ok((id, created)) => {
+    match save_catalog_selection(&state.db, &[(package, name)], None).await {
+        Ok(rows) => {
+            let (id, created) = rows[0];
             if created {
                 crate::handlers::tracked_apps::start_check(&state, id);
             }
@@ -264,14 +291,99 @@ pub async fn add_app(
     }
 }
 
-async fn add_family_play_app(
+pub async fn add_selected(
+    State(state): State<AppState>,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> impl IntoResponse {
+    use axum::http::StatusCode;
+    let mut target = None;
+    let mut apps = Vec::new();
+    for (key, value) in fields {
+        if key == "device" {
+            if value.is_empty() { continue; }
+            let Some((kind, key)) = value.split_once(':') else { return StatusCode::BAD_REQUEST.into_response() };
+            let Ok(id) = key.parse::<i64>() else { return StatusCode::BAD_REQUEST.into_response() };
+            target = Some(match kind {
+                "managed" => Destination::Managed(id),
+                "store" => Destination::Store(id),
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            });
+        } else if let Some(package) = key.strip_prefix("app:") {
+            if play::parse_package(package).as_deref() != Some(package) || package.len() > 255
+                || matches!(package, "com.android.settings" | "com.kidslauncher.mdm")
+                || value.trim().is_empty() || value.len() > 512 || apps.len() >= 30
+            {
+                return (StatusCode::BAD_REQUEST, "Invalid app selection").into_response();
+            }
+            apps.push((package.to_owned(), value.trim().to_owned()));
+        }
+    }
+    if apps.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Select at least one app").into_response();
+    }
+    match save_catalog_selection(&state.db, &apps, target).await {
+        Ok(rows) => {
+            for (id, created) in rows {
+                if created { crate::handlers::tracked_apps::start_check(&state, id); }
+            }
+            match target {
+                Some(Destination::Managed(id)) => {
+                    let _ = state.command_notify.send(id);
+                    Redirect::to(&format!("/devices/{id}")).into_response()
+                }
+                Some(Destination::Store(id)) => Redirect::to(&format!("/store/devices/{id}/apps")).into_response(),
+                None => Redirect::to("/apps").into_response(),
+            }
+        }
+        Err(error) => {
+            tracing::error!(%error, "saving catalog selection");
+            (StatusCode::CONFLICT, "Selection could not be applied. Refresh and try again.").into_response()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Destination { Managed(i64), Store(i64) }
+
+async fn save_catalog_selection(
     db: &sqlx::SqlitePool,
+    apps: &[(String, String)],
+    device: Option<Destination>,
+) -> Result<Vec<(i64, bool)>, sqlx::Error> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut rows = Vec::new();
+    for (package, name) in apps {
+        let (id, created) = add_family_play_app(&mut tx, package, name).await?;
+        match device {
+            Some(Destination::Managed(device)) =>
+                crate::handlers::devices::save_app_selection(&mut tx, device, true, Some(id), package, false).await?,
+            Some(Destination::Store(device)) => {
+                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM store_devices WHERE id=? AND state!='revoked')")
+                    .bind(device).fetch_one(&mut *tx).await?;
+                if !exists { return Err(sqlx::Error::RowNotFound); }
+                sqlx::query("INSERT OR IGNORE INTO store_device_apps(device_id, tracked_app_id) VALUES (?,?)")
+                    .bind(device).bind(id).execute(&mut *tx).await?;
+            }
+            None => {}
+        }
+        rows.push((id, created));
+    }
+    if let Some(Destination::Managed(id)) = device {
+        let update = sqlx::query("UPDATE device_policy SET policy_state='active', policy_revision=policy_revision+1, updated_at=datetime('now') WHERE device_id=?")
+            .bind(id).execute(&mut *tx).await?;
+        if update.rows_affected() != 1 { return Err(sqlx::Error::RowNotFound); }
+    }
+    tx.commit().await?;
+    Ok(rows)
+}
+
+async fn add_family_play_app(
+    tx: &mut sqlx::SqliteConnection,
     package: &str,
     name: &str,
 ) -> Result<(i64, bool), sqlx::Error> {
     // Serialize with request approvals so a simultaneous phone-only approval cannot
     // create another track with the same identity and conflicting catalog visibility.
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     if let Some((id, family)) = sqlx::query_as::<_, (i64, bool)>(
         "SELECT id, family_catalog FROM tracked_apps WHERE package_name = ? ORDER BY id LIMIT 1",
     )
@@ -285,7 +397,6 @@ async fn add_family_play_app(
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
         return Ok((id, false));
     }
     let id = sqlx::query_scalar(
@@ -296,6 +407,31 @@ async fn add_family_play_app(
     .bind(package)
     .fetch_one(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok((id, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn browse_selection_is_atomic_and_scoped_to_the_chosen_destination() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Tablet')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO device_policy(device_id) VALUES(1)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO store_devices(id,name) VALUES(1,'TV')").execute(&db).await.unwrap();
+        let picks = [("com.test.one".into(), "One".into()), ("com.test.two".into(), "Two".into())];
+        assert!(save_catalog_selection(&db, &picks, Some(Destination::Store(99))).await.is_err());
+        let count = |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&db);
+        assert_eq!(count("SELECT count(*) FROM tracked_apps WHERE package_name LIKE 'com.test.%'").await.unwrap(), 0);
+        save_catalog_selection(&db, &picks, Some(Destination::Store(1))).await.unwrap();
+        assert_eq!(count("SELECT count(*) FROM store_device_apps").await.unwrap(), 2);
+        assert_eq!(count("SELECT count(*) FROM device_tracked_apps").await.unwrap(), 0);
+        save_catalog_selection(&db, &picks, Some(Destination::Managed(1))).await.unwrap();
+        let retried = save_catalog_selection(&db, &picks, Some(Destination::Managed(1))).await.unwrap();
+        assert!(retried.iter().all(|(_, created)| !created));
+        assert_eq!(count("SELECT count(*) FROM device_tracked_apps").await.unwrap(), 2);
+        assert_eq!(count("SELECT count(*) FROM tracked_apps WHERE self_selection_enabled").await.unwrap(), 0);
+    }
 }

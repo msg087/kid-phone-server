@@ -30,6 +30,9 @@ pub struct Device {
 
 #[derive(sqlx::FromRow, Clone, Default)]
 pub struct DevicePolicy {
+    pub speaker_max: i64,
+    pub wired_max: i64,
+    pub bluetooth_max: i64,
     pub device_id: i64,
     pub policy_state: String,
     pub allowlist_json: Option<String>,
@@ -107,6 +110,9 @@ pub struct GlobalSchedule {
 
 #[derive(sqlx::FromRow, Clone)]
 pub struct DeviceStatus {
+    pub media_volume: Option<i64>,
+    pub media_output: Option<String>,
+    pub volume_enforcement: Option<String>,
     pub dns_forwarding_status: Option<String>,
     pub id: i64,
     pub device_id: i64,
@@ -430,6 +436,9 @@ pub struct EnrollResponse {
 
 #[derive(Serialize)]
 pub struct PolicyResponse {
+    pub speaker_max: i64,
+    pub wired_max: i64,
+    pub bluetooth_max: i64,
     pub allowlist: Option<Vec<String>>,
     /// Additive v2 fields. Old launchers ignore them; they never receive an empty
     /// allowlist as a permissive fallback.
@@ -535,6 +544,9 @@ pub struct PendingCommand {
 
 #[derive(Deserialize)]
 pub struct StatusReportRequest {
+    pub media_volume: Option<i64>,
+    pub media_output: Option<String>,
+    pub volume_enforcement: Option<String>,
     pub dns_forwarding_status: Option<String>,
     pub lock_reason: String,
     pub kiosk_engaged: bool,

@@ -242,9 +242,42 @@ pub struct PlayApp {
 /// Search cards often omit version and download metadata. Fetch full details
 /// for the selected package before accepting a request, not for every card.
 pub struct SearchApp {
+    pub icon_url: Option<String>,
     pub package_name: String,
     pub title: String,
     pub developer: String,
+}
+
+// These are editorial starting points, not Play rankings or blanket installation approvals.
+// Resolve live listings for this account/region; never fabricate prices, ratings or availability.
+pub const STORE_TOPICS: &[(&str, &str, &str)] = &[
+    ("learning", "Learning", "educational apps science math"),
+    ("games", "Games & puzzles", "puzzle games logic"),
+    ("creative", "Art & music", "drawing animation music making"),
+    ("reading", "Reading", "books audiobooks reading library"),
+];
+
+pub async fn browse(state: &AppState, topic: &str) -> Result<Vec<SearchApp>, String> {
+    if !topic.is_empty() {
+        let (_, _, query) = STORE_TOPICS.iter().find(|(id, _, _)| *id == topic)
+            .ok_or("Unknown discovery collection")?;
+        return search(state, query).await;
+    }
+    const PICKS: &[&str] = &[
+        "org.pbskids.gamesapp", "org.khanacademy.android", "com.google.android.apps.seekh",
+        "org.geogebra.android.calculator.suite", "org.videolan.vlc", "org.stellarium.mobile",
+        "com.overdrive.mobile.android.libby", "org.krita", "com.adsk.sketchbook",
+        "org.kiwix.kiwixmobile", "com.google.android.apps.artsandculture", "org.lichess.mobileapp",
+    ];
+    static BROWSE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+    let slot = BROWSE_SLOTS.try_acquire().map_err(|_| "Store is busy. Try again shortly.")?;
+    let api = session(state).await?;
+    run_gpapi(move || async move {
+        let _slot = slot;
+        let reply = api.bulk_details(PICKS).await.map_err(|_| "Could not load featured apps.".to_owned())?;
+        let items = reply.ok_or("Google Play returned no listings.")?.entry.into_iter().filter_map(|entry| entry.item).collect();
+        Ok(search_cards(items).into_iter().filter(|app| PICKS.contains(&app.package_name.as_str())).collect())
+    }).await
 }
 
 pub async fn search(state: &AppState, query: &str) -> Result<Vec<SearchApp>, String> {
@@ -287,6 +320,8 @@ fn search_cards(mut items: Vec<googleplay_protobuf::Item>) -> Vec<SearchApp> {
             continue;
         }
         cards.push(SearchApp {
+            icon_url: item.image.iter().find(|i| i.image_type == Some(4))
+                .and_then(|i| i.image_url.clone()).filter(|url| url.starts_with("https://")),
             title: item
                 .title
                 .or_else(|| app.as_ref().and_then(|a| a.title.clone()))

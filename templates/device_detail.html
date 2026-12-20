@@ -58,6 +58,27 @@
         {% endif %}
     </div>
 
+    <section class="card" id="volume">
+        <h2>Media volume</h2>
+        {% if let Some(status) = latest_status %}
+        {% if let Some(percent) = status.media_volume %}
+        <p>{{ percent }}% · {{ status.media_output.as_deref().unwrap_or("unknown output") }} · {{ status.volume_enforcement.as_deref().unwrap_or("unknown enforcement") }} ({{ status.reported_at }} UTC)</p>
+        {% else %}<p>Volume not reported.</p>{% endif %}
+        {% else %}<p>Awaiting device report.</p>{% endif %}
+        <form method="post" action="/devices/{{ device.id }}/volume">
+            <label>Set media volume (%) <input type="number" min="0" max="100" name="percent" required></label>
+            <button>Set volume once</button>
+        </form>
+        <form method="post" action="/devices/{{ device.id }}/volume-limits">
+            {% for limit in volume_limits %}
+            <label>{{ limit.1 }} maximum: <output>{{ limit.2 }}</output>%
+                <input type="range" name="{{ limit.0 }}" min="0" max="100" value="{{ limit.2 }}">
+            </label>
+            {% endfor %}
+            <button>Save limits</button>
+        </form>
+        <script defer src="/static/media-volume.js"></script>
+    </section>
     <section class="card" id="compliance">
         <h2>Compliance report</h2>
         {% match compliance %}

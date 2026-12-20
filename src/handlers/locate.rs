@@ -102,12 +102,19 @@ pub async fn locations_json(
 /// rejected here until integration supplies fresh parent-auth proof.
 async fn queue_command(state: &AppState, device_id: i64, command: &str) -> Result<(), sqlx::Error> {
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if command.starts_with("volume:") {
+        sqlx::query("UPDATE device_commands SET state='superseded' WHERE device_id=? AND command LIKE 'volume:%' AND state IN ('pending','delivered')")
+            .bind(device_id).execute(&mut *tx).await?;
+    }
     if command == "ring" {
         sqlx::query("UPDATE device_commands SET state = 'superseded', outcome_detail = 'superseded by newer ring' WHERE device_id = ? AND command = 'ring' AND state IN ('pending', 'delivered', 'accepted')")
             .bind(device_id).execute(&mut *tx).await?;
     }
-    sqlx::query("INSERT INTO device_commands(device_id, command, command_uuid, enrollment_generation, expires_at, state) SELECT ?, ?, lower(hex(randomblob(16))), enrollment_generation, datetime('now', '+10 minutes'), 'pending' FROM devices WHERE id = ?")
+    let inserted = sqlx::query("INSERT INTO device_commands(device_id, command, command_uuid, enrollment_generation, expires_at, state) SELECT ?, ?, lower(hex(randomblob(16))), enrollment_generation, datetime('now', '+10 minutes'), 'pending' FROM devices WHERE id = ?")
         .bind(device_id).bind(command).bind(device_id).execute(&mut *tx).await?;
+    if inserted.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
     tx.commit().await?;
     let _ = state.command_notify.send(device_id);
     Ok(())
@@ -119,6 +126,9 @@ async fn queue_safe_command(
     command: &str,
 ) -> Result<(), axum::response::Response> {
     if let Err(error) = queue_command(state, device_id, command).await {
+        if matches!(error, sqlx::Error::RowNotFound) {
+            return Err(axum::http::StatusCode::NOT_FOUND.into_response());
+        }
         tracing::error!(device_id, command, "could not persist command: {error}");
         return Err((
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -127,6 +137,57 @@ async fn queue_safe_command(
             .into_response());
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+pub struct VolumeLevel {
+    percent: u8,
+}
+
+pub async fn set_volume(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(level): Form<VolumeLevel>,
+) -> axum::response::Response {
+    if level.percent > 100 {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Err(response) =
+        queue_safe_command(&state, id, &format!("volume:{}", level.percent)).await
+    {
+        return response;
+    }
+    Redirect::to(&format!("/devices/{id}#volume")).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct VolumeLimits {
+    speaker_max: u8,
+    wired_max: u8,
+    bluetooth_max: u8,
+}
+
+pub async fn volume_limits(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(limits): Form<VolumeLimits>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    if [limits.speaker_max, limits.wired_max, limits.bluetooth_max]
+        .into_iter()
+        .any(|v| v > 100)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match sqlx::query("UPDATE device_policy SET speaker_max=?,wired_max=?,bluetooth_max=?,policy_revision=policy_revision+1,updated_at=datetime('now') WHERE device_id=?")
+        .bind(limits.speaker_max).bind(limits.wired_max).bind(limits.bluetooth_max).bind(id).execute(&state.db).await {
+        Ok(r) if r.rows_affected() == 1 => {
+            let _ = state.command_notify.send(id);
+            Redirect::to(&format!("/devices/{id}#volume")).into_response()
+        }
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 pub async fn ring(
@@ -292,6 +353,70 @@ pub async fn run_location_pruning(state: AppState) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn volume_limits_and_commands_are_independent_and_per_device() {
+        use super::*;
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO devices(id,name,enrollment_generation) VALUES (1,'A','a'),(2,'B','b')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO device_policy(device_id) VALUES (1),(2)")
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = AppState {
+            db: db.clone(),
+            trusted_proxies: vec![],
+            canonical_origin: "https://example.test".into(),
+            shutdown: tokio::sync::watch::channel(false).0,
+            command_notify: tokio::sync::broadcast::channel(1).0,
+            dns_compiled: crate::dns_engine::empty_compiled_blocklist(),
+        };
+        for (max, expected) in [(101, 400), (70, 303)] {
+            let limits = VolumeLimits {
+                speaker_max: max,
+                wired_max: 20,
+                bluetooth_max: 0,
+            };
+            assert_eq!(
+                volume_limits(State(state.clone()), Path(1), Form(limits))
+                    .await
+                    .status()
+                    .as_u16(),
+                expected
+            );
+        }
+        let limits: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT speaker_max,wired_max,bluetooth_max FROM device_policy ORDER BY device_id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(limits, vec![(70, 20, 0), (100, 100, 100)]);
+        for (device, cmd) in [
+            (1, "volume:90"),
+            (2, "volume:50"),
+            (1, "lock"),
+            (1, "volume:30"),
+        ] {
+            queue_command(&state, device, cmd).await.unwrap();
+        }
+        let active: Vec<(String,String)> = sqlx::query_as("SELECT enrollment_generation,command FROM device_commands WHERE state='pending' ORDER BY id")
+            .fetch_all(&db).await.unwrap();
+        assert_eq!(
+            active,
+            vec![
+                ("b".into(), "volume:50".into()),
+                ("a".into(), "lock".into()),
+                ("a".into(), "volume:30".into())
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn wipe_needs_both_factors_and_a_single_live_enrollment_claim() {
         use super::*;

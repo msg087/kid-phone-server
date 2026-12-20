@@ -1,0 +1,169 @@
+name: Parent Android release
+on:
+  push:
+    tags: ['prd-v*']
+
+permissions: {}
+
+concurrency:
+  group: parent-android-prd-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_protected && github.repository == 'msg087/kid-phone-server'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build and test unsigned universal release
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          [[ "$GITHUB_REF_NAME" =~ ^prd-v[0-9]+(\.[0-9]+)+$ ]]
+          git merge-base --is-ancestor HEAD refs/remotes/origin/master
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+          cd android-parent
+          bash gradlew :app:lintRelease :app:assembleRelease
+      - name: Check configured package and tag version
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/aapt" dump badging android-parent/app/build/outputs/apk/release/app-release-unsigned.apk > "$RUNNER_TEMP/new-badging"
+          python3 - <<'PY'
+          import os, pathlib, re
+          text = (pathlib.Path(os.environ["RUNNER_TEMP"]) / "new-badging").read_text()
+          package, code, version = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", text, re.M).groups()
+          expected = "com.kidsmdm.parent"
+          if package != expected:
+              raise SystemExit(f"APK package {package} does not match required production package {expected}.")
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != "prd-v" + version:
+              raise SystemExit(f"Tag {tag} does not match APK versionName {version} (versionCode {code}); expected prd-v{version}.")
+          if int(code) <= 0:
+              raise SystemExit(f"Invalid APK versionCode: {code}")
+          PY
+      - name: Require a higher versionCode than the prior production APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          releases="$RUNNER_TEMP/prd-releases.json"
+          selection="$RUNNER_TEMP/prior-selection"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$releases"
+          python3 - "$releases" "$GITHUB_REF_NAME" > "$selection" <<'PY'
+          import json, re, sys
+          data = json.load(open(sys.argv[1]))
+          tag_now = sys.argv[2]
+          releases = [release for page in data for release in (page if isinstance(page, list) else [page])]
+          candidates = []
+          for release in releases:
+              tag = release.get("tag_name", "")
+              if release.get("draft") or release.get("prerelease") or tag == tag_now:
+                  continue
+              match = re.fullmatch(r"prd-v(\d+(?:\.\d+)+)", tag)
+              if match:
+                  candidates.append((tuple(map(int, match.group(1).split("."))), release))
+          if not candidates:
+              raise SystemExit(0)
+          release = max(candidates, key=lambda candidate: candidate[0])[1]
+          assets = [asset for asset in release.get("assets", []) if asset.get("name") == "app-prd.apk"]
+          if len(assets) != 1:
+              raise SystemExit(f"Prior production release {release['tag_name']} must contain exactly one app-prd.apk asset")
+          print(release["tag_name"])
+          print(assets[0]["id"])
+          PY
+          mapfile -t prior < "$selection"
+          if [[ "${#prior[@]}" -eq 0 ]]; then
+            echo "No prior published prd-v* release: allowing the initial production release."
+            exit 0
+          fi
+          test "${#prior[@]}" -eq 2
+          prior_apk="$RUNNER_TEMP/${prior[0]}.apk"
+          gh api "repos/$GITHUB_REPOSITORY/releases/assets/${prior[1]}" \
+            -H "Accept: application/octet-stream" > "$prior_apk"
+          test -s "$prior_apk"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --verbose --print-certs "$prior_apk" > "$RUNNER_TEMP/prior-signer"
+          digest=$(sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' "$RUNNER_TEMP/prior-signer")
+          test "$digest" = 7212a57fc358f304fe775f3b227737355afb3f8a08969685e9fb571e6cbb5d8e
+          "$tools/aapt" dump badging "$prior_apk" > "$RUNNER_TEMP/prior-badging"
+          python3 - <<'PY'
+          import os, pathlib, re
+          def package_and_code(path):
+              text = pathlib.Path(path).read_text()
+              match = re.search(r"^package: name='([^']+)' versionCode='(\d+)'", text, re.M)
+              if not match:
+                  raise SystemExit(f"Could not read package/versionCode from {path}")
+              return match.group(1), int(match.group(2))
+          old_package, old_code = package_and_code(pathlib.Path(os.environ["RUNNER_TEMP"]) / "prior-badging")
+          new_package, new_code = package_and_code(pathlib.Path(os.environ["RUNNER_TEMP"]) / "new-badging")
+          expected = "com.kidsmdm.parent"
+          if old_package != expected or new_package != expected:
+              raise SystemExit("Prior and new APKs must both use the required production package.")
+          if new_code <= old_code:
+              raise SystemExit(f"versionCode must increase: prior production APK is {old_code}, new APK is {new_code}.")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-prd
+          path: android-parent/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-prd
+      - name: Install signing tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0"
+      - name: Sign with production key and verify pinned certificate
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE }}
+          STORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          store=$(mktemp)
+          trap 'rm -f "$store"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$store"
+          unset KEYSTORE_B64
+          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$signer" sign --ks "$store" --ks-key-alias family-release --ks-pass env:STORE_PASSWORD \
+            --key-pass env:STORE_PASSWORD --out app-prd.apk app-release-unsigned.apk
+          unset STORE_PASSWORD
+          "$signer" verify --verbose --print-certs app-prd.apk > "$RUNNER_TEMP/signer"
+          digest=$(sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' "$RUNNER_TEMP/signer")
+          test "$digest" = 7212a57fc358f304fe775f3b227737355afb3f8a08969685e9fb571e6cbb5d8e
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-prd
+          path: app-prd.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-prd
+      - name: Publish immutable universal APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" app-prd.apk --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes --latest=false

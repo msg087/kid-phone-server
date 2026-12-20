@@ -75,7 +75,8 @@ pub async fn search(
 
     match query.source.as_str() {
         "catalog" => catalog_search(&state, device.id, q).await,
-        "play" => play_search(&state, device.id, q).await,
+        "play" => play_search(&state, device.id, q, q.is_empty()).await,
+        "collection" => play_search(&state, device.id, q, true).await,
         "requests" => {
             // A decision is history, not permission to install or proof of delivery.
             // Device identity comes only from the bearer token.
@@ -165,11 +166,9 @@ async fn catalog_search(state: &AppState, device_id: i64, q: &str) -> Response {
     .into_response()
 }
 
-async fn play_search(state: &AppState, device_id: i64, q: &str) -> Response {
-    if q.is_empty() {
-        return Json(Vec::<DiscoverApp>::new()).into_response();
-    }
-    let apps = match crate::play::search(state, q).await {
+async fn play_search(state: &AppState, device_id: i64, q: &str, browse: bool) -> Response {
+    let listings = if browse { crate::play::browse(state, q).await } else { crate::play::search(state, q).await };
+    let apps = match listings {
         Ok(apps) => apps,
         Err(error) => {
             tracing::info!("Discover Play search for device {device_id} failed: {error}");

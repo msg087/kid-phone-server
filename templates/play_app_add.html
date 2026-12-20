@@ -6,18 +6,53 @@
 <body>
 {% include "partials/app_header.html" %}
 <main class="container container-narrow">
-    <h1>Add from Google Play</h1>
+    <p class="catalog-kicker">Family app store</p>
+    <h1>Find apps</h1>
     {% if !signed_in %}
     <div class="card">
         <p>The server isn't signed in to Google Play yet.</p>
         <a href="/settings/google-play" class="button-small">Set up Google Play</a>
     </div>
     {% else %}
-    <p class="subtitle">Open the app on <a href="https://play.google.com/store/apps" target="_blank" rel="noopener">play.google.com</a>, copy the address from your browser, and paste it here - or type the app's package name.</p>
+    <nav class="catalog-topics" aria-label="Browse collections">
+        <a href="/apps">My catalog</a>
+        <a href="/apps/play/new">Featured</a>
+        {% for topic in topics %}<a href="/apps/play/new?collection={{ topic.0 }}">{{ topic.1 }}</a>{% endfor %}
+    </nav>
+    <p class="subtitle">Browse a collection or search Google Play. Select apps below to add them together.</p>
     <form method="get" action="/apps/play/new" class="inline-controls">
-        <input type="text" name="q" value="{{ query }}" placeholder="https://play.google.com/store/apps/details?id=..." aria-label="Google Play link or package name" style="flex:1; min-width:14em;" required autofocus>
-        <button type="submit" class="button-small" data-busy="Looking up…">Look up</button>
+        <input type="search" name="q" value="{{ query }}" placeholder="Search games, music, learning…" aria-label="Search Google Play" style="flex:1; min-width:12em;" required>
+        <button type="submit" class="button-small">Search</button>
     </form>
+    <p id="browse-status" role="status" aria-live="polite"></p>
+    {% if !results.is_empty() %}
+    <form method="post" action="/apps/play/selection">
+        <h2>{{ heading }}</h2>
+        <div class="catalog-results">
+        {% for app in results %}
+        <label class="catalog-choice">
+            {% if let Some(icon) = app.icon_url %}
+            <img src="{{ icon }}" alt="" width="52" height="52" loading="lazy" referrerpolicy="no-referrer">
+            {% else %}<span class="catalog-emblem" aria-hidden="true">◆</span>{% endif %}
+            <span><strong>{{ app.title }}</strong><small>{{ app.developer }}</small><small>{{ app.package_name }}</small></span>
+            <input type="checkbox" name="app:{{ app.package_name }}" value="{{ app.title }}" aria-label="Select {{ app.title }}">
+        </label>
+        {% endfor %}
+        </div>
+        <div class="catalog-apply">
+            <div id="selected-apps"></div>
+            <label>Destination
+                <select name="device">
+                    <option value="">Family catalog only</option>
+                    {% for device in devices %}<option value="managed:{{ device.0 }}">Managed device: {{ device.1 }}</option>{% endfor %}
+                    {% for device in store_devices %}<option value="store:{{ device.0 }}">Store library: {{ device.1 }}</option>{% endfor %}
+                </select>
+            </label>
+            <button type="submit" data-busy="Applying…">Apply selected apps</button>
+            <p class="hint">Managed devices install after verification. Store libraries offer downloads for the user to confirm; split-only apps currently require a managed device.</p>
+        </div>
+    </form>
+    {% endif %}
 
     {% if !error.is_empty() %}
     <div class="error" style="margin-top:16px;">{{ error }}</div>
@@ -60,5 +95,6 @@
     {% endif %}
     {% endif %}
 </main>
+<script src="/static/catalog-selection.js" defer></script>
 </body>
 </html>

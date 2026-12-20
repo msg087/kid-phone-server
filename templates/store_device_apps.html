@@ -6,7 +6,8 @@
 <main class="container">
     <div class="page-header"><h1>Store apps: {{ device_name }}</h1></div>
     <div class="card">
-        <p class="subtitle">Only selected apps appear in this device's store catalog. Managed-device assignments are unaffected.</p>
+        <p class="subtitle">Selected apps appear once a verified release is available. Managed-device assignments are unaffected.</p>
+        <p><a href="/apps/play/new">Browse apps to add</a></p>
         <form method="post" action="/store/devices/{{ device_id }}/apps">
             {% for app in apps %}
             <label class="app-row"><input type="checkbox" name="app_id" value="{{ app.id }}"{% if app.assigned %} checked{% endif %}> {{ app.name }}</label>

@@ -31,6 +31,22 @@
     box-sizing: border-box;
 }
 
+.catalog-kicker { color: var(--color-primary); font-weight: 700; margin-bottom: 0; }
+.catalog-topics { display: flex; flex-wrap: wrap; gap: .5rem; }
+.catalog-topics a { padding: .45rem .85rem; border-radius: 2rem; border: 1px solid var(--color-border); background: var(--color-surface); font-weight: 600; text-decoration: none; }
+.catalog-results { display: grid; gap: .65rem; }
+.catalog-choice {
+    display: grid; grid-template-columns: 52px minmax(0,1fr) auto; align-items: center;
+    gap: .9rem; padding: .9rem; margin: 0; cursor: pointer; background: var(--color-surface);
+    border: 1px solid var(--color-border); border-radius: 16px;
+}
+.catalog-choice:has(input:checked) { outline: 2px solid var(--color-primary); }
+.catalog-choice img, .catalog-emblem { border-radius: 12px; }
+.catalog-emblem { padding: .8rem; text-align: center; background: var(--color-bg); color: var(--color-primary); }
+.catalog-choice small { display: block; font-weight: 400; color: var(--color-text-muted); overflow-wrap: anywhere; }
+.catalog-choice input { width: 20px; height: 20px; accent-color: var(--color-primary); }
+.catalog-apply { background: var(--color-surface); border-radius: 16px; padding: 1rem; margin-top: 1rem; }
+
 body {
     margin: 0;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;

@@ -213,6 +213,7 @@ pub async fn policy(
         tx.commit().await?;
         let vpn_bypass_packages = policy.vpn_bypass_packages();
         Ok(PolicyResponse {
+            speaker_max: policy.speaker_max, wired_max: policy.wired_max, bluetooth_max: policy.bluetooth_max,
             allowlist, policy_state, app_access_mode, policy_revision, policy_epoch,
             weekday_start_minutes, weekday_end_minutes, weekend_start_minutes, weekend_end_minutes,
             bedtime_start_minutes, bedtime_end_minutes, kiosk_desired: policy.kiosk_desired,
@@ -533,8 +534,8 @@ pub async fn status(
     let status_write = sqlx::query(
         "INSERT INTO device_status \
          (device_id, lock_reason, kiosk_engaged, installed_apps_json, app_version, app_version_code, \
-          offline_override_used, usage_access_granted, dns_forwarding_status) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          offline_override_used, usage_access_granted, dns_forwarding_status, media_volume, media_output, volume_enforcement) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(device.id)
     .bind(&report.lock_reason)
@@ -547,6 +548,9 @@ pub async fn status(
     .bind(report.dns_forwarding_status.as_deref().filter(|value| {
         matches!(*value, "forwarded" | "forward_failed" | "not_observed" | "no_tunnel")
     }))
+    .bind(report.media_volume.filter(|v| (0..=100).contains(v)))
+    .bind(report.media_output.as_deref().filter(|s| matches!(*s, "speaker" | "wired/USB" | "Bluetooth" | "multiple" | "unknown")))
+    .bind(report.volume_enforcement.as_deref().filter(|s| matches!(*s, "unrestricted" | "within limit" | "above limit" | "fixed volume" | "unavailable")))
     .execute(&state.db)
     .await;
     if let Err(error) = status_write {

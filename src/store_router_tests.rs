@@ -89,6 +89,7 @@ fn router(state: AppState) -> Router {
         .route("/api/store/setup", post(handlers::store::setup_info))
         .route("/api/store/register", post(handlers::store::register));
     let admin = Router::new()
+        .route("/api/parent/dashboard", get(handlers::devices::parent_dashboard))
         .route("/store/devices", post(handlers::store::create))
         .route(
             "/store/bootstrap-release",
@@ -201,6 +202,40 @@ async fn login(app: Router, db: &SqlitePool) -> String {
     assert_eq!(second.status(), StatusCode::SEE_OTHER);
     assert_eq!(second.headers()[header::LOCATION], "/");
     cookie(&second)
+}
+
+#[tokio::test]
+async fn parent_dashboard_requires_admin_and_returns_only_summary_data() {
+    let fixture = Fixture::new().await;
+    let app = router(fixture.state.clone());
+    let path = "/api/parent/dashboard";
+    let anonymous = send(app.clone(), request("GET", path, Body::empty())).await;
+    assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
+    assert_eq!(anonymous.headers()[header::LOCATION], "/login");
+
+    sqlx::query("INSERT INTO devices(id, name, enrolled_at, enrollment_code)
+                 VALUES (1, 'Test tablet', datetime('now'), 'private-code')")
+        .execute(&fixture.db).await.unwrap();
+    sqlx::query("INSERT INTO device_status(device_id, app_version, reported_at)
+                 VALUES (1, 'old', '2026-01-01'), (1, 'new', '2026-01-02')")
+        .execute(&fixture.db).await.unwrap();
+    sqlx::query("INSERT INTO app_requests(device_id,package_name,title,developer,status)
+                 VALUES (1,'one','One','','pending'),(1,'two','Two','','denied')")
+        .execute(&fixture.db).await.unwrap();
+    let session = login(app.clone(), &fixture.db).await;
+    let mut req = request("GET", path, Body::empty());
+    req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
+    let response = send(app, req).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let summary: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(summary, serde_json::json!({
+        "pending_requests": 1,
+        "devices": [{"id": 1, "name": "Test tablet", "enrolled": true,
+                     "launcher_version": "new", "last_seen_at": null}]
+    }));
+    fixture.close().await;
 }
 
 async fn release(fixture: &Fixture, name: &str, version: i64) -> releases::ReleaseManifest {

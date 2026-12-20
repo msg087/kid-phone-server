@@ -255,7 +255,7 @@ pub async fn apps(State(state): State<AppState>, Path(id): Path<i64>) -> Respons
     };
     let apps: Vec<(i64, String, bool)> = sqlx::query_as(
         "SELECT a.id, a.name, EXISTS(SELECT 1 FROM store_device_apps x WHERE x.device_id = ? AND x.tracked_app_id = a.id) \
-         FROM tracked_apps a WHERE a.enabled = 1 AND a.latest_release_id IS NOT NULL ORDER BY a.name",
+         FROM tracked_apps a WHERE a.enabled = 1 ORDER BY a.name",
     ).bind(device_id).fetch_all(&state.db).await.unwrap_or_default();
     Html(
         StoreDeviceAppsTemplate {
@@ -288,7 +288,7 @@ pub async fn save_apps(
         for app_id in selected {
             sqlx::query(
                 "INSERT INTO store_device_apps(device_id, tracked_app_id) \
-                 SELECT ?, id FROM tracked_apps WHERE id = ? AND enabled = 1 AND latest_release_id IS NOT NULL",
+                 SELECT ?, id FROM tracked_apps WHERE id = ? AND enabled = 1",
             ).bind(id).bind(app_id).execute(&mut *tx).await?;
         }
         tx.commit().await

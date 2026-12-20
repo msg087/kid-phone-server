@@ -24,6 +24,55 @@ struct DeviceListRow {
     status_text: String,
 }
 
+#[derive(sqlx::FromRow, serde::Serialize)]
+struct ParentDeviceSummary {
+    id: i64,
+    name: String,
+    enrolled: bool,
+    last_seen_at: Option<String>,
+    launcher_version: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct ParentDashboard {
+    devices: Vec<ParentDeviceSummary>,
+    pending_requests: i64,
+}
+
+async fn load_parent_dashboard(db: &sqlx::SqlitePool) -> Result<ParentDashboard, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let devices = sqlx::query_as::<_, ParentDeviceSummary>(
+        "SELECT d.id, d.name, d.enrolled_at IS NOT NULL AS enrolled, d.last_seen_at,
+                (SELECT app_version FROM device_status WHERE device_id=d.id
+                 ORDER BY reported_at DESC, id DESC LIMIT 1) AS launcher_version
+         FROM devices d ORDER BY d.name COLLATE NOCASE, d.id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let pending_requests = sqlx::query_scalar("SELECT COUNT(*) FROM app_requests WHERE status='pending'")
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ParentDashboard { devices, pending_requests })
+}
+
+/// Same authenticated admin session as the PWA. Never serialize the enrollment record to clients.
+pub async fn parent_dashboard(
+    State(state): State<AppState>,
+    Extension(_admin): Extension<CurrentAdmin>,
+) -> impl IntoResponse {
+    match load_parent_dashboard(&state.db).await {
+        Ok(summary) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(summary),
+        ).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "loading parent dashboard");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "devices_list.html")]
 struct DevicesListTemplate {
@@ -230,6 +279,7 @@ impl ComplianceReport {
 #[derive(Template)]
 #[template(path = "device_detail.html")]
 struct DeviceDetailTemplate {
+    volume_limits: [(String, String, i64); 3],
     title: String,
     device: Device,
     apps: Vec<UnifiedAppRow>,
@@ -405,6 +455,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             .ok()
             .flatten()
             .unwrap_or(DevicePolicy {
+                speaker_max: 100, wired_max: 100, bluetooth_max: 100,
                 device_id: id,
                 policy_state: "setup_required".into(),
                 // See the matching comment in device_api::policy - bool::default() is false,
@@ -732,6 +783,11 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
 
     Html(
         DeviceDetailTemplate {
+            volume_limits: [
+                ("speaker_max".into(), "Built-in speakers".into(), policy.speaker_max),
+                ("wired_max".into(), "Wired / USB headphones".into(), policy.wired_max),
+                ("bluetooth_max".into(), "Bluetooth audio".into(), policy.bluetooth_max),
+            ],
             title: device.name.clone(),
             pin_configured: policy.override_pin_hash.is_some(),
             offline_override_used,
@@ -932,7 +988,7 @@ pub async fn apply_apps(
     }
 }
 
-async fn save_app_selection(
+pub(super) async fn save_app_selection(
     tx: &mut sqlx::SqliteConnection,
     id: i64,
     checked: bool,
