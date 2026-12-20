@@ -64,12 +64,10 @@ class ConsoleActivity : Activity() {
         // This only establishes the system-default loading surface. The parent
         // console's local manual appearance setting remains entirely web-owned.
         val darkSystem = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = if (darkSystem) Color.rgb(22, 21, 34) else Color.rgb(247, 247, 252)
-        window.insetsController?.setSystemBarsAppearance(
-            if (darkSystem) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-        )
+        runCatching {
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = if (darkSystem) Color.rgb(22, 21, 34) else Color.rgb(247, 247, 252)
+        }.onFailure { android.util.Log.w("ParentAppearance","System bar colors unavailable",it) }
         val home = "https://${BuildConfig.PARENT_HOST}/devices"
         val signingInForShare = intent.getBooleanExtra("share_sign_in", false)
         val item = intent.getLongExtra("inbox_id",0)
@@ -78,7 +76,7 @@ class ConsoleActivity : Activity() {
         InboxNotifications.prepare(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         web = WebView(this).apply {
-            setBackgroundColor(if (darkSystem) Color.rgb(22, 21, 34) else Color.rgb(247, 247, 252))
+            runCatching { setBackgroundColor(if (darkSystem) Color.rgb(22, 21, 34) else Color.rgb(247, 247, 252)) }
             settings.userAgentString = "${settings.userAgentString} KidsMDMParentAndroid"
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -152,11 +150,21 @@ class ConsoleActivity : Activity() {
             }
         }
         web.setOnApplyWindowInsetsListener { view, insets ->
-            val edges = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
-            view.setPadding(edges.left, edges.top, edges.right, edges.bottom)
+            runCatching {
+                val edges = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                view.setPadding(edges.left, edges.top, edges.right, edges.bottom)
+            }.onFailure { android.util.Log.w("ParentAppearance","Window insets unavailable",it) }
             insets
         }
         setContentView(web)
+        web.post {
+            runCatching {
+                if(!isDestroyed) window.insetsController?.setSystemBarsAppearance(
+                    if (darkSystem) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                )
+            }.onFailure { android.util.Log.w("ParentAppearance","System bar appearance unavailable",it) }
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::navigateBack

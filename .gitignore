@@ -7,3 +7,4 @@ run_stderr.log
 gs-graphify-out
 
 .gographify-cache
+/.opencode/node_modules/

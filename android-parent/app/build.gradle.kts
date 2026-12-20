@@ -10,8 +10,8 @@ android {
         applicationId = "com.kidsmdm.parent"
         minSdk = 30
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.1.4"
+        versionCode = 6
+        versionName = "0.1.5"
         val host = providers.gradleProperty("parentHost").getOrElse("kids-mdm.gannettsolutions.io")
         require(host.matches(Regex("[a-z0-9]+(?:[.-][a-z0-9]+)*"))) { "parentHost must be a DNS hostname" }
         buildConfigField("String", "PARENT_HOST", "\"$host\"")

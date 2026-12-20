@@ -1496,6 +1496,19 @@ pub async fn delete_device(
 mod compliance_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn approval_only_policy_requires_containment_in_forward_migration() {
+        let db=sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Existing')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO device_policy(device_id,policy_state,app_access_mode,allowlist_json,kiosk_desired,network_default_minutes) VALUES(1,'active','allowlist','[\"school.app\"]',0,10)")
+            .execute(&db).await.unwrap();
+        sqlx::query(include_str!("../../migrations/0055_require_approved_app_containment.sql")).execute(&db).await.unwrap();
+        let row:(bool,String,i64)=sqlx::query_as("SELECT kiosk_desired,allowlist_json,network_default_minutes FROM device_policy WHERE device_id=1")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(row,(true,"[\"school.app\"]".into(),10));
+    }
+
     #[test]
     fn legacy_inventory_does_not_claim_observed_enforcement() {
         let app:InstalledApp=serde_json::from_str(r#"{"package_name":"school.app","label":"School"}"#).unwrap();
