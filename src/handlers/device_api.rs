@@ -769,6 +769,14 @@ async fn store_compliance(
     if result.is_err() {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
+    let mut google=serde_json::Map::new();
+    if let Some(value)=report.google_play_compatibility { google.insert("google_play_compatibility".into(),value.into()); }
+    if let Some(value)=report.google_play_containment { google.insert("google_play_containment".into(),value.into()); }
+    if !google.is_empty() {
+        sqlx::query("UPDATE device_capabilities SET capabilities_json=json_patch(COALESCE(capabilities_json,'{}'),?) WHERE device_id=?")
+            .bind(serde_json::Value::Object(google).to_string()).bind(device_id).execute(&state.db).await
+            .map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
     let result = sqlx::query("INSERT INTO device_compliance(device_id,last_applied_policy_revision,control_failures_json,reported_at) VALUES(?,?,?,datetime('now')) ON CONFLICT(device_id) DO UPDATE SET last_applied_policy_revision=excluded.last_applied_policy_revision,control_failures_json=excluded.control_failures_json,reported_at=excluded.reported_at")
         .bind(device_id).bind(report.last_applied_policy_revision).bind(failures).execute(&state.db).await;
     result

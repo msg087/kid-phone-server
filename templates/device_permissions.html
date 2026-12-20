@@ -98,10 +98,11 @@
                 <div>
                     <strong>{{ permission.name }}</strong>
                     <p class="subtitle">{{ permission.description }}</p>
-                    <p class="permission-effective">Effective: <strong>{{ permission.effective_label }}</strong> · {{ permission.effective_source }}</p>
+                    <p class="permission-effective">Requested (resolved): <strong>{{ permission.effective_label }}</strong> · {{ permission.effective_source }}</p>
                     <details><summary>Technical details</summary><code>{{ permission.id }}</code>{% if let Some(observation) = permission.observation %}<p>{{ observation.detail }}</p>{% endif %}</details>
                     {% if let Some(observation) = permission.observation %}
-                    <p class="subtitle">Last phone observation ({{ observation.reported_at }}): {{ observation.outcome }} for {{ observation.state_label }}.</p>
+                    <p class="subtitle">Actual access: {{ observation.actual_access() }}.</p>
+                    <p class="subtitle">Last enforcement report ({{ observation.reported_at }}): {{ observation.outcome }} · requested {{ observation.state_label }}.</p>
                     {% if permission.waiting_confirmation %}<p class="subtitle">Waiting for confirmation of the current setting.</p>{% endif %}
                     {% else if !permission.requests_only %}
                     <p class="subtitle">Waiting for confirmation from this phone.</p>

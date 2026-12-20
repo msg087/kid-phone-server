@@ -399,6 +399,16 @@ pub struct DeviceCommand {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct InstalledApp {
     #[serde(default)]
+    pub installer_package: Option<String>,
+    #[serde(default)]
+    pub version_name: Option<String>,
+    #[serde(default)]
+    pub version_code: Option<i64>,
+    #[serde(default)]
+    pub observed_enabled: Option<bool>,
+    #[serde(default)]
+    pub access_restriction: Option<String>,
+    #[serde(default)]
     pub access_class: Option<String>,
     #[serde(default)]
     pub observed_hidden: Option<bool>,
@@ -555,6 +565,10 @@ pub struct PendingCommand {
 
 #[derive(Deserialize)]
 pub struct StatusReportRequest {
+    #[serde(default)]
+    pub google_play_compatibility: Option<bool>,
+    #[serde(default)]
+    pub google_play_containment: Option<bool>,
     pub network_usage: Option<crate::handlers::network::Usage>,
     pub media_volume: Option<i64>,
     pub media_output: Option<String>,

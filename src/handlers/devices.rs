@@ -413,6 +413,8 @@ struct DeviceDetailTemplate {
     offline_override_used: bool,
     vpn_filter_enabled: bool,
     google_play_compatibility: bool,
+    google_play_reported: String,
+    google_storefront_reported: String,
     latest_status: Option<DeviceStatus>,
     compliance: Result<Option<ComplianceReport>, ()>,
     /// The parent's "Lock now"/"Unlock now" currently in effect (`"lock"`/`"unlock"`), None when
@@ -912,15 +914,56 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     let app_groups_note = app_groups::usage_note(&groups, latest_status.as_ref());
     let app_groups = app_groups::summaries(&groups, now_ms, &today);
 
+    let google_report = sqlx::query_scalar::<_,Option<String>>("SELECT capabilities_json FROM device_capabilities WHERE device_id=?")
+        .bind(id).fetch_optional(&state.db).await.ok().flatten().flatten()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
+    let mut google_play_reported:String=match google_report.as_ref().and_then(|v|v["google_play_compatibility"].as_bool()) {
+        Some(true)=>"Enabled (device-reported)".into(), Some(false)=>"Disabled (device-reported)".into(),
+        None=>"Not reported by device".into(),
+    };
+    let play=installed.iter().find(|app|app.package_name=="com.android.vending");
+    if let Some(app)=play {
+        google_play_reported.push_str(&format!("; client installed={} enabled={} hidden={} suspended={}",
+            app.installed,
+            app.observed_enabled.map(|v|v.to_string()).unwrap_or("unknown".into()),
+            app.observed_hidden.map(|v|v.to_string()).unwrap_or("unknown".into()),
+            app.observed_suspended.map(|v|v.to_string()).unwrap_or("unknown".into())));
+        let ready = app.installed && app.observed_enabled==Some(true) &&
+            app.observed_hidden==Some(false) && app.observed_suspended==Some(false) &&
+            google_report.as_ref().and_then(|v|v["google_play_containment"].as_bool())==Some(true) &&
+            google_report.as_ref().and_then(|v|v["google_play_compatibility"].as_bool())==Some(true);
+        google_play_reported.push_str(if ready {
+            "; background client available under verified containment (delivery/licensing not proven)"
+        } else { "; background compatibility availability not verified" });
+    }
+    let google_storefront_reported=if play.is_some_and(|a| a.observed_hidden==Some(true) || a.observed_suspended==Some(true)) {
+        "Blocked by reported hiding/suspension".into()
+    } else if google_report.as_ref().and_then(|v|v["google_play_containment"].as_bool())==Some(true) {
+        "Blocked by device-verified lock-task containment, including indirect activity starts".into()
+    } else { "Unverified — do not assume storefront access is blocked".into() };
     let protected_apps: HashSet<String> = installed.iter()
         .filter(|app| app.access_class.as_deref() == Some("protected_service"))
         .map(|app| app.package_name.clone()).collect();
     let network_labels = super::network::policy_labels(&state,id).await;
     let app_evidence: HashMap<String,String> = apps.iter().map(|row| {
         let evidence = installed.iter().find(|app| app.package_name == row.package_name)
-            .map(|app| format!("Reported hidden: {} · suspended: {}",
+            .map(|app| format!("{}Reported hidden: {} · suspended: {} · installer: {} · version: {} ({}) · restriction: {}",
+                if row.checked && app.observed_hidden == Some(true) {
+                    "Enforcement mismatch: requested approved but reported hidden. Check applied policy revision and parent-maintenance state. "
+                } else if row.checked && app.access_restriction.is_some() {
+                    "Installed; temporarily restricted by reported schedule or app group. "
+                } else if row.checked && app.observed_suspended == Some(true) {
+                    "Requested approved but reported suspended: check app-group restrictions and package-access compliance failures. "
+                } else if row.checked && app.installed && app.observed_hidden==Some(false) &&
+                    app.observed_suspended==Some(false) && app.observed_enabled==Some(true) {
+                    "Installed; reported accessible under app policy. "
+                } else { "" },
                 app.observed_hidden.map(|v| if v {"yes"} else {"no"}).unwrap_or("unknown"),
-                app.observed_suspended.map(|v| if v {"yes"} else {"no"}).unwrap_or("unknown")))
+                app.observed_suspended.map(|v| if v {"yes"} else {"no"}).unwrap_or("unknown"),
+                app.installer_package.as_deref().unwrap_or("unknown"),
+                app.version_name.as_deref().unwrap_or("unknown"),
+                app.version_code.map(|v|v.to_string()).unwrap_or("unknown".into()),
+                app.access_restriction.as_deref().unwrap_or("none reported")))
             .unwrap_or_else(|| "No observed application-state report".into());
         let network = network_labels.as_ref().map(|(default, global, local)| {
             let (minutes, source) = local.get(&row.package_name).map(|m| (*m,"device override"))
@@ -945,6 +988,8 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             offline_override_used,
             vpn_filter_enabled: policy.vpn_filter_enabled,
             google_play_compatibility: policy.google_play_compatibility,
+            google_play_reported,
+            google_storefront_reported,
             device,
             apps,
             latest_status,
@@ -1284,6 +1329,21 @@ pub(crate) async fn add_to_allowlist(state: &AppState, device_id: i64, package_n
 /// needed the allowlist-reconciliation dance now gone from here entirely (see git history if that
 /// logic is ever needed for reference). `Form<HashMap<...>>` is safe to use directly again now
 /// that nothing here is a repeated-name checkbox group.
+pub async fn update_google_play(
+    State(state):State<AppState>, Path(id):Path<i64>,
+    Form(fields):Form<std::collections::HashMap<String,String>>,
+) -> impl IntoResponse {
+    match sqlx::query("UPDATE device_policy SET google_play_compatibility=?,policy_revision=policy_revision+1,updated_at=CURRENT_TIMESTAMP WHERE device_id=?")
+        .bind(fields.contains_key("google_play_compatibility")).bind(id).execute(&state.db).await {
+        Ok(done) if done.rows_affected()==1 => {
+            let _=state.command_notify.send(id);
+            Redirect::to(&format!("/devices/{id}#google-play")).into_response()
+        },
+        Ok(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
+        Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 pub async fn update_policy(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -1363,7 +1423,7 @@ pub async fn update_policy(
     sqlx::query(
         "UPDATE device_policy SET kiosk_desired = 1, \
          lock_task_features = ?, override_pin_hash = ?, override_pin_salt = ?, \
-          quick_controls_mask = ?, vpn_filter_enabled = ?, google_play_compatibility = ?, \
+          quick_controls_mask = ?, vpn_filter_enabled = ?, \
          policy_revision = policy_revision + 1, updated_at = datetime('now') WHERE device_id = ?",
     )
     .bind(lock_task_features)
@@ -1371,7 +1431,6 @@ pub async fn update_policy(
     .bind(&override_pin_salt)
     .bind(0_i64)
     .bind(vpn_filter_enabled)
-    .bind(fields.contains_key("google_play_compatibility"))
     .bind(id)
     .execute(&state.db)
     .await
@@ -1497,6 +1556,21 @@ mod compliance_tests {
     use super::*;
 
     #[tokio::test]
+    async fn google_play_control_does_not_change_filtering_or_approval() {
+        let db=sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Test')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO device_policy(device_id,vpn_filter_enabled,allowlist_json) VALUES(1,0,'[\"school.app\"]')").execute(&db).await.unwrap();
+        let state=AppState { db:db.clone(),trusted_proxies:vec![],canonical_origin:"https://example.test".into(),
+            shutdown:tokio::sync::watch::channel(false).0,command_notify:tokio::sync::broadcast::channel(1).0,
+            dns_compiled:crate::dns_engine::empty_compiled_blocklist() };
+        let response=update_google_play(State(state),Path(1),Form(HashMap::from([("google_play_compatibility".into(),"on".into())]))).await.into_response();
+        assert!(response.status().is_redirection());
+        let row:(bool,bool,String)=sqlx::query_as("SELECT google_play_compatibility,vpn_filter_enabled,allowlist_json FROM device_policy WHERE device_id=1").fetch_one(&db).await.unwrap();
+        assert_eq!(row,(true,false,"[\"school.app\"]".into()));
+    }
+
+    #[tokio::test]
     async fn approval_only_policy_requires_containment_in_forward_migration() {
         let db=sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&db).await.unwrap();
@@ -1510,11 +1584,23 @@ mod compliance_tests {
     }
 
     #[test]
+    fn play_inventory_preserves_provenance_version_and_group_restriction() {
+        let app:InstalledApp=serde_json::from_str(r#"{"package_name":"com.lego.supermario","label":"LEGO","installer_package":"com.android.vending","version_name":"1.2","version_code":123,"observed_enabled":true,"observed_hidden":false,"observed_suspended":true,"access_restriction":"app_group:PAUSED"}"#).unwrap();
+        assert_eq!(app.installer_package.as_deref(),Some("com.android.vending"));
+        assert_eq!(app.version_code,Some(123));
+        assert_eq!(app.observed_enabled,Some(true));
+        assert_eq!(app.access_restriction.as_deref(),Some("app_group:PAUSED"));
+    }
+
+    #[test]
     fn legacy_inventory_does_not_claim_observed_enforcement() {
         let app:InstalledApp=serde_json::from_str(r#"{"package_name":"school.app","label":"School"}"#).unwrap();
         assert!(app.access_class.is_none());
         assert!(app.observed_hidden.is_none());
         assert!(app.observed_suspended.is_none());
+        assert!(app.installer_package.is_none());
+        assert!(app.observed_enabled.is_none());
+        assert!(app.version_code.is_none());
     }
 
     #[tokio::test]

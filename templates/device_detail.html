@@ -87,6 +87,16 @@
         </form>
         <script defer src="/static/media-volume.js"></script>
     </section>
+    <form method="post" action="/devices/{{ device.id }}/google-play" class="card" id="google-play" data-device-section="controls">
+        <h2>Google Play compatibility</h2>
+        <p>Requested configuration: <strong>{% if google_play_compatibility %}Enabled{% else %}Disabled{% endif %}</strong></p>
+        <p>Reported device configuration: {{ google_play_reported }}</p>
+        <p>Storefront accessibility: {{ google_storefront_reported }}</p>
+        <p>Licensing compatibility: <strong>Unverified</strong> — requires the actual game and authenticated tablet.</p>
+        <label class="checkbox-row"><input type="checkbox" name="google_play_compatibility" value="on" {% if google_play_compatibility %}checked{% endif %}>Enable background Google Play compatibility</label>
+        <p class="subtitle">Independent of app approval, DNS filtering and network access. Does not sign in the tablet or approve storefront use. Observations are from the last device report, not a live accessibility test.</p>
+        <button type="submit">Save Google Play compatibility</button>
+    </form>
     <section class="card" id="compliance" data-device-section="advanced">
         <h2>Compliance report</h2>
         {% match compliance %}
@@ -99,7 +109,7 @@
             <p>The launcher reported problems applying these controls:</p>
             {% let groups = report.unmanaged_grants() %}
             {% if !groups.is_empty() %}
-            <p>Android reports the following permissions are still granted, with no device-policy grant or denial in effect. If you requested a denial, it was not enforced.</p>
+            <p>These older failure records report a granted permission with no managed grant state. They do not include the requested state: they cannot distinguish a failed explicit denial from an intentionally unmanaged or protected system permission. Review the requested rule and current phone result below. Genuine failed denials remain listed until the device reports convergence.</p>
             {% for (package, permissions) in groups %}
             <details><summary>{% if package == "com.android.settings" %}Android Settings{% else if package == "com.android.vending" %}Google Play Store{% else %}{{ package }}{% endif %} · {{ permissions.len() }} still granted</summary>
             <code>{{ package }}</code><ul>{% for permission in permissions %}<li>{{ permission }}</li>{% endfor %}</ul></details>
@@ -304,9 +314,6 @@
             Enable ad/content filtering on this device
         </label>
 
-        <h2>Optional Google Play compatibility</h2>
-        <label class="checkbox-row"><input type="checkbox" name="google_play_compatibility" value="on" {% if google_play_compatibility %}checked{% endif %}>Keep Play client available for background licensing (experimental compatibility)</label>
-        <p class="subtitle">Off by default. This does not sign in the tablet, approve storefront access, or prove Play Pass entitlement. A parent can initiate a five-minute Google account setup from the tablet's PIN-gated Settings. Google receives device/account/network data; DNS and network policies still apply. Licensing requires physical-device verification.</p>
         <h2>Offline override PIN</h2>
         <p class="subtitle">A failsafe for when the phone can't reach the server at all. Entering this PIN directly on the phone temporarily lifts every restriction; it reasserts automatically the moment the phone can sync again.</p>
         {% if pin_configured %}

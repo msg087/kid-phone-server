@@ -338,6 +338,7 @@ async fn main() {
             "/devices/{id}/policy",
             post(handlers::devices::update_policy),
         )
+        .route("/devices/{id}/google-play", post(handlers::devices::update_google_play))
         .route(
             "/devices/{id}/lock-override",
             post(handlers::devices::set_lock_override),

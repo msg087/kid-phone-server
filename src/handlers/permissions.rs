@@ -205,6 +205,13 @@ struct Observation {
     detail: String,
     reported_at: String,
 }
+impl Observation {
+    fn actual_access(&self) -> &'static str {
+        if self.detail.contains("granted=true") { "Granted (device-reported)" }
+        else if self.detail.contains("granted=false") { "Not granted (device-reported)" }
+        else { "Not reported; requested state is not evidence of actual access" }
+    }
+}
 
 #[derive(Clone)]
 struct ResultLine {
@@ -265,6 +272,9 @@ fn policy_label(state: &str) -> &'static str {
 fn outcome_label(outcome: &str) -> String {
     match outcome.to_ascii_lowercase().as_str() {
         "applied" => "Applied".to_string(),
+        "not_applicable" => "Intentionally outside this permission rule (not a failed denial)".to_string(),
+        "unmanaged" => "Unmanaged — Android decides".to_string(),
+        "restored" => "Restored to Android default".to_string(),
         "pending" => "Waiting".to_string(),
         "unsupported" => "Not supported by this phone".to_string(),
         "refused" | "denied" => "Refused by Android".to_string(),
@@ -1235,7 +1245,7 @@ mod tests {
         .render()
         .unwrap();
 
-        assert!(html.contains("Effective: <strong>Block</strong> · Catalog app rule"));
+        assert!(html.contains("Requested (resolved): <strong>Block</strong> · Catalog app rule"));
         assert!(html.contains("Snapshot reported 2026-11-01 10:00:00"));
         assert!(html.contains("may describe an earlier policy"));
         assert!(html.contains("Other permissions declared by Camera app"));
