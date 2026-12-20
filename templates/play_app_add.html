@@ -5,41 +5,50 @@
 </head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container container-narrow">
+<main class="container storefront">
     <p class="catalog-kicker">Family app store</p>
-    <h1>Find apps</h1>
+    <h1>Discover apps</h1>
+    <p class="subtitle">Pick an interest to explore, or search for something your family enjoys.</p>
+    <p class="store-library-links"><a href="/apps/saved">Saved apps</a> · <a href="/apps">My catalog</a> · <a href="/apps/requests">App requests</a> · <a href="/store/devices">Manage Store devices</a></p>
     {% if !signed_in %}
     <div class="card">
-        <p>The server isn't signed in to Google Play yet.</p>
+        <p>You can browse family picks now. Connect Google Play for live results and to add apps.</p>
         <a href="/settings/google-play" class="button-small">Set up Google Play</a>
     </div>
-    {% else %}
+    {% endif %}
     <nav class="catalog-topics" aria-label="Browse collections">
-        <a href="/apps">My catalog</a>
-        <a href="/apps/play/new">Featured</a>
-        {% for topic in topics %}<a href="/apps/play/new?collection={{ topic.0 }}">{{ topic.1 }}</a>{% endfor %}
+        <a href="/apps/play/new" {% if collection.is_empty() && query.is_empty() %}aria-current="page"{% endif %}>Featured</a>
+        {% for topic in topics %}<a href="/apps/play/new?collection={{ topic.0 }}" {% if collection == topic.0 && query.is_empty() %}aria-current="page"{% endif %}>{{ topic.1 }}</a>{% endfor %}
     </nav>
-    <p class="subtitle">Browse a collection or search Google Play. Select apps below to add them together.</p>
+    {% if signed_in %}
+    <div class="catalog-interests">Explore an interest:
+        <a href="/apps/play/new?q=coding+for+kids">Coding</a>
+        <a href="/apps/play/new?q=astronomy">Space</a>
+        <a href="/apps/play/new?q=animal+games">Animals</a>
+        <a href="/apps/play/new?q=language+learning">Languages</a>
+    </div>
+    {% endif %}
     <form method="get" action="/apps/play/new" class="inline-controls">
-        <input type="search" name="q" value="{{ query }}" placeholder="Search games, music, learning…" aria-label="Search Google Play" style="flex:1; min-width:12em;" required>
+        <input type="search" name="q" value="{{ query }}" placeholder="Try astronomy, drawing or logic puzzles…" aria-label="Search apps by interest or name" style="flex:1; min-width:12em;" required>
         <button type="submit" class="button-small">Search</button>
     </form>
     <p id="browse-status" role="status" aria-live="polite"></p>
-    {% if !results.is_empty() %}
-    <form method="post" action="/apps/play/selection">
+    {% if load_live %}<noscript><p><a href="/apps/play/new?live=true&amp;collection={{ collection }}">Show live Google Play listings</a></p></noscript>{% endif %}
+    {% if found.is_none() %}
+    <form method="post" action="/apps/play/selection" data-load-live="{{ load_live }}">
         <h2>{{ heading }}</h2>
         <div class="catalog-results">
         {% for app in results %}
         <label class="catalog-choice">
             {% if let Some(icon) = app.icon_url %}
             <img src="{{ icon }}" alt="" width="52" height="52" loading="lazy" referrerpolicy="no-referrer">
-            {% else %}<span class="catalog-emblem" aria-hidden="true">◆</span>{% endif %}
-            <span><strong>{{ app.title }}</strong><small>{{ app.developer }}</small><small>{{ app.package_name }}</small></span>
-            <input type="checkbox" name="app:{{ app.package_name }}" value="{{ app.title }}" aria-label="Select {{ app.title }}">
+            {% else %}<span class="catalog-emblem" aria-hidden="true">{{ app.badge }}</span>{% endif %}
+            <span><strong>{{ app.title }}</strong><small>{{ app.description }}</small><small>{{ app.developer }}</small><small>{{ app.package_name }}</small></span>
+            {% if signed_in %}<input type="checkbox" name="app:{{ app.package_name }}" value="{{ app.title }}" aria-label="Select {{ app.title }}">{% endif %}
         </label>
         {% endfor %}
         </div>
-        <div class="catalog-apply">
+        {% if signed_in %}<div class="catalog-apply">
             <div id="selected-apps"></div>
             <label>Destination
                 <select name="device">
@@ -50,7 +59,7 @@
             </label>
             <button type="submit" data-busy="Applying…">Apply selected apps</button>
             <p class="hint">Managed devices install after verification. Store libraries offer downloads for the user to confirm; split-only apps currently require a managed device.</p>
-        </div>
+        </div>{% endif %}
     </form>
     {% endif %}
 
@@ -92,7 +101,6 @@
         <p class="hint">The server downloads it right away and checks for updates every hour. To put it on a phone, tick it in that device's Apps list.</p>
         {% endif %}
     </div>
-    {% endif %}
     {% endif %}
 </main>
 <script src="/static/catalog-selection.js" defer></script>

@@ -8,8 +8,9 @@
 <main class="container">
     <div class="page-header">
         <h1>Apps</h1>
-        <a href="/apps/tracked/new" class="button-small">Add an app</a>
-        <a href="/apps/play/new" class="button-small">Find apps on Google Play</a>
+        <a href="/apps/play/new" class="button-small">Browse the app store</a>
+        <a href="/apps/saved" class="button-small button-secondary">Saved apps</a>
+        <a href="/apps/tracked/new" class="button-small button-secondary">Add a custom app</a>
         <a href="/apps/requests" class="button-small button-secondary">App requests{% if let Some(count) = pending_requests %}{% if *count > 0 %} ({{ count }} waiting){% endif %}{% endif %}</a>
     </div>
 
@@ -18,7 +19,7 @@
     {% endif %}
 
     {% if tracked.is_empty() %}
-    <p class="empty-state">No apps yet. Add one to get started.</p>
+    <p class="empty-state">Your catalog is empty. <a href="/apps/play/new">Explore apps by interest</a> to get started.</p>
     {% else %}
     <div class="device-list">
         {% for app in tracked %}

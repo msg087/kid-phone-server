@@ -242,6 +242,8 @@ pub struct PlayApp {
 /// Search cards often omit version and download metadata. Fetch full details
 /// for the selected package before accepting a request, not for every card.
 pub struct SearchApp {
+    pub description: &'static str,
+    pub badge: &'static str,
     pub icon_url: Option<String>,
     pub package_name: String,
     pub title: String,
@@ -256,6 +258,33 @@ pub const STORE_TOPICS: &[(&str, &str, &str)] = &[
     ("creative", "Art & music", "drawing animation music making"),
     ("reading", "Reading", "books audiobooks reading library"),
 ];
+
+// Editorial listings can be browsed before linking a Play account. They describe
+// apps, not Play availability, approved releases, or an entitlement to install.
+pub fn parent_picks(topic: &str, query: &str) -> Vec<SearchApp> {
+    let picks = [
+        ("learning", "🔭", "Stellarium Mobile", "org.stellarium.mobile", "Explore constellations and planets in a sky map."),
+        ("games", "♞", "lichess", "org.lichess.mobileapp", "Practice chess tactics and play a game."),
+        ("creative", "🎨", "Sketchbook", "com.adsk.sketchbook", "Draw and paint with pencils, brushes and layers."),
+        ("reading", "📚", "Libby", "com.overdrive.mobile.android.libby", "Borrow ebooks and audiobooks with a participating library card."),
+        ("learning", "🧮", "Khan Academy", "org.khanacademy.android", "Study math and science with lessons and practice."),
+        ("games", "🧩", "PBS KIDS Games", "org.pbskids.gamesapp", "Explore educational games with PBS KIDS characters."),
+        ("creative", "🖌", "Krita", "org.krita", "Create illustrations and digital paintings on a tablet."),
+        ("reading", "🌐", "Kiwix", "org.kiwix.kiwixmobile", "Download encyclopedias and reference books to read offline."),
+        ("learning", "📐", "GeoGebra Calculator Suite", "org.geogebra.android.calculator.suite", "Graph functions and experiment with geometry."),
+        ("games", "🟦", "Simon Tatham’s Puzzles", "name.boyle.chris.sgtpuzzles", "Try a collection of single-player logic puzzles."),
+        ("creative", "🎹", "Walk Band", "com.gamestar.pianoperfect", "Experiment with virtual instruments and record music."),
+        ("reading", "📖", "Read Along", "com.google.android.apps.seekh", "Practice reading stories aloud."),
+    ];
+    let query = query.trim().to_lowercase();
+    picks.into_iter().filter(|(category, _, title, package, description)| {
+        (topic.is_empty() || *category == topic)
+            && format!("{category} {title} {package} {description}").to_lowercase().contains(&query)
+    }).map(|(_, badge, title, package, description)| SearchApp {
+        description, badge, title: title.into(), package_name: package.into(),
+        developer: String::new(), icon_url: None,
+    }).collect()
+}
 
 pub async fn browse(state: &AppState, topic: &str) -> Result<Vec<SearchApp>, String> {
     if !topic.is_empty() {
@@ -320,6 +349,8 @@ fn search_cards(mut items: Vec<googleplay_protobuf::Item>) -> Vec<SearchApp> {
             continue;
         }
         cards.push(SearchApp {
+            description: "",
+            badge: "▦",
             icon_url: item.image.iter().find(|i| i.image_type == Some(4))
                 .and_then(|i| i.image_url.clone()).filter(|url| url.starts_with("https://")),
             title: item

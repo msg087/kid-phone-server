@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>{% include "partials/head.html" %}</head>
+<body>
+{% include "partials/app_header.html" %}
+<main class="container storefront">
+    <p class="catalog-kicker">Family app store</p>
+    <h1>Saved apps</h1>
+    <p><a href="/apps/play/new">Browse the store</a></p>
+    {% if let Some(app) = preview %}
+    <section class="card">
+        <h2>Save this Play listing?</h2>
+        <p><code>{{ app.0 }}</code></p>
+        <form method="post" action="/apps/saved">
+            <input type="hidden" name="package_name" value="{{ app.0 }}">
+            <label>App name <input type="text" name="name" value="{{ app.1 }}" maxlength="120" required></label>
+            <button type="submit">Save to family list</button>
+            <a href="/apps/saved">Cancel</a>
+        </form>
+        <p class="hint">Saving a listing does not approve or install the app.</p>
+    </section>
+    {% endif %}
+    {% if apps.is_empty() %}
+    <p class="empty-state">No saved apps yet. On your Android phone, open a Google Play listing and choose Share → Kids MDM Parent: Save app.</p>
+    {% else %}
+    <p>Select up to 30 saved apps, choose a destination, then apply once.</p>
+    <form method="post" action="/apps/play/selection">
+        <div class="catalog-results">
+        {% for app in apps %}
+            <div class="card">
+                <label><input type="checkbox" name="app:{{ app.0 }}" value="{{ app.1 }}"> <strong>{{ app.1 }}</strong></label>
+                <p class="hint" style="overflow-wrap:anywhere">{{ app.0 }}</p>
+                <button class="button-small button-secondary" form="remove-{{ loop.index }}" aria-label="Remove {{ app.1 }} from saved apps">Remove</button>
+            </div>
+        {% endfor %}
+        </div>
+        <div class="catalog-apply">
+            <label>Destination
+                <select name="device">
+                    <option value="">Family catalog only</option>
+                    {% for device in devices %}<option value="managed:{{ device.0 }}">Managed device: {{ device.1 }}</option>{% endfor %}
+                    {% for device in store_devices %}<option value="store:{{ device.0 }}">Store library: {{ device.1 }}</option>{% endfor %}
+                </select>
+            </label>
+            <button type="submit" data-busy="Applying…">Apply selected apps</button>
+        </div>
+    </form>
+    {% for app in apps %}
+    <form hidden id="remove-{{ loop.index }}" method="post" action="/apps/saved/remove">
+        <input type="hidden" name="package_name" value="{{ app.0 }}">
+    </form>
+    {% endfor %}
+    {% endif %}
+</main>
+</body>
+</html>

@@ -8,11 +8,19 @@
         android:dataExtractionRules="@xml/no_backup"
         android:usesCleartextTraffic="false">
         <activity android:name=".ConsoleActivity" android:exported="false" />
-        <activity android:name=".DashboardActivity" android:exported="true">
+        <activity-alias android:name=".DashboardActivity" android:targetActivity=".ConsoleActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+        <activity-alias android:name=".SavePlayListing" android:targetActivity=".ConsoleActivity"
+            android:label="Kids MDM Parent: Save app" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity-alias>
     </application>
 </manifest>

@@ -531,6 +531,8 @@ async fn main() {
             get(handlers::google_play::add_form).post(handlers::google_play::add_app),
         )
         .route("/apps/play/selection", post(handlers::google_play::add_selected))
+        .route("/apps/saved", get(handlers::google_play::saved_apps).post(handlers::google_play::save_bookmark))
+        .route("/apps/saved/remove", post(handlers::google_play::remove_bookmark))
         .route(
             "/settings/provisioning",
             get(handlers::settings::provisioning_settings_form)

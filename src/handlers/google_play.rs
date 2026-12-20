@@ -5,7 +5,7 @@
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::{Html, IntoResponse, Redirect};
-use axum::{Extension, Form};
+use axum::{Extension, Form, http::StatusCode};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -169,6 +169,8 @@ struct PlayAppAddTemplate {
     results: Vec<play::SearchApp>,
     topics: &'static [(&'static str, &'static str, &'static str)],
     heading: String,
+    collection: String,
+    load_live: bool,
     devices: Vec<(i64, String)>,
     store_devices: Vec<(i64, String)>,
     /// Human-readable download size, e.g. "48 MB" - empty if Play didn't say.
@@ -184,21 +186,25 @@ pub struct LookupQuery {
     q: String,
     #[serde(default)]
     collection: String,
+    #[serde(default)]
+    live: bool,
 }
 
-/// Apps → "Add from Google Play": paste a Play Store link or a package name, see a preview, add.
+/// Render editorial shelves immediately, then enhance with the connected account's live listings.
 pub async fn add_form(
     State(state): State<AppState>,
     Query(query): Query<LookupQuery>,
 ) -> impl IntoResponse {
     let signed_in = play::settings(&state).await.signed_in();
     let mut template = PlayAppAddTemplate {
-        title: "Add from Google Play".to_string(),
+        title: "Family app store".to_string(),
         signed_in,
         query: query.q.trim().to_string(),
         found: None,
         results: Vec::new(),
         topics: play::STORE_TOPICS,
+        collection: query.collection.clone(),
+        load_live: signed_in && query.q.trim().is_empty() && !query.live,
         heading: if query.q.trim().is_empty() {
             play::STORE_TOPICS.iter().find(|(id, _, _)| *id == query.collection)
                 .map(|(_, label, _)| *label).unwrap_or("Featured apps").to_owned()
@@ -209,21 +215,33 @@ pub async fn add_form(
         existing: None,
         error: String::new(),
     };
-    if signed_in {
+    if template.query.is_empty() || !signed_in {
+        template.results = play::parent_picks(&query.collection, &template.query);
+        if signed_in && query.live {
+            match play::browse(&state, &query.collection).await {
+                Ok(mut listings) if !listings.is_empty() => {
+                    for listing in &mut listings {
+                        if let Some(pick) = template.results.iter().find(|p| p.package_name == listing.package_name) {
+                            listing.description = pick.description;
+                            listing.badge = pick.badge;
+                        }
+                    }
+                    template.results = listings;
+                }
+                _ => template.error = "Live Play listings are unavailable for this collection. Showing family picks; availability is checked when added.".into(),
+            }
+        }
+        if template.results.is_empty() {
+            template.error = "No matching family picks. Try another interest or collection.".into();
+        }
+    } else {
         match play::parse_package(&template.query) {
             None if template.query.len() > 200 => template.error = "Use a shorter search.".into(),
             None => {
-                let response = if template.query.is_empty() { play::browse(&state, &query.collection).await }
-                    else { play::search(&state, &template.query).await };
+                let response = play::search(&state, &template.query).await;
                 match response {
                     Ok(results) if results.is_empty() => template.error = "No apps available here. Try another collection.".into(),
-                    Ok(results) => {
-                        template.results = results;
-                        template.devices = sqlx::query_as("SELECT d.id,d.name FROM devices d JOIN device_policy p ON p.device_id=d.id ORDER BY d.name")
-                            .fetch_all(&state.db).await.unwrap_or_default();
-                        template.store_devices = sqlx::query_as("SELECT id,name FROM store_devices WHERE state!='revoked' ORDER BY name")
-                            .fetch_all(&state.db).await.unwrap_or_default();
-                    }
+                    Ok(results) => template.results = results,
                     Err(error) => template.error = error,
                 }
             }
@@ -249,6 +267,12 @@ pub async fn add_form(
             }
         }
     }
+    if signed_in {
+        template.devices = sqlx::query_as("SELECT d.id,d.name FROM devices d JOIN device_policy p ON p.device_id=d.id ORDER BY d.name")
+            .fetch_all(&state.db).await.unwrap_or_default();
+        template.store_devices = sqlx::query_as("SELECT id,name FROM store_devices WHERE state!='revoked' ORDER BY name")
+            .fetch_all(&state.db).await.unwrap_or_default();
+    }
     Html(template.render().unwrap())
 }
 
@@ -256,6 +280,76 @@ pub async fn add_form(
 pub struct AddPlayAppForm {
     package_name: String,
     name: String,
+}
+
+#[derive(Deserialize)]
+pub struct SharedListing {
+    package: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "saved_play_apps.html")]
+struct SavedAppsTemplate {
+    title: &'static str,
+    preview: Option<(String, String)>,
+    apps: Vec<(String, String)>,
+    devices: Vec<(i64, String)>,
+    store_devices: Vec<(i64, String)>,
+}
+
+fn valid_bookmark(package: &str) -> bool {
+    package.len() <= 255 && play::parse_package(package).as_deref() == Some(package)
+        && !matches!(package, "com.android.settings" | "com.kidslauncher.mdm")
+}
+
+pub async fn saved_apps(
+    State(state): State<AppState>, Query(shared): Query<SharedListing>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let apps: Vec<(String, String)> = sqlx::query_as(
+        "SELECT package_name,title FROM saved_play_apps ORDER BY saved_at DESC,title,package_name",
+    ).fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let preview = if let Some(package) = shared.package {
+        if !valid_bookmark(&package) { return Err(StatusCode::BAD_REQUEST); }
+        let known = apps.iter().find(|(id, _)| id == &package).map(|(_, title)| title.clone())
+            .or_else(|| play::parent_picks("", "").into_iter().find(|a| a.package_name == package).map(|a| a.title));
+        let title = match known {
+            Some(title) => title,
+            None => tokio::time::timeout(std::time::Duration::from_secs(4), play::lookup(&state, &package))
+                .await.ok().and_then(Result::ok).map(|app| app.title)
+                .filter(|s| !s.trim().is_empty()).unwrap_or_else(|| package.clone()),
+        };
+        Some((package, title.chars().take(120).collect()))
+    } else { None };
+    let devices = sqlx::query_as("SELECT d.id,d.name FROM devices d JOIN device_policy p ON p.device_id=d.id ORDER BY d.name")
+        .fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let store_devices = sqlx::query_as("SELECT id,name FROM store_devices WHERE state!='revoked' ORDER BY name")
+        .fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    SavedAppsTemplate { title: "Saved apps", preview, apps, devices, store_devices }
+        .render().map(Html).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub async fn save_bookmark(
+    State(state): State<AppState>, Form(app): Form<AddPlayAppForm>,
+) -> Result<Redirect, StatusCode> {
+    let title = app.name.trim();
+    if !valid_bookmark(&app.package_name) || title.is_empty() || title.chars().count() > 120 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    sqlx::query("INSERT INTO saved_play_apps(package_name,title) VALUES (?,?) \
+                 ON CONFLICT(package_name) DO UPDATE SET title=excluded.title")
+        .bind(app.package_name).bind(title).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Redirect::to("/apps/saved"))
+}
+
+#[derive(Deserialize)]
+pub struct RemoveBookmark { package_name: String }
+
+pub async fn remove_bookmark(
+    State(state): State<AppState>, Form(app): Form<RemoveBookmark>,
+) -> Result<Redirect, StatusCode> {
+    sqlx::query("DELETE FROM saved_play_apps WHERE package_name=?").bind(app.package_name)
+        .execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Redirect::to("/apps/saved"))
 }
 
 /// Adds a Play app to the catalog and starts its first download in the background - the page it

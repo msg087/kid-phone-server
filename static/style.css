@@ -35,6 +35,11 @@
 .catalog-topics { display: flex; flex-wrap: wrap; gap: .5rem; }
 .catalog-topics a { padding: .45rem .85rem; border-radius: 2rem; border: 1px solid var(--color-border); background: var(--color-surface); font-weight: 600; text-decoration: none; }
 .catalog-results { display: grid; gap: .65rem; }
+.storefront .catalog-topics { margin: 1rem 0; }
+.catalog-interests { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; margin-bottom: 1rem; }
+.storefront .catalog-topics a[aria-current] { color: white; background: var(--color-primary-hover); }
+.storefront .catalog-results { grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
+.storefront .catalog-emblem { font-size: 1.5rem; padding: .5rem; }
 .catalog-choice {
     display: grid; grid-template-columns: 52px minmax(0,1fr) auto; align-items: center;
     gap: .9rem; padding: .9rem; margin: 0; cursor: pointer; background: var(--color-surface);

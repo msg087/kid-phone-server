@@ -89,6 +89,10 @@ fn router(state: AppState) -> Router {
         .route("/api/store/setup", post(handlers::store::setup_info))
         .route("/api/store/register", post(handlers::store::register));
     let admin = Router::new()
+        .route("/apps/play/new", get(handlers::google_play::add_form))
+        .route("/apps/saved", get(handlers::google_play::saved_apps).post(handlers::google_play::save_bookmark))
+        .route("/apps/saved/remove", post(handlers::google_play::remove_bookmark))
+        .route("/apps/play/selection", post(handlers::google_play::add_selected))
         .route("/api/parent/dashboard", get(handlers::devices::parent_dashboard))
         .route("/store/devices", post(handlers::store::create))
         .route(
@@ -235,6 +239,86 @@ async fn parent_dashboard_requires_admin_and_returns_only_summary_data() {
         "devices": [{"id": 1, "name": "Test tablet", "enrolled": true,
                      "launcher_version": "new", "last_seen_at": null}]
     }));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn connected_parent_store_lists_apps_before_any_search_or_upstream_request() {
+    let fixture = Fixture::new().await;
+    let app = router(fixture.state.clone());
+    let session = login(app.clone(), &fixture.db).await;
+    sqlx::query("UPDATE play_settings SET email='fixture@example.invalid', aas_token='fixture' WHERE id=1")
+        .execute(&fixture.db).await.unwrap();
+    for (path, title) in [
+        ("/apps/play/new", "Stellarium Mobile"),
+        ("/apps/play/new?collection=games", "PBS KIDS Games"),
+        ("/apps/play/new?collection=creative", "Sketchbook"),
+        ("/apps/play/new?collection=reading", "Libby"),
+    ] {
+        let mut req = request("GET", path, Body::empty());
+        req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
+        let response = send(app.clone(), req).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains(title));
+        assert!(html.contains("data-load-live=\"true\""));
+        assert!(html.contains("type=\"checkbox\" name=\"app:"));
+        assert!(html.contains("/apps/play/selection"));
+        assert!(!html.contains("Set up Google Play"));
+        if path.ends_with("reading") {
+            assert!(!html.contains("PBS KIDS Games"));
+        }
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sharing_saves_a_family_bookmark_without_catalog_or_device_authority() {
+    let fixture = Fixture::new().await;
+    let app = router(fixture.state.clone());
+    let anonymous = send(app.clone(), request("GET", "/apps/saved", Body::empty())).await;
+    assert_eq!(anonymous.headers()[header::LOCATION], "/login");
+    let session = login(app.clone(), &fixture.db).await;
+    let get = |path: &str| {
+        let mut req = request("GET", path, Body::empty());
+        req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
+        send(app.clone(), req)
+    };
+    let post = |path: &str, body: &'static str| {
+        let mut req = request("POST", path, body);
+        req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
+        req.headers_mut().insert(header::ORIGIN, ORIGIN.parse().unwrap());
+        req.headers_mut().insert(header::CONTENT_TYPE, "application/x-www-form-urlencoded".parse().unwrap());
+        send(app.clone(), req)
+    };
+    let preview = get("/apps/saved?package=org.khanacademy.android").await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let html = to_bytes(preview.into_body(), 100_000).await.unwrap();
+    assert!(std::str::from_utf8(&html).unwrap().contains("Save this Play listing?"));
+    let count = |sql: &'static str| sqlx::query_scalar::<_,i64>(sql).fetch_one(&fixture.db);
+    assert_eq!(count("SELECT count(*) FROM saved_play_apps").await.unwrap(), 0);
+    for _ in 0..2 {
+        let result = post("/apps/saved", "package_name=org.khanacademy.android&name=Khan+Academy").await;
+        assert_eq!(result.headers()[header::LOCATION], "/apps/saved");
+    }
+    assert_eq!(count("SELECT count(*) FROM saved_play_apps").await.unwrap(), 1);
+    assert_eq!(count("SELECT count(*) FROM tracked_apps WHERE package_name='org.khanacademy.android'").await.unwrap(), 0);
+    assert_eq!(count("SELECT count(*) FROM device_tracked_apps").await.unwrap(), 0);
+    assert_eq!(post("/apps/saved","package_name=com.android.settings&name=Settings").await.status(), StatusCode::BAD_REQUEST);
+    let list = get("/apps/saved").await;
+    let body = to_bytes(list.into_body(), 100_000).await.unwrap();
+    assert!(std::str::from_utf8(&body).unwrap().contains("name=\"app:org.khanacademy.android\""));
+    // Reuse an existing track so exercising Apply doesn't start an upstream download.
+    sqlx::query("INSERT INTO tracked_apps(name,package_name,github_repo,source_type) VALUES ('Khan Academy','org.khanacademy.android','','play')")
+        .execute(&fixture.db).await.unwrap();
+    sqlx::query("INSERT INTO devices(id,name) VALUES (1,'Tablet')").execute(&fixture.db).await.unwrap();
+    sqlx::query("INSERT INTO device_policy(device_id) VALUES(1)").execute(&fixture.db).await.unwrap();
+    let applied = post("/apps/play/selection","app%3Aorg.khanacademy.android=Khan+Academy&device=managed%3A1").await;
+    assert_eq!(applied.headers()[header::LOCATION], "/devices/1");
+    assert_eq!(post("/apps/saved/remove","package_name=org.khanacademy.android").await.status(), StatusCode::SEE_OTHER);
+    assert_eq!(count("SELECT count(*) FROM saved_play_apps").await.unwrap(), 0);
+    assert_eq!(count("SELECT count(*) FROM device_tracked_apps WHERE device_id=1").await.unwrap(), 1);
     fixture.close().await;
 }
 

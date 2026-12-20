@@ -2,7 +2,7 @@
 // Normal HTML forms still work without JavaScript; submitting is the only write.
 (() => {
     const form = document.querySelector('form[action="/apps/play/selection"]');
-    if (!form) return;
+    if (!form || !form.querySelector("#selected-apps")) return;
     const list = form.querySelector(".catalog-results");
     const tray = form.querySelector("#selected-apps");
     const search = document.querySelector('form[method="get"]');
@@ -48,7 +48,9 @@
         const current = ++generation;
         status.textContent = "Loading apps…";
         try {
-            const response = await fetch(url, { credentials: "same-origin", redirect: "error" });
+            const listingsUrl = new URL(url);
+            listingsUrl.searchParams.set("live", "true");
+            const response = await fetch(listingsUrl, { credentials: "same-origin", redirect: "error" });
             if (!response.ok) throw new Error();
             const page = new DOMParser().parseFromString(await response.text(), "text/html");
             if (current !== generation) return;
@@ -61,14 +63,19 @@
             list.replaceChildren(...results.children);
             form.querySelector("h2").textContent = page.querySelector('form[action="/apps/play/selection"] h2').textContent;
             search.elements.q.value = url.searchParams.get("q") || "";
-            status.textContent = "";
+            document.querySelectorAll(".catalog-topics a").forEach(link => {
+                if (link.href === url.href) link.setAttribute("aria-current", "page");
+                else link.removeAttribute("aria-current");
+            });
+            document.querySelector(".storefront > .error")?.remove();
+            status.textContent = page.querySelector(".storefront > .error")?.textContent || "";
             render();
         } catch {
             if (current === generation) status.textContent = "Could not load apps. Your selection is unchanged.";
         }
     }
-    document.querySelector(".catalog-topics").addEventListener("click", event => {
-        const link = event.target.closest("a");
+    document.querySelector(".storefront").addEventListener("click", event => {
+        const link = event.target.closest(".catalog-topics a, .catalog-interests a");
         if (!link || link.pathname !== "/apps/play/new" ||
             event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault();
@@ -84,4 +91,5 @@
         browse(url);
     });
     render();
+    if (form.dataset.loadLive === "true") browse(new URL(location.href));
 })();
