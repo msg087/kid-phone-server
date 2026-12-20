@@ -1,6 +1,9 @@
 package com.kidsmdm.parent
 
 import android.app.Activity
+import android.Manifest
+import android.content.pm.PackageManager
+import android.provider.Settings
 import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
@@ -21,6 +24,8 @@ import android.widget.Toast
  * are enforced by the same server routes as the PWA. No JavaScript-to-native bridge. */
 class ConsoleActivity : Activity() {
     private lateinit var web: WebView
+    private var checkedAlerts = false
+    private var awaitingInbox = false
 
     private fun isParentSite(uri: Uri) = uri.scheme == "https" &&
         uri.host.equals(BuildConfig.PARENT_HOST, ignoreCase = true) &&
@@ -29,19 +34,14 @@ class ConsoleActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val home = "https://${BuildConfig.PARENT_HOST}/devices"
-        val sharing = intent.action == Intent.ACTION_SEND
-        val sharedPackage = if (sharing && intent.type == "text/plain") {
-            sharedPlayPackage(intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty())
-        } else null
-        if (sharing && sharedPackage == null) {
-            Toast.makeText(this, "Share an app listing from Google Play.", Toast.LENGTH_LONG).show()
-            finish()
-            return
-        }
-        val sharePage = sharedPackage?.let { "https://${BuildConfig.PARENT_HOST}/apps/saved?package=$it" }
-        var awaitingShare = sharePage != null
+        val signingInForShare = intent.getBooleanExtra("share_sign_in", false)
+        val item = intent.getLongExtra("inbox_id",0)
+        val inboxPath = if (item > 0) "/inbox/$item" else "/inbox"
+        awaitingInbox = item > 0 || intent.getBooleanExtra("open_inbox", false)
+        InboxNotifications.prepare(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         web = WebView(this).apply {
+            settings.userAgentString = "${settings.userAgentString} KidsMDMParentAndroid"
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
@@ -51,6 +51,15 @@ class ConsoleActivity : Activity() {
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (request.isForMainFrame && isParentSite(request.url) && request.url.path == "/settings/alerts/battery") {
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        return true
+                    }
+                    if (request.isForMainFrame && isParentSite(request.url) && request.url.path == "/settings/alerts/android") {
+                        startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                        return true
+                    }
                     if (isParentSite(request.url)) return false
                     if (request.isForMainFrame) {
                         Toast.makeText(this@ConsoleActivity, "Use the browser for external links.", Toast.LENGTH_SHORT).show()
@@ -61,10 +70,22 @@ class ConsoleActivity : Activity() {
                 override fun onPageFinished(view: WebView, url: String) {
                     val uri = Uri.parse(url)
                     if (!isParentSite(uri)) return
+                    if (uri.path == "/login") {
+                        checkedAlerts = false
+                        stopService(Intent(this@ConsoleActivity, InboxNotifications::class.java))
+                    }
                     CookieManager.getInstance().flush()
-                    if (awaitingShare && uri.path == "/apps/saved") awaitingShare = false
-                    // Login and TOTP finish at the dashboard. Resume the share for confirmation.
-                    if (awaitingShare && uri.path == "/devices" && sharePage != null) view.loadUrl(sharePage)
+                    if (signingInForShare && uri.path == "/devices") {
+                        setResult(RESULT_OK)
+                        finish()
+                    } else if (!signingInForShare) {
+                        if (uri.path == inboxPath) awaitingInbox = false
+                        if (awaitingInbox && uri.path == "/devices") view.loadUrl("https://${BuildConfig.PARENT_HOST}$inboxPath")
+                        if (!checkedAlerts && uri.path in setOf("/devices", "/inbox",inboxPath)) {
+                            checkedAlerts = true
+                            configureAlerts()
+                        }
+                    }
                 }
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -72,7 +93,7 @@ class ConsoleActivity : Activity() {
                     AlertDialog.Builder(this@ConsoleActivity)
                         .setTitle("Can’t reach the parent dashboard")
                         .setMessage("Check your connection and try again.")
-                        .setPositiveButton("Retry") { _, _ -> view.loadUrl(if (awaitingShare) sharePage ?: home else home) }
+                        .setPositiveButton("Retry") { _, _ -> view.loadUrl(home) }
                         .setNeutralButton("Open in browser") { _, _ ->
                             try {
                                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(home)))
@@ -95,9 +116,27 @@ class ConsoleActivity : Activity() {
             )
         }
         // Do not persist the WebView history: it can contain sensitive registration URLs.
-        web.loadUrl(sharePage ?: home)
+        web.loadUrl(if (awaitingInbox) "https://${BuildConfig.PARENT_HOST}$inboxPath" else home)
     }
 
+    private fun configureAlerts() {
+        val prefs = getSharedPreferences("inbox", MODE_PRIVATE)
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            !prefs.getBoolean("asked", false)) {
+            prefs.edit().putBoolean("asked", true).apply()
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        } else InboxNotifications.schedule(this)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 2) InboxNotifications.schedule(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (checkedAlerts) InboxNotifications.schedule(this)
+    }
     private fun navigateBack() {
         if (web.canGoBack()) web.goBack() else finish()
     }

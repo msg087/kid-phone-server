@@ -388,6 +388,11 @@ fn device_declarations(
     permissions
 }
 
+fn device_runtime_permission(permission: &str, installed: Option<&InstalledApp>) -> bool {
+    runtime_permission(permission) || (permission != "*" && crate::permissions::is_valid_permission_name(permission)
+        && installed.and_then(|a| a.runtime_permissions.as_ref()).is_some_and(|permissions| permissions.iter().any(|p| p == permission)))
+}
+
 fn nudge_device(state: &AppState, device_id: i64) {
     let _ = state.command_notify.send(device_id);
 }
@@ -579,7 +584,7 @@ pub async fn show_device_permissions(
                 .collect();
             let (manageable, informational): (Vec<_>, Vec<_>) = rows
                 .into_iter()
-                .partition(|(_, row)| runtime_permission(&row.id));
+                .partition(|(_, row)| device_runtime_permission(&row.id, installed));
             DeviceAppPermissions {
                 package: package.to_owned(),
                 name: installed
@@ -772,7 +777,7 @@ pub async fn save_app_permission_batch(
         Err(e) => return profile_error(e),
     };
     for form in changes {
-        if !runtime_permission(&form.permission) || !valid_policy_state(&form.state, true) {
+        if !valid_policy_state(&form.state, true) {
             return (
                 axum::http::StatusCode::BAD_REQUEST,
                 "Invalid permission override",
@@ -809,7 +814,7 @@ pub async fn save_app_permission_batch(
             return (axum::http::StatusCode::BAD_REQUEST, "Invalid package").into_response();
         }
         let installed = inventory.iter().find(|a| a.package_name == package);
-        if !device_declarations(app.as_ref(), installed).contains(&form.permission) {
+        if !device_runtime_permission(&form.permission, installed) || !device_declarations(app.as_ref(), installed).contains(&form.permission) {
             return (
                 axum::http::StatusCode::BAD_REQUEST,
                 "Permission is not declared by this app",

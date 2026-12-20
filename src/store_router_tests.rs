@@ -94,6 +94,8 @@ fn router(state: AppState) -> Router {
         .route("/apps/saved/remove", post(handlers::google_play::remove_bookmark))
         .route("/apps/play/selection", post(handlers::google_play::add_selected))
         .route("/api/parent/dashboard", get(handlers::devices::parent_dashboard))
+        .route("/api/parent/notification-cursor", get(handlers::parent_events::notification_cursor))
+        .route("/api/parent/inbox-socket", get(handlers::inbox_socket::connect))
         .route("/store/devices", post(handlers::store::create))
         .route(
             "/store/bootstrap-release",
@@ -229,7 +231,7 @@ async fn parent_dashboard_requires_admin_and_returns_only_summary_data() {
     let session = login(app.clone(), &fixture.db).await;
     let mut req = request("GET", path, Body::empty());
     req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
-    let response = send(app, req).await;
+    let response = send(app.clone(), req).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
@@ -239,6 +241,58 @@ async fn parent_dashboard_requires_admin_and_returns_only_summary_data() {
         "devices": [{"id": 1, "name": "Test tablet", "enrolled": true,
                      "launcher_version": "new", "last_seen_at": null}]
     }));
+    let cursor = "/api/parent/notification-cursor";
+    assert_eq!(send(app.clone(), request("GET","/api/parent/inbox-socket",Body::empty())).await.headers()[header::LOCATION], "/login");
+    assert_eq!(send(app.clone(), request("GET", cursor, Body::empty())).await.headers()[header::LOCATION], "/login");
+    sqlx::query("INSERT INTO parent_events(id,device_id,event_id,event_type,source,payload_json) VALUES(42,1,'test','app_request_created','server','{}')")
+        .execute(&fixture.db).await.unwrap();
+    let mut req = request("GET", cursor, Body::empty());
+    req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
+    let response = send(app, req).await;
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({"account":1,"latest":42}));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn two_native_listeners_receive_committed_events_and_resume() {
+    use futures_util::{SinkExt,StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    let fixture=Fixture::new().await;
+    let app=router(fixture.state.clone());
+    let cookie=login(app.clone(), &fixture.db).await;
+    sqlx::query("INSERT INTO devices(id,name) VALUES(1,'tablet')").execute(&fixture.db).await.unwrap();
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address=listener.local_addr().unwrap();
+    let server=tokio::spawn(async move { axum::serve(listener,app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap(); });
+    let open=|after:i64|{
+        let mut req=format!("ws://{address}/api/parent/inbox-socket").into_client_request().unwrap();
+        req.headers_mut().insert(header::ORIGIN,ORIGIN.parse().unwrap());
+        req.headers_mut().insert(header::COOKIE,cookie.parse().unwrap());
+        async move {
+            let (mut ws,_)=tokio_tungstenite::connect_async(req).await.unwrap();
+            let hello=ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&hello).unwrap()["account"],1);
+            ws.send(Message::Text(after.to_string().into())).await.unwrap();
+            ws
+        }
+    };
+    let mut first=open(0).await;
+    let mut second=open(0).await;
+    sqlx::query("INSERT INTO parent_events(id,device_id,event_id,event_type,source,payload_json) VALUES(1,1,'test','app_request_created','server','{}')")
+        .execute(&fixture.db).await.unwrap();
+    handlers::inbox_socket::committed();
+    for ws in [&mut first,&mut second] {
+        let message=tokio::time::timeout(std::time::Duration::from_secs(2),ws.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(message.into_text().unwrap(),r#"{"id":1}"#);
+    }
+    drop(first);
+    let mut resumed=open(0).await;
+    assert_eq!(resumed.next().await.unwrap().unwrap().into_text().unwrap(),r#"{"id":1}"#);
+    drop(resumed);
+    drop(second);
+    server.abort();
     fixture.close().await;
 }
 
@@ -248,6 +302,9 @@ async fn connected_parent_store_lists_apps_before_any_search_or_upstream_request
     let app = router(fixture.state.clone());
     let session = login(app.clone(), &fixture.db).await;
     sqlx::query("UPDATE play_settings SET email='fixture@example.invalid', aas_token='fixture' WHERE id=1")
+        .execute(&fixture.db).await.unwrap();
+    sqlx::query("INSERT INTO tracked_apps(name,package_name,github_repo,play_icon_url) VALUES \
+        ('Family paint','org.example.paint','','https://play-lh.googleusercontent.com/fixture')")
         .execute(&fixture.db).await.unwrap();
     for (path, title) in [
         ("/apps/play/new", "Stellarium Mobile"),
@@ -270,6 +327,14 @@ async fn connected_parent_store_lists_apps_before_any_search_or_upstream_request
             assert!(!html.contains("PBS KIDS Games"));
         }
     }
+    let mut req = request("GET", "/apps/play/new?collection=recent", Body::empty());
+    req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
+    let response = send(app, req).await;
+    let bytes = to_bytes(response.into_body(), 100_000).await.unwrap();
+    let html = std::str::from_utf8(&bytes).unwrap();
+    assert!(html.contains("Recently added to your family catalog"));
+    assert!(html.contains("Family paint") && html.contains("https://play-lh.googleusercontent.com/fixture"));
+    assert!(html.contains("data-load-live=\"false\""));
     fixture.close().await;
 }
 

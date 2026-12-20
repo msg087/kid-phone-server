@@ -18,6 +18,7 @@
     {% endif %}
     <nav class="catalog-topics" aria-label="Browse collections">
         <a href="/apps/play/new" {% if collection.is_empty() && query.is_empty() %}aria-current="page"{% endif %}>Featured</a>
+        <a href="/apps/play/new?collection=recent" {% if collection == "recent" %}aria-current="page"{% endif %}>Recently added</a>
         {% for topic in topics %}<a href="/apps/play/new?collection={{ topic.0 }}" {% if collection == topic.0 && query.is_empty() %}aria-current="page"{% endif %}>{{ topic.1 }}</a>{% endfor %}
     </nav>
     {% if signed_in %}
@@ -40,9 +41,11 @@
         <div class="catalog-results">
         {% for app in results %}
         <label class="catalog-choice">
+            <span class="store-cover">
             {% if let Some(icon) = app.icon_url %}
-            <img src="{{ icon }}" alt="" width="52" height="52" loading="lazy" referrerpolicy="no-referrer">
-            {% else %}<span class="catalog-emblem" aria-hidden="true">{{ app.badge }}</span>{% endif %}
+            <img src="{{ icon }}" alt="" width="76" height="76" loading="lazy" referrerpolicy="no-referrer">
+            {% else %}<span aria-hidden="true">{{ app.badge }}</span>{% endif %}
+            </span>
             <span><strong>{{ app.title }}</strong><small>{{ app.description }}</small><small>{{ app.developer }}</small><small>{{ app.package_name }}</small></span>
             {% if signed_in %}<input type="checkbox" name="app:{{ app.package_name }}" value="{{ app.title }}" aria-label="Select {{ app.title }}">{% endif %}
         </label>

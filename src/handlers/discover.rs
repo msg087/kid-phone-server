@@ -19,6 +19,8 @@ pub struct DiscoverQuery {
     q: String,
     #[serde(default = "default_source")]
     source: String,
+    #[serde(default)]
+    recent: bool,
 }
 
 fn default_source() -> String {
@@ -32,6 +34,8 @@ pub struct SelectRequest {
 
 #[derive(Serialize)]
 pub struct DiscoverApp {
+    icon_url: Option<String>,
+    added_at: Option<String>,
     package_name: String,
     title: String,
     developer: String,
@@ -40,6 +44,9 @@ pub struct DiscoverApp {
 
 #[derive(sqlx::FromRow)]
 struct CatalogApp {
+    icon_url: Option<String>,
+    added_at: String,
+    developer: Option<String>,
     id: i64,
     package_name: String,
     title: String,
@@ -74,14 +81,14 @@ pub async fn search(
     }
 
     match query.source.as_str() {
-        "catalog" => catalog_search(&state, device.id, q).await,
+        "catalog" => catalog_search(&state, device.id, q, query.recent).await,
         "play" => play_search(&state, device.id, q, q.is_empty()).await,
         "collection" => play_search(&state, device.id, q, true).await,
         "requests" => {
             // A decision is history, not permission to install or proof of delivery.
             // Device identity comes only from the bearer token.
-            let rows = sqlx::query_as::<_, (String, String, String, String)>(
-                "SELECT package_name, title, developer, status FROM app_requests
+            let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>)>(
+                "SELECT package_name, title, developer, status, play_icon_url FROM app_requests
                  WHERE device_id = ? ORDER BY (status = 'pending') DESC, id DESC LIMIT 50",
             )
             .bind(device.id)
@@ -90,7 +97,8 @@ pub async fn search(
             match rows {
                 Ok(rows) => Json(
                     rows.into_iter()
-                        .map(|(package_name, title, developer, status)| DiscoverApp {
+                        .map(|(package_name, title, developer, status, icon_url)| DiscoverApp {
+                            icon_url, added_at: None,
                             package_name,
                             title,
                             developer,
@@ -113,10 +121,11 @@ pub async fn search(
     }
 }
 
-async fn catalog_search(state: &AppState, device_id: i64, q: &str) -> Response {
+async fn catalog_search(state: &AppState, device_id: i64, q: &str, recent: bool) -> Response {
     let like = format!("%{}%", escape_like(q));
     let apps = sqlx::query_as::<_, CatalogApp>(
-        "SELECT t.id, t.package_name, t.name AS title, r.id IS NOT NULL AS eligible, a.status AS request_status
+        "SELECT t.id, t.package_name, t.name AS title, r.id IS NOT NULL AS eligible, a.status AS request_status,
+          t.play_icon_url AS icon_url, t.play_developer AS developer, coalesce(t.family_added_at,t.created_at) AS added_at
          FROM tracked_apps t LEFT JOIN child_catalog_releases r ON r.id=t.id
          LEFT JOIN app_requests a ON a.package_name=t.package_name AND a.device_id=?
          WHERE t.enabled AND NOT t.is_launcher AND t.package_name NOT IN ('', 'com.kidslauncher.mdm')
@@ -124,7 +133,7 @@ async fn catalog_search(state: &AppState, device_id: i64, q: &str) -> Response {
                 (SELECT 1 FROM device_tracked_apps d WHERE d.tracked_app_id=t.id AND d.device_id=?))
            AND t.package_name NOT IN (SELECT package_name FROM device_self_install_blocks WHERE device_id = ?)
            AND (t.name LIKE ? ESCAPE '\\' OR t.package_name LIKE ? ESCAPE '\\')
-         ORDER BY title COLLATE NOCASE
+         ORDER BY CASE WHEN ? THEN coalesce(t.family_added_at,t.created_at) END DESC, title COLLATE NOCASE, t.id
          LIMIT 50",
     )
     .bind(device_id)
@@ -132,6 +141,7 @@ async fn catalog_search(state: &AppState, device_id: i64, q: &str) -> Response {
     .bind(device_id)
     .bind(&like)
     .bind(&like)
+    .bind(recent)
     .fetch_all(&state.db)
     .await;
 
@@ -152,7 +162,9 @@ async fn catalog_search(state: &AppState, device_id: i64, q: &str) -> Response {
             .map(|app| DiscoverApp {
                 package_name: app.package_name,
                 title: app.title,
-                developer: String::new(),
+                developer: app.developer.unwrap_or_default(),
+                icon_url: app.icon_url,
+                added_at: Some(app.added_at),
                 action: if selected.contains(&app.id) {
                     "installing"
                 } else if app.eligible {
@@ -240,6 +252,8 @@ async fn play_search(state: &AppState, device_id: i64, q: &str, browse: bool) ->
                 package_name: app.package_name,
                 title: app.title,
                 developer: app.developer,
+                icon_url: app.icon_url,
+                added_at: None,
             })
             .collect::<Vec<_>>(),
     )
@@ -353,13 +367,15 @@ async fn select_or_request(
         return Ok(None);
     };
     let request_id: i64 = sqlx::query_scalar(
-        "INSERT INTO app_requests (device_id, package_name, title, developer)
-         VALUES (?, ?, ?, ?) RETURNING id",
+        "INSERT INTO app_requests (device_id, package_name, title, developer, play_icon_url)
+         VALUES (?, ?, ?, ?, coalesce(?,(SELECT play_icon_url FROM tracked_apps WHERE package_name=? AND family_catalog LIMIT 1))) RETURNING id",
     )
     .bind(device_id)
     .bind(package)
     .bind(title)
     .bind(developer)
+    .bind(listing.and_then(|app| app.icon_url.as_deref()))
+    .bind(package)
     .fetch_one(&mut *tx)
     .await?;
     crate::handlers::parent_events::record_request_event(
@@ -372,6 +388,7 @@ async fn select_or_request(
     )
     .await?;
     tx.commit().await?;
+    super::inbox_socket::committed();
     Ok(Some(StatusCode::NO_CONTENT))
 }
 
@@ -560,15 +577,29 @@ mod tests {
 
         sqlx::query("INSERT INTO tracked_apps(name,package_name,github_repo,family_catalog) VALUES ('Family puzzle','org.example.puzzle','',1)")
             .execute(&db).await.unwrap();
-        let catalog = super::catalog_search(&state, 2, "puzzle").await;
+        let catalog = super::catalog_search(&state, 2, "puzzle", true).await;
         let body = axum::body::to_bytes(catalog.into_body(), 4096).await.unwrap();
         let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(rows[0]["action"], "ask");
         assert_eq!(super::select_or_request(&state, 2, "org.example.puzzle", None).await.unwrap(), Some(StatusCode::NO_CONTENT));
-        let catalog = super::catalog_search(&state, 2, "puzzle").await;
+        let catalog = super::catalog_search(&state, 2, "puzzle", false).await;
         let body = axum::body::to_bytes(catalog.into_body(), 4096).await.unwrap();
         let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(rows[0]["action"], "asked");
+        sqlx::query("INSERT INTO tracked_apps(name,package_name,github_repo,created_at,play_icon_url,play_developer) VALUES \
+            ('Zebra puzzle','org.example.zebra','','2099-01-01','https://play-lh.googleusercontent.com/test','Example studio')")
+            .execute(&db).await.unwrap();
+        for (recent, first) in [(true, "Zebra puzzle"), (false, "Family puzzle")] {
+            let response = super::catalog_search(&state, 2, "puzzle", recent).await;
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let cards: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(cards[0]["title"], first);
+            if recent {
+                assert_eq!(cards[0]["icon_url"], "https://play-lh.googleusercontent.com/test");
+                assert_eq!(cards[0]["developer"], "Example studio");
+                assert_eq!(cards[0]["added_at"], "2099-01-01");
+            }
+        }
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM device_tracked_apps WHERE device_id=2")
             .fetch_one(&db).await.unwrap(), 0);
     }

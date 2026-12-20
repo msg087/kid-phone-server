@@ -86,6 +86,7 @@
         {% for app in apps %}
         <section class="permission-app" id="package-{{ app.package }}">
             <h3>{{ app.name }}{% if app.preinstalled %} · Preinstalled{% endif %}</h3>
+            <a href="/devices/{{ device.id }}/network#network-{{ app.package }}">Network access &amp; data usage</a>
             {% if app.needs_inventory %}<p class="subtitle">This phone hasn’t reported the app’s permissions yet. Sync with launcher 0.59.2 or newer.</p>
             {% else if app.manageable_categories.is_empty() %}<p class="subtitle">No supported runtime permissions reported for this app.</p>{% endif %}
             {% for category in app.manageable_categories %}

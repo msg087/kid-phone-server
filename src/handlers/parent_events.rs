@@ -66,6 +66,7 @@ struct InboxTemplate {
 #[derive(Template)]
 #[template(path = "parent_alerts.html")]
 struct AlertsTemplate {
+    native_android: bool,
     title: String,
     csrf_token: String,
     vapid_public_key: Option<String>,
@@ -173,10 +174,27 @@ pub async fn inbox(
     .into_response()
 }
 
+/// A small authenticated watermark for Android notifications. Family details stay in the inbox.
+pub async fn notification_cursor(
+    State(state): State<AppState>,
+    Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
+) -> Response {
+    let latest: Result<i64, _> = sqlx::query_scalar("SELECT coalesce(max(id),0) FROM parent_events")
+        .fetch_one(&state.db).await;
+    match latest {
+        Ok(id) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({"account": admin.id, "latest": id})),
+        ).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 pub async fn alerts(
     State(state): State<AppState>,
     Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
     session: Session,
+    headers: HeaderMap,
 ) -> Response {
     let csrf_token = match session.get::<String>("parent_alerts_csrf").await {
         Ok(Some(token)) => token,
@@ -210,6 +228,8 @@ pub async fn alerts(
         .filter(|key| valid_base64url(key, MAX_KEY_LEN));
     Html(
         AlertsTemplate {
+            native_android: headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok())
+                .is_some_and(|agent| agent.split_ascii_whitespace().any(|part| part == "KidsMDMParentAndroid")),
             title: "Parent alerts".to_string(),
             csrf_token,
             configured: vapid_public_key.is_some()
@@ -895,6 +915,7 @@ pub async fn ingest(
         tracing::error!("committing parent event batch: {error}");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    super::inbox_socket::committed();
     Json(EventBatchResult {
         accepted_event_ids,
         rejected_events,

@@ -21,16 +21,23 @@
     </section>
     {% endif %}
     {% if apps.is_empty() %}
-    <p class="empty-state">No saved apps yet. On your Android phone, open a Google Play listing and choose Share → Kids MDM Parent: Save app.</p>
+    <p class="empty-state">No saved apps yet. In Google Play, choose Share → Kids MDM Parent: Download app. The server fetches the app; choose a device here later.</p>
     {% else %}
     <p>Select up to 30 saved apps, choose a destination, then apply once.</p>
     <form method="post" action="/apps/play/selection">
         <div class="catalog-results">
         {% for app in apps %}
-            <div class="card">
-                <label><input type="checkbox" name="app:{{ app.0 }}" value="{{ app.1 }}"> <strong>{{ app.1 }}</strong></label>
-                <p class="hint" style="overflow-wrap:anywhere">{{ app.0 }}</p>
-                <button class="button-small button-secondary" form="remove-{{ loop.index }}" aria-label="Remove {{ app.1 }} from saved apps">Remove</button>
+            <div class="catalog-choice saved-choice">
+                <label>
+                    <span class="store-cover">{% if let Some(icon) = app.icon_url %}
+                    <img src="{{ icon }}" alt="" width="76" height="76" loading="lazy" referrerpolicy="no-referrer">
+                    {% else %}<span aria-hidden="true">▦</span>{% endif %}</span>
+                    <input type="checkbox" name="app:{{ app.package_name }}" value="{{ app.title }}"> <strong>{{ app.title }}</strong>
+                </label>
+                <p class="hint" style="overflow-wrap:anywhere">{{ app.package_name }}</p>
+                {% if let Some(id) = app.track %}<p><a href="/apps/tracked/{{ id }}">{{ app.download_status }} · Details</a></p>
+                {% else %}<p class="hint">{{ app.download_status }}</p>{% endif %}
+                <button class="button-small button-secondary" form="remove-{{ loop.index }}" aria-label="Remove {{ app.title }} from saved apps">Remove</button>
             </div>
         {% endfor %}
         </div>
@@ -47,7 +54,7 @@
     </form>
     {% for app in apps %}
     <form hidden id="remove-{{ loop.index }}" method="post" action="/apps/saved/remove">
-        <input type="hidden" name="package_name" value="{{ app.0 }}">
+        <input type="hidden" name="package_name" value="{{ app.package_name }}">
     </form>
     {% endfor %}
     {% endif %}

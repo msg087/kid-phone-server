@@ -1,0 +1,24 @@
+<!doctype html><html lang="en"><head>{% include "partials/head.html" %}</head><body>
+{% include "partials/app_header.html" %}
+<main class="container permissions-page">
+<a href="/devices/{{ id }}">Back to device</a><h1>{{ title }}</h1>
+<form method="post" class="card">
+<h2>Permission sets {% if enabled %}· On{% else %}· Off{% endif %}</h2>
+<p>Assign apps to a set to allow only its selected runtime permissions. Unassigned apps, including new installs, default to <strong>Deny all</strong>. Device camera and microphone blocks still apply.</p>
+{% if enabled %}<p>Set rules replace the advanced app rules while enabled.</p><button name="action" value="disable">Switch back to advanced rules</button>
+{% else %}<p>Your existing rules are active. Prepare the sets and assignments below, then turn them on.</p><button name="action" value="enable">Enable sets &amp; deny everything else</button>{% endif %}
+</form>
+<section class="card"><h2>Edit sets</h2>
+{% for set in sets %}<details class="permission-details"><summary>{{ set.name }} · {{ set.allowed.len() }} allowed</summary>
+<form method="post"><input type="hidden" name="slot" value="{{ set.slot }}"><label>Set name <input name="name" maxlength="60" required value="{{ set.name }}"></label>
+<fieldset><legend>Allow these permissions</legend>{% for p in permissions %}<label class="checkbox-row"><input type="checkbox" name="perm:{{ p.0 }}"{% if set.allowed.contains(p.0.as_str()) %} checked{% endif %}> {{ p.1 }}</label>{% endfor %}</fieldset><button name="action" value="set">Save set</button></form></details>{% endfor %}
+</section>
+<section class="card"><h2>Assign apps</h2>
+{% if apps.is_empty() %}<p>Waiting for an app inventory from this device.</p>{% else %}
+<form method="post" id="assign-sets"><label>Find apps <input type="search" id="set-search" placeholder="App name or package"></label>
+<div class="set-apps">{% for app in apps %}<label class="checkbox-row" data-app-row title="{{ app.package }}"><input type="checkbox" name="app:{{ app.package }}"><span>{{ app.label }}</span><small>{{ app.set }}</small></label>{% endfor %}</div>
+<p id="set-count" role="status"></p>
+<label>Set for selected apps <select name="slot"><option value="0">Deny all</option>{% for set in sets %}<option value="{{ set.slot }}">{{ set.name }}</option>{% endfor %}</select></label>
+<button name="action" value="assign">Save assignments</button></form>{% endif %}
+</section><a href="/devices/{{ id }}/permissions/advanced">Advanced rules, hardware switches &amp; phone results</a>
+</main><script src="/static/permission-sets.js" defer></script></body></html>

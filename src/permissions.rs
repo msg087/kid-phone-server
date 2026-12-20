@@ -89,6 +89,7 @@ impl Default for PermissionState {
 /// policy inherited a granted or denied state.
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct PermissionPolicy {
+    pub deny_unlisted: bool,
     pub default_state: PermissionState,
     pub camera_disabled: bool,
     pub microphone_disabled: bool,
@@ -115,6 +116,7 @@ pub fn compose_policy(
         apps.entry(package).or_default().insert(permission, state);
     }
     PermissionPolicy {
+        deny_unlisted: false,
         default_state,
         camera_disabled,
         microphone_disabled,

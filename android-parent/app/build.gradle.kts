@@ -10,8 +10,8 @@ android {
         applicationId = "com.kidsmdm.parent"
         minSdk = 30
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.2"
         val host = providers.gradleProperty("parentHost").getOrElse("kids-mdm.gannettsolutions.io")
         require(host.matches(Regex("[a-z0-9]+(?:[.-][a-z0-9]+)*"))) { "parentHost must be a DNS hostname" }
         buildConfigField("String", "PARENT_HOST", "\"$host\"")
@@ -24,3 +24,5 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
+
+dependencies { implementation("com.squareup.okhttp3:okhttp:4.12.0") }

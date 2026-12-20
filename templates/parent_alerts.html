@@ -7,6 +7,14 @@
     {% include "partials/app_header.html" %}
     <main class="container" id="parent-alerts" data-csrf="{{ csrf_token }}" {% match vapid_public_key %}{% when Some with (key) %}data-vapid-public-key="{{ key }}"{% when None %}{% endmatch %}>
         <div class="page-header"><h1>Parent alerts</h1></div>
+        {% if native_android %}
+        <section class="card">
+            <h2>Android notifications</h2>
+            <p>The parent app stays connected directly to this server. If alerts are delayed while the phone is idle, allow unrestricted battery use for Kids MDM Parent. Browser subscriptions below deliver separate alerts.</p>
+            <a class="button-small" href="/settings/alerts/android">Open Android notification settings</a>
+            <a class="button-small" href="/settings/alerts/battery">Battery settings</a>
+        </section>
+        {% else %}
         {% if configured %}
         <p id="alert-status">Alerts are optional. Enable them from this browser only after reviewing the browser permission prompt.</p>
         <button type="button" id="enable-alerts">Enable alerts on this browser</button>
@@ -14,6 +22,7 @@
         <p class="empty-state">Alerts are not configured. The parent inbox remains available.</p>
         {% endif %}
         <p>On iPhone or iPad, install this site to the Home Screen before enabling alerts. Delivery can be delayed or suppressed by browser and operating-system settings.</p>
+        {% endif %}
         <h2>Subscribed browsers</h2>
         {% if subscriptions.is_empty() %}
         <p class="empty-state">No active browser subscriptions.</p>

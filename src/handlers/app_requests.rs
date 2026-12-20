@@ -327,6 +327,7 @@ pub async fn decide(
         )
             .into_response();
     }
+    super::inbox_socket::committed();
     if should_nudge {
         let _ = state.command_notify.send(request.device_id);
     }

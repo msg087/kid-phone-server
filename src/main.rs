@@ -296,6 +296,10 @@ async fn main() {
         )
         .route(
             "/devices/{id}/permissions",
+            get(handlers::permission_sets::page).post(handlers::permission_sets::save),
+        )
+        .route(
+            "/devices/{id}/permissions/advanced",
             get(handlers::permissions::show_device_permissions),
         )
         .route(
@@ -373,6 +377,7 @@ async fn main() {
         )
         .route("/devices/{id}/command/ring", post(handlers::locate::ring))
         .route("/devices/{id}/volume", post(handlers::locate::set_volume))
+        .route("/devices/{id}/network", get(handlers::network::page).post(handlers::network::save))
         .route("/devices/{id}/volume-limits", post(handlers::locate::volume_limits))
         .route(
             "/devices/{id}/command/stop-ring",
@@ -516,6 +521,8 @@ async fn main() {
         .route("/apps/requests", get(handlers::app_requests::inbox))
         .route("/apps/requests/{id}", post(handlers::app_requests::decide))
         .route("/inbox", get(handlers::parent_events::inbox))
+        .route("/api/parent/notification-cursor", get(handlers::parent_events::notification_cursor))
+        .route("/api/parent/inbox-socket", get(handlers::inbox_socket::connect))
         .route("/inbox/{id}", get(handlers::parent_events::detail))
         .route("/settings/alerts", get(handlers::parent_events::alerts))
         .route(
@@ -531,6 +538,7 @@ async fn main() {
             get(handlers::google_play::add_form).post(handlers::google_play::add_app),
         )
         .route("/apps/play/selection", post(handlers::google_play::add_selected))
+        .route("/apps/play/share", post(handlers::google_play::receive_share))
         .route("/apps/saved", get(handlers::google_play::saved_apps).post(handlers::google_play::save_bookmark))
         .route("/apps/saved/remove", post(handlers::google_play::remove_bookmark))
         .route(

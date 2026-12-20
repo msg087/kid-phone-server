@@ -777,11 +777,19 @@ async fn sync_play_app(state: &AppState, app: &TrackedApp) -> Result<(), String>
     set_progress(app.id, "Asking Google Play for the latest version…", None);
     let listing = crate::play::lookup(state, &app.package_name).await?;
 
-    sqlx::query("UPDATE tracked_apps SET last_checked_at = datetime('now') WHERE id = ?")
-        .bind(app.id)
-        .execute(&state.db)
-        .await
-        .ok();
+    // A phone share can be accepted before Play supplies the display name.
+    // Replace only package-name placeholders; preserve parent-edited labels.
+    if !listing.title.trim().is_empty() {
+        let title: String = listing.title.trim().chars().take(120).collect();
+        sqlx::query("UPDATE saved_play_apps SET title=? WHERE package_name=? AND title=package_name")
+            .bind(&title).bind(&app.package_name).execute(&state.db).await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE tracked_apps SET name=? WHERE id=? AND name=package_name")
+            .bind(&title).bind(app.id).execute(&state.db).await.map_err(|e| e.to_string())?;
+    }
+
+    sqlx::query("UPDATE tracked_apps SET last_checked_at=datetime('now'),play_icon_url=coalesce(?,play_icon_url),play_developer=? WHERE id=?")
+        .bind(&listing.icon_url).bind(&listing.developer).bind(app.id).execute(&state.db).await
+        .map_err(|e| e.to_string())?;
 
     let tag = format!("{} ({})", listing.version_name, listing.version_code);
     let key = release_key(&tag, None);

@@ -1,0 +1,25 @@
+<!doctype html><html lang="en"><head>{% include "partials/head.html" %}</head><body>
+{% include "partials/app_header.html" %}
+<main class="container"><a href="/devices/{{ id }}">Back to device</a><h1>{{ title }}</h1>
+<section class="card"><h2>Network activity</h2>
+{% if let Some(report) = usage %}
+<p>Device since boot: <strong>{{ self::mb(report.boot_up) }} up · {{ self::mb(report.boot_down) }} down</strong></p>
+<p>Last report {{ received }} UTC · {{ report.state }}. App totals cover the last 24 hours of Android Wi-Fi and mobile accounting. Shared UIDs are counted once.</p>
+<p>Network policy: {{ report.enforcement }}</p>
+<table><thead><tr><th>App / UID</th><th>Upload</th><th>Download</th></tr></thead><tbody>
+{% for row in report.apps %}<tr><td style="overflow-wrap:anywhere">{{ row.name }}</td><td>{{ self::mb(row.up) }}</td><td>{{ self::mb(row.down) }}</td></tr>{% endfor %}
+</tbody></table>
+{% else %}<p>Waiting for a network report from an updated launcher.</p>{% endif %}</section>
+<section class="card"><h2>Per-app network access</h2>
+<p>Choose unrestricted, blocked, or a launch window. Opening the app again during the window does not extend it.</p>
+<p>Restrictions cover ordinary networks using Android’s enterprise-only routing policy. A matching enterprise network is not blocked. Shared or protected system UIDs cannot be restricted independently.</p>
+<details><summary>Change all currently installed, manageable apps</summary>
+<form method="post" action="/devices/{{ id }}/network"><input type="hidden" name="package" value="*">
+<select name="mode" aria-label="Bulk network mode"><option value="allow">Unrestricted</option><option value="block">Blocked</option><option value="timed">Launch window</option></select>
+<label>Window (minutes) <input type="number" name="minutes" min="1" max="1440" value="10" required></label><button>Apply to all listed installed apps</button></form></details>
+{% for app in settings %}<form id="network-{{ app.0 }}" method="post" class="device-card" action="/devices/{{ id }}/network">
+<input type="hidden" name="package" value="{{ app.0 }}"><strong>{{ app.1 }}</strong><small>{{ app.0 }}</small>
+<a href="/devices/{{ id }}/permissions#package-{{ app.0 }}">Manage app permissions</a>
+<select name="mode" aria-label="Network access for {{ app.1 }}"><option value="allow"{% if app.2 < 0 %} selected{% endif %}>Unrestricted</option><option value="block"{% if app.2 == 0 %} selected{% endif %}>Blocked</option><option value="timed"{% if app.2 > 0 %} selected{% endif %}>Launch window</option></select>
+<label>Window (minutes) <input type="number" min="1" max="1440" name="minutes" value="{% if app.2 > 0 %}{{ app.2 }}{% else %}10{% endif %}" required></label><button>Apply</button></form>{% endfor %}
+</section></main></body></html>

@@ -38,7 +38,31 @@
 .storefront .catalog-topics { margin: 1rem 0; }
 .catalog-interests { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; margin-bottom: 1rem; }
 .storefront .catalog-topics a[aria-current] { color: white; background: var(--color-primary-hover); }
-.storefront .catalog-results { grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
+.container.storefront { max-width: 1080px; }
+.storefront .catalog-results { grid-template-columns: repeat(auto-fill, minmax(min(100%, 10rem), 1fr)); }
+.storefront .catalog-choice {
+    display: flex; flex-direction: column; align-items: stretch; position: relative;
+    gap: .6rem; padding: .65rem; box-shadow: var(--shadow);
+}
+.store-cover {
+    display: grid; place-items: center; height: 6.5rem; border-radius: .7rem;
+    background: #34557a; color: white; font-size: 2.25rem;
+}
+.catalog-choice:nth-child(4n+2) .store-cover { background: #624987; }
+.catalog-choice:nth-child(4n+3) .store-cover { background: #32685b; }
+.catalog-choice:nth-child(4n) .store-cover { background: #825238; }
+.store-cover img { width: 76px; height: 76px; object-fit: contain; }
+.storefront .catalog-choice input[type=checkbox] {
+    position: absolute; inset: 1rem 1rem auto auto; margin: 0;
+}
+.storefront .saved-choice label { margin: 0; }
+.storefront .saved-choice .store-cover { margin-bottom: .65rem; }
+.storefront .saved-choice p { margin: .15rem 0; }
+.storefront .saved-choice button { margin-top: auto; }
+@media (max-width: 480px) {
+    .storefront .catalog-results { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    .storefront .catalog-choice { overflow-wrap: anywhere; }
+}
 .storefront .catalog-emblem { font-size: 1.5rem; padding: .5rem; }
 .catalog-choice {
     display: grid; grid-template-columns: 52px minmax(0,1fr) auto; align-items: center;
@@ -677,3 +701,7 @@ button[disabled] {
 }
 .app-checkbox-list [hidden] { display: none; }
 .permission-app { scroll-margin-top: 5rem; }
+.set-apps { max-height: 16rem; overflow-y: auto; }
+.set-apps label { padding: .35rem 0; margin: 0; border-bottom: 1px solid #ccc; }
+.set-apps label[hidden] { display: none; }
+.set-apps small { margin-left: auto; }

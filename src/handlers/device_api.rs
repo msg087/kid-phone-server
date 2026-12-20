@@ -210,9 +210,12 @@ pub async fn policy(
              AND (command != 'wipe' OR (? AND wipe_admin_id IS NOT NULL AND state='pending' AND expires_at IS NOT NULL)) ORDER BY requested_at ASC LIMIT 1",
         ).bind(device.id).bind(device.id).bind(online_wipe).fetch_optional(&mut *tx).await?;
         let pending_command = pending.map(|cmd| PendingCommand { id: cmd.id, command: cmd.command, command_uuid: cmd.command_uuid, expires_at: cmd.expires_at });
+        let network_rules = sqlx::query_as::<_,(String,i64)>("SELECT package_name,minutes FROM device_network_rules WHERE device_id=?")
+            .bind(device.id).fetch_all(&mut *tx).await?.into_iter().collect();
         tx.commit().await?;
         let vpn_bypass_packages = policy.vpn_bypass_packages();
         Ok(PolicyResponse {
+            network_rules,
             speaker_max: policy.speaker_max, wired_max: policy.wired_max, bluetooth_max: policy.bluetooth_max,
             allowlist, policy_state, app_access_mode, policy_revision, policy_epoch,
             weekday_start_minutes, weekday_end_minutes, weekend_start_minutes, weekend_end_minutes,
@@ -297,6 +300,17 @@ async fn permission_policy_for_device_transaction(
         })
         .unwrap_or((PermissionState::Default, false, false));
 
+    let strict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_policy WHERE device_id=? AND permission_sets_enabled)")
+        .bind(device_id).fetch_one(&mut **transaction).await?;
+    if strict {
+        let grants = sqlx::query_as::<_, (String,String)>("SELECT a.package_name,j.value FROM permission_set_assignments a JOIN resolved_permission_sets s USING(device_id,slot), json_each(s.allowed) j WHERE a.device_id=?")
+            .bind(device_id).fetch_all(&mut **transaction).await?;
+        let mut policy = permissions::compose_policy(PermissionState::Denied, camera_disabled, microphone_disabled,
+            permissions::RUNTIME_PERMISSIONS.iter().map(|p| (p.to_string(),PermissionState::Denied)), [],
+            grants.into_iter().map(|(pkg,p)| (pkg,p,PermissionState::Granted)));
+        policy.deny_unlisted = true;
+        return Ok(policy);
+    }
     let defaults: Vec<(String, PermissionState)> = sqlx::query_as::<_, (String, String)>(
         "SELECT permission, state FROM device_permission_defaults WHERE device_id = ?",
     )
@@ -531,6 +545,13 @@ pub async fn status(
         .as_ref()
         .and_then(|apps| serde_json::to_string(apps).ok());
 
+    if let Some(usage) = &report.network_usage {
+        if !usage.valid() { return StatusCode::BAD_REQUEST.into_response(); }
+        if sqlx::query("INSERT INTO device_network_reports(device_id,report) VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET report=excluded.report,received_at=CURRENT_TIMESTAMP")
+            .bind(device.id).bind(serde_json::to_string(usage).unwrap_or_default()).execute(&state.db).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
     let status_write = sqlx::query(
         "INSERT INTO device_status \
          (device_id, lock_reason, kiosk_engaged, installed_apps_json, app_version, app_version_code, \

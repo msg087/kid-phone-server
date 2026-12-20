@@ -348,7 +348,7 @@ pub async fn bootstrap_admin(db: &sqlx::SqlitePool) {
 #[derive(Clone)]
 pub struct CurrentAdmin(pub AdminUser);
 
-async fn load_active_admin(state: &AppState, session: &Session) -> Option<AdminUser> {
+pub(crate) async fn load_active_admin(state: &AppState, session: &Session) -> Option<AdminUser> {
     let admin_id: i64 = session.get("admin_id").await.ok().flatten()?;
     let session_version: i64 = session.get("auth_version").await.ok().flatten()?;
     sqlx::query_as::<_, AdminUser>("SELECT * FROM admin_users WHERE id = ? AND auth_version = ?")

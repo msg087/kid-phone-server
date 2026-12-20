@@ -204,7 +204,7 @@ pub async fn add_form(
         results: Vec::new(),
         topics: play::STORE_TOPICS,
         collection: query.collection.clone(),
-        load_live: signed_in && query.q.trim().is_empty() && !query.live,
+        load_live: signed_in && query.q.trim().is_empty() && !query.live && query.collection != "recent",
         heading: if query.q.trim().is_empty() {
             play::STORE_TOPICS.iter().find(|(id, _, _)| *id == query.collection)
                 .map(|(_, label, _)| *label).unwrap_or("Featured apps").to_owned()
@@ -215,7 +215,21 @@ pub async fn add_form(
         existing: None,
         error: String::new(),
     };
-    if template.query.is_empty() || !signed_in {
+    if query.collection == "recent" && template.query.is_empty() {
+        template.heading = "Recently added to your family catalog".into();
+        let rows: Result<Vec<(String, String, Option<String>, Option<String>)>, _> = sqlx::query_as(
+            "SELECT package_name,name,play_developer,play_icon_url FROM tracked_apps WHERE family_catalog AND enabled AND NOT is_launcher AND package_name!='' ORDER BY coalesce(family_added_at,created_at) DESC,id DESC LIMIT 30",
+        ).fetch_all(&state.db).await;
+        match rows {
+            Ok(rows) => {
+                template.results = rows.into_iter().map(|(package_name,title,developer,icon_url)| play::SearchApp {
+                    package_name, title, developer: developer.unwrap_or_default(), icon_url, badge: "▦", description: "",
+                }).collect();
+                if template.results.is_empty() { template.error = "Your family catalog is empty. Explore Featured to find your first app.".into(); }
+            }
+            Err(_) => template.error = "The family catalog could not be loaded.".into(),
+        }
+    } else if template.query.is_empty() || !signed_in {
         template.results = play::parent_picks(&query.collection, &template.query);
         if signed_in && query.live {
             match play::browse(&state, &query.collection).await {
@@ -292,9 +306,18 @@ pub struct SharedListing {
 struct SavedAppsTemplate {
     title: &'static str,
     preview: Option<(String, String)>,
-    apps: Vec<(String, String)>,
+    apps: Vec<SavedListing>,
     devices: Vec<(i64, String)>,
     store_devices: Vec<(i64, String)>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SavedListing {
+    icon_url: Option<String>,
+    package_name: String,
+    title: String,
+    track: Option<i64>,
+    download_status: String,
 }
 
 fn valid_bookmark(package: &str) -> bool {
@@ -305,12 +328,18 @@ fn valid_bookmark(package: &str) -> bool {
 pub async fn saved_apps(
     State(state): State<AppState>, Query(shared): Query<SharedListing>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let apps: Vec<(String, String)> = sqlx::query_as(
-        "SELECT package_name,title FROM saved_play_apps ORDER BY saved_at DESC,title,package_name",
+    let apps: Vec<SavedListing> = sqlx::query_as(
+        "SELECT s.package_name,s.title,t.id AS track,t.play_icon_url AS icon_url, CASE \
+         WHEN t.id IS NULL THEN 'Saved only' WHEN NOT t.enabled THEN 'Tracking disabled' \
+         WHEN t.last_check_error IS NOT NULL AND t.last_check_error != '' THEN 'Download check failed' \
+         WHEN t.pending_release_tag IS NOT NULL THEN 'Downloaded · pending release' \
+         WHEN t.latest_release_tag IS NOT NULL THEN 'Published' ELSE 'Waiting for download' END AS download_status \
+         FROM saved_play_apps s LEFT JOIN tracked_apps t ON t.id=(SELECT min(id) FROM tracked_apps WHERE package_name=s.package_name) \
+         ORDER BY s.saved_at DESC,s.title,s.package_name",
     ).fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let preview = if let Some(package) = shared.package {
         if !valid_bookmark(&package) { return Err(StatusCode::BAD_REQUEST); }
-        let known = apps.iter().find(|(id, _)| id == &package).map(|(_, title)| title.clone())
+        let known = apps.iter().find(|app| app.package_name == package).map(|app| app.title.clone())
             .or_else(|| play::parent_picks("", "").into_iter().find(|a| a.package_name == package).map(|a| a.title));
         let title = match known {
             Some(title) => title,
@@ -343,6 +372,47 @@ pub async fn save_bookmark(
 
 #[derive(Deserialize)]
 pub struct RemoveBookmark { package_name: String }
+
+/// An Android share queues acquisition, not a device assignment. Keep an existing
+/// track's source, signing history, visibility, and permissions intact.
+pub async fn receive_share(
+    State(state): State<AppState>, Form(app): Form<RemoveBookmark>,
+) -> Result<StatusCode, (StatusCode, &'static str)> {
+    let package = app.package_name;
+    if !valid_bookmark(&package) {
+        return Err((StatusCode::BAD_REQUEST, "Not a supported Play listing."));
+    }
+    if !play::settings(&state).await.signed_in() {
+        return Err((StatusCode::CONFLICT, "Connect Google Play in the parent settings first."));
+    }
+    let id = save_shared_track(&state.db, &package).await?;
+    crate::handlers::tracked_apps::start_check(&state, id);
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn save_shared_track(db: &sqlx::SqlitePool, package: &str) -> Result<i64, (StatusCode, &'static str)> {
+    let db_error = |_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not queue the download.");
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    let existing: Option<(i64, String, String, bool, bool)> = sqlx::query_as(
+        "SELECT id,name,source_type,enabled,is_launcher FROM tracked_apps WHERE package_name=? ORDER BY id LIMIT 1",
+    ).bind(package).fetch_optional(&mut *tx).await.map_err(db_error)?;
+    let (id, title) = match existing {
+        Some((id, name, source, true, false)) if source == "play" => (id, name),
+        Some(_) => return Err((StatusCode::CONFLICT, "This package already has a different or disabled source.")),
+        None => {
+            let title = play::parent_picks("", "").into_iter().find(|a| a.package_name == package)
+                .map(|a| a.title).unwrap_or_else(|| package.to_owned());
+            let id = sqlx::query_scalar("INSERT INTO tracked_apps(name,package_name,github_repo,source_type,hold_days,family_catalog,self_selection_enabled) \
+                VALUES (?,?, '','play',0,0,0) RETURNING id")
+                .bind(&title).bind(package).fetch_one(&mut *tx).await.map_err(db_error)?;
+            (id, title)
+        }
+    };
+    sqlx::query("INSERT INTO saved_play_apps(package_name,title) VALUES (?,?) ON CONFLICT(package_name) DO NOTHING")
+        .bind(package).bind(title).execute(&mut *tx).await.map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(id)
+}
 
 pub async fn remove_bookmark(
     State(state): State<AppState>, Form(app): Form<RemoveBookmark>,
@@ -507,6 +577,23 @@ async fn add_family_play_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn repeated_phone_shares_prepare_one_private_track_without_assignments() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let pkg = "org.khanacademy.android";
+        let id = save_shared_track(&db, pkg).await.unwrap();
+        assert_eq!(save_shared_track(&db, pkg).await.unwrap(), id);
+        let flags: (i64, i64, i64) = sqlx::query_as("SELECT enabled,family_catalog,self_selection_enabled FROM tracked_apps WHERE id=? AND source_type='play'")
+            .bind(id).fetch_one(&db).await.unwrap();
+        assert_eq!(flags, (1, 0, 0));
+        for (table, expected) in [("saved_play_apps", 1), ("store_device_apps", 0), ("device_tracked_apps", 0)] {
+            assert_eq!(sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}")).fetch_one(&db).await.unwrap(), expected);
+        }
+        sqlx::query("UPDATE tracked_apps SET enabled=0 WHERE id=?").bind(id).execute(&db).await.unwrap();
+        assert_eq!(save_shared_track(&db, pkg).await.unwrap_err().0, StatusCode::CONFLICT);
+    }
 
     #[tokio::test]
     async fn browse_selection_is_atomic_and_scoped_to_the_chosen_destination() {

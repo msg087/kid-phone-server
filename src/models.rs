@@ -436,6 +436,7 @@ pub struct EnrollResponse {
 
 #[derive(Serialize)]
 pub struct PolicyResponse {
+    pub network_rules: std::collections::BTreeMap<String,i64>,
     pub speaker_max: i64,
     pub wired_max: i64,
     pub bluetooth_max: i64,
@@ -544,6 +545,7 @@ pub struct PendingCommand {
 
 #[derive(Deserialize)]
 pub struct StatusReportRequest {
+    pub network_usage: Option<crate::handlers::network::Usage>,
     pub media_volume: Option<i64>,
     pub media_output: Option<String>,
     pub volume_enforcement: Option<String>,
