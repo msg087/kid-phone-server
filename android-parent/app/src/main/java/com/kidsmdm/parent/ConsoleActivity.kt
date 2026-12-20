@@ -26,6 +26,31 @@ class ConsoleActivity : Activity() {
     private lateinit var web: WebView
     private var checkedAlerts = false
     private var awaitingInbox = false
+    private var googleSignInOpen = false
+
+    @Suppress("DEPRECATION")
+    private fun signInToGooglePlay() {
+        if (googleSignInOpen) return
+        val cookie = CookieManager.getInstance().getCookie("https://${BuildConfig.PARENT_HOST}")
+        if (cookie.isNullOrBlank()) {
+            Toast.makeText(this, "Sign in to the parent dashboard first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        googleSignInOpen = true
+        // Remove the launch marker so refresh/back cannot reopen Google sign-in.
+        web.loadUrl("https://${BuildConfig.PARENT_HOST}/settings/google-play")
+        startActivityForResult(Intent(this, GooglePlaySignInActivity::class.java)
+            .putExtra("parent_session", cookie), 31)
+    }
+
+    @Deprecated("Activity result retained for this small Activity-only wrapper")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 31) {
+            googleSignInOpen = false
+            web.loadUrl("https://${BuildConfig.PARENT_HOST}/settings/google-play")
+        }
+    }
 
     private fun isParentSite(uri: Uri) = uri.scheme == "https" &&
         uri.host.equals(BuildConfig.PARENT_HOST, ignoreCase = true) &&
@@ -51,6 +76,11 @@ class ConsoleActivity : Activity() {
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (request.isForMainFrame && isParentSite(request.url) &&
+                        request.url.path == "/settings/google-play" && request.url.getQueryParameter("native-signin") == "1") {
+                        signInToGooglePlay()
+                        return true
+                    }
                     if (request.isForMainFrame && isParentSite(request.url) && request.url.path == "/settings/alerts/battery") {
                         startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                         return true
@@ -75,6 +105,10 @@ class ConsoleActivity : Activity() {
                         stopService(Intent(this@ConsoleActivity, InboxNotifications::class.java))
                     }
                     CookieManager.getInstance().flush()
+                    if (uri.path == "/settings/google-play" && uri.getQueryParameter("native-signin") == "1") {
+                        signInToGooglePlay()
+                        return
+                    }
                     if (signingInForShare && uri.path == "/devices") {
                         setResult(RESULT_OK)
                         finish()

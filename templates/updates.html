@@ -91,30 +91,6 @@
     </div>
 
     <div class="card">
-        <h2>Tailscale</h2>
-        <p class="subtitle">
-        {% if let Some(v) = s.tailscale.version %}Version <strong>{{ v }}</strong>{% else %}Version unknown{% endif %}
-        {% if let Some(name) = s.tailscale.dns_name %} &middot; connected as <strong>{{ name }}</strong>{% else if let Some(state) = s.tailscale.backend_state %} &middot; {{ state }}{% endif %}
-        </p>
-        {% if s.tailscale.progress.state == "checking" %}
-            <p class="subtitle">Checking for a newer version&hellip;</p>
-        {% else if s.tailscale.progress.state == "downloading" || s.tailscale.progress.state == "installing" %}
-            <div class="success">Updating Tailscale{% if let Some(v) = s.tailscale.progress.version %} to {{ v }}{% endif %}{% if let Some(p) = s.tailscale.progress.percent %}: {{ p }}%{% endif %}&hellip;</div>
-        {% else %}
-            {% if s.tailscale.progress.state == "updated" %}
-            <div class="success">Updated Tailscale{% if let Some(v) = s.tailscale.progress.version %} to {{ v }}{% endif %}.</div>
-            {% else if s.tailscale.progress.state == "up_to_date" %}
-            <p class="subtitle">Tailscale is the latest version.</p>
-            {% else if s.tailscale.progress.state == "failed" %}
-            <div class="error">Tailscale wasn't updated{% if let Some(e) = s.tailscale.progress.error %}: {{ e }}{% endif %}</div>
-            {% endif %}
-            <form method="post" action="/updates/tailscale">
-                <button type="submit" class="button-small button-secondary">Check for a Tailscale update</button>
-            </form>
-        {% endif %}
-    </div>
-
-    <div class="card">
         <h2>Checking for updates</h2>
         {% if s.checking %}
             <p class="subtitle">Checking now&hellip;</p>

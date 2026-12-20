@@ -49,7 +49,8 @@ fn mb(bytes: &i64) -> String {
 struct Page {
     title: String,
     id: i64,
-    settings: Vec<(String, String, i64)>,
+    settings: Vec<(String, String, i64, String)>,
+    default_minutes: i64,
     usage: Option<Usage>,
     received: String,
 }
@@ -77,15 +78,49 @@ pub async fn page(
             .into_iter()
             .collect();
     let mut settings = Vec::new();
+    let default_minutes: i64 =
+        sqlx::query_scalar("SELECT network_default_minutes FROM device_policy WHERE device_id=?")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let global: BTreeMap<String, i64> =
+        sqlx::query_as("SELECT package_name,minutes FROM app_network_defaults")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .collect();
     for a in inventory(&state, id)
         .await?
         .into_iter()
         .filter(|a| a.installed)
     {
-        let n = rules.remove(&a.package_name).unwrap_or(-1);
-        settings.push((a.package_name, a.label, n));
+        let n = rules.remove(&a.package_name).unwrap_or(-2);
+        let (effective, source) = if n >= -1 {
+            (n, "device override")
+        } else if let Some(n) = global.get(&a.package_name) {
+            (*n, "global app rule")
+        } else {
+            (default_minutes, "device default")
+        };
+        let label = if effective == -1 {
+            "Allow".into()
+        } else if effective == 0 {
+            "Block ordinary networks".into()
+        } else {
+            format!("{effective}-minute launch window")
+        };
+        settings.push((a.package_name, a.label, n, format!("{label} · {source}")));
     }
-    settings.extend(rules.into_iter().map(|(pkg, n)| (pkg.clone(), pkg, n)));
+    settings.extend(rules.into_iter().map(|(pkg, n)| {
+        (
+            pkg.clone(),
+            pkg,
+            n,
+            "Device override · not in current inventory".into(),
+        )
+    }));
     settings.sort_by_key(|a| a.1.to_lowercase());
     let row: Option<(String, String)> =
         sqlx::query_as("SELECT received_at,report FROM device_network_reports WHERE device_id=?")
@@ -104,6 +139,7 @@ pub async fn page(
         title: format!("{name} · Network"),
         id,
         settings,
+        default_minutes,
         usage,
         received,
     }
@@ -113,6 +149,8 @@ pub async fn page(
 }
 #[derive(Deserialize)]
 pub struct Rule {
+    #[serde(default)]
+    scope: String,
     package: String,
     mode: String,
     minutes: i64,
@@ -123,6 +161,7 @@ pub async fn save(
     Form(rule): Form<Rule>,
 ) -> Result<Redirect, StatusCode> {
     let minutes = match rule.mode.as_str() {
+        "inherit" => -2,
         "allow" => -1,
         "block" => 0,
         "timed" if (1..=1440).contains(&rule.minutes) => rule.minutes,
@@ -145,21 +184,57 @@ pub async fn save(
     };
     let err = |_| StatusCode::INTERNAL_SERVER_ERROR;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
-    for package in packages {
-        if minutes < 0 {
-            sqlx::query("DELETE FROM device_network_rules WHERE device_id=? AND package_name=?")
+    if rule.scope == "device-default" {
+        if minutes < -1 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        sqlx::query("UPDATE device_policy SET network_default_minutes=? WHERE device_id=?")
+            .bind(minutes)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+    } else {
+        if !rule.scope.is_empty() && rule.scope != "global" {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        for package in packages {
+            if rule.scope == "global" {
+                if minutes == -2 {
+                    sqlx::query("DELETE FROM app_network_defaults WHERE package_name=?")
+                        .bind(package)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(err)?;
+                } else {
+                    sqlx::query("INSERT INTO app_network_defaults(package_name,minutes) VALUES(?,?) ON CONFLICT(package_name) DO UPDATE SET minutes=excluded.minutes")
+                    .bind(package).bind(minutes).execute(&mut *tx).await.map_err(err)?;
+                }
+                continue;
+            }
+            if minutes == -2 {
+                sqlx::query(
+                    "DELETE FROM device_network_rules WHERE device_id=? AND package_name=?",
+                )
                 .bind(id)
                 .bind(package)
                 .execute(&mut *tx)
                 .await
                 .map_err(err)?;
-        } else {
-            sqlx::query("INSERT INTO device_network_rules(device_id,package_name,minutes) VALUES(?,?,?) ON CONFLICT(device_id,package_name) DO UPDATE SET minutes=excluded.minutes").bind(id).bind(package).bind(minutes).execute(&mut *tx).await.map_err(err)?;
+            } else {
+                sqlx::query("INSERT INTO device_network_rules(device_id,package_name,minutes) VALUES(?,?,?) ON CONFLICT(device_id,package_name) DO UPDATE SET minutes=excluded.minutes").bind(id).bind(package).bind(minutes).execute(&mut *tx).await.map_err(err)?;
+            }
         }
     }
+    if rule.scope == "global" {
+        sqlx::query("UPDATE device_policy SET policy_revision=policy_revision+1,updated_at=CURRENT_TIMESTAMP").execute(&mut *tx).await.map_err(err)?;
+    }
     if sqlx::query("UPDATE device_policy SET policy_revision=policy_revision+1,updated_at=CURRENT_TIMESTAMP WHERE device_id=?").bind(id).execute(&mut *tx).await.map_err(err)?.rows_affected()!=1{return Err(StatusCode::NOT_FOUND);}
+    let notify=if rule.scope=="global" {
+        sqlx::query_scalar::<_,i64>("SELECT device_id FROM device_policy").fetch_all(&mut *tx).await.map_err(err)?
+    } else {vec![id]};
     tx.commit().await.map_err(err)?;
-    let _ = state.command_notify.send(id);
+    for device in notify {let _ = state.command_notify.send(device);}
     Ok(Redirect::to(&format!("/devices/{id}/network")))
 }
 
@@ -198,6 +273,7 @@ mod tests {
                 State(state.clone()),
                 Path(1),
                 Form(Rule {
+                    scope: String::new(),
                     package: package.into(),
                     mode: mode.into(),
                     minutes,
@@ -211,12 +287,96 @@ mod tests {
                 .fetch_all(&db)
                 .await
                 .unwrap();
-        assert_eq!(rows, vec![(1, "com.test.one".into(), 0)]);
+        assert_eq!(
+            rows,
+            vec![
+                (1, "com.test.one".into(), 0),
+                (1, "com.test.two".into(), -1)
+            ]
+        );
+        save(
+            State(state.clone()),
+            Path(1),
+            Form(Rule {
+                scope: "device-default".into(),
+                package: "*".into(),
+                mode: "block".into(),
+                minutes: 10,
+            }),
+        )
+        .await
+        .unwrap();
+        save(
+            State(state.clone()),
+            Path(1),
+            Form(Rule {
+                scope: "global".into(),
+                package: "com.test.one".into(),
+                mode: "allow".into(),
+                minutes: 10,
+            }),
+        )
+        .await
+        .unwrap();
+        save(
+            State(state.clone()),
+            Path(1),
+            Form(Rule {
+                scope: "".into(),
+                package: "com.test.two".into(),
+                mode: "inherit".into(),
+                minutes: 10,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT network_default_minutes FROM device_policy WHERE device_id=1"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT minutes FROM app_network_defaults WHERE package_name='com.test.one'"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            -1
+        );
+        let device = sqlx::query_as("SELECT * FROM devices WHERE id=1")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let mut headers=axum::http::HeaderMap::new();
+        headers.insert("x-kids-policy-format","2".parse().unwrap());
+        let response = super::super::device_api::policy(
+            State(state.clone()),
+            axum::Extension(crate::security::AuthedDevice(device)),
+            headers,
+        )
+        .await;
+        use axum::response::IntoResponse;
+        let response = response.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["network_rules"]["*"], 0);
+        assert_eq!(json["network_firewall_enabled"],true);
+        assert_eq!(json["network_rules"]["com.test.one"], 0); // Device block beats global allow.
+        assert!(json["network_rules"].get("com.test.two").is_none()); // Inherits device default.
         assert!(
             save(
                 State(state),
                 Path(2),
                 Form(Rule {
+                    scope: String::new(),
                     package: "com.test.one".into(),
                     mode: "timed".into(),
                     minutes: 10

@@ -502,6 +502,7 @@ async fn main() {
             "/settings/google-play/phone-signin",
             post(handlers::google_play::start_phone_signin),
         )
+        .route("/api/parent/google-play/signin",post(handlers::google_play::parent_phone_signin))
         .route(
             "/settings/google-play/cancel-signin",
             post(handlers::google_play::cancel_phone_signin),
@@ -576,10 +577,6 @@ async fn main() {
         .route("/updates/check", post(handlers::updates::check))
         .route("/updates/system", post(handlers::updates::install_system))
         .route("/updates/app", post(handlers::updates::update_app))
-        .route(
-            "/updates/tailscale",
-            post(handlers::updates::update_tailscale),
-        )
         .route("/updates/restart", post(handlers::updates::restart_box))
         .route("/security", get(handlers::admin::security_log))
         .route("/security/unban/{ip}", post(handlers::admin::unban_ip))

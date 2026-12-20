@@ -14,8 +14,8 @@
     <div class="card">
         <form method="post" action="/settings/provisioning">
             <label for="server_url">Server URL</label>
-            <input type="text" id="server_url" name="server_url" value="{{ settings.server_url }}" placeholder="https://kidphone.your-tailnet.ts.net" autocomplete="off">
-            <p class="subtitle">The HTTPS address devices use to reach this server, directly or over a tailnet.</p>
+            <input type="text" id="server_url" name="server_url" value="{{ settings.server_url }}" placeholder="https://mdm.example.org" autocomplete="off">
+            <p class="subtitle">The public HTTPS address devices use to reach this server.</p>
 
             <label for="launcher_cert_sha256">Launcher signing certificate SHA-256 (hex)</label>
             <input type="text" id="launcher_cert_sha256" name="launcher_cert_sha256" value="{{ settings.launcher_cert_sha256 }}" autocomplete="off">
@@ -23,10 +23,6 @@
             <label for="launcher_apk_url">External launcher APK URL (optional)</label>
             <input type="url" id="launcher_apk_url" name="launcher_apk_url" value="{{ settings.launcher_apk_url }}" placeholder="Leave blank to use this server's catalog">
             <p class="subtitle">Normally leave blank: setup downloads /provisioning/launcher.apk on your server. An explicit HTTPS URL uses external hosting instead and disables the public catalog download. Android checks the pinned certificate in either case.</p>
-
-            <label for="tailscale_auth_key">Tailscale auth key</label>
-            <input type="text" id="tailscale_auth_key" name="tailscale_auth_key" value="{{ settings.tailscale_auth_key }}" placeholder="tskey-auth-..." autocomplete="off">
-            <p class="subtitle">A <em>reusable</em> pre-auth key generated from your Tailscale admin console - one key enrolls every device via the embedded tsnet client. Leave blank to keep entering it by hand per device instead.</p>
 
             <button type="submit">Save</button>
         </form>

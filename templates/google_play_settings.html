@@ -47,6 +47,8 @@
 
         {% if window_open %}
         <p><strong>Waiting for a phone…</strong> ({{ window_minutes_left }} min left)</p>
+        <p>In the Android parent app: <a class="button-small" href="/settings/google-play?native-signin=1">Continue Google sign-in on this phone</a>. Sign in as <strong>{{ window_email }}</strong>. You do not need the child’s tablet.</p>
+        <p class="subtitle">Using a browser instead? Complete the sign-in from an enrolled device:</p>
         <ol>
             <li>On one of your enrolled phones or tablets, open the launcher's Settings (your unlock code).</li>
             <li>Tap <strong>Sign in to Google Play</strong> and sign in as <strong>{{ window_email }}</strong>.</li>
@@ -61,7 +63,7 @@
             <input type="text" id="email" name="email" inputmode="email" autocomplete="off" placeholder="e.g. ourfamily.apps@gmail.com" required>
             <button type="submit">Sign in using a phone</button>
         </form>
-        <p class="hint">Opens a {{ window_length }}-minute window in which one of your enrolled devices can finish the sign-in. Your password only goes to Google - the server gets a sign-in code from the phone, swaps it for a long-lived token, and keeps only that.</p>
+        <p class="hint">Opens a {{ window_length }}-minute window. The Android parent app continues on this phone; an enrolled child device can also finish the sign-in. Your password only goes to Google—the server gets a one-time sign-in code and exchanges it for a long-lived token.</p>
         {% endif %}
     </div>
 

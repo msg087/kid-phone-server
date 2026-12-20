@@ -16,7 +16,7 @@ use crate::models::{
     AppGroupPolicy, BrowserHistoryUpload, CommandResultRequest, DeviceCommand, DevicePolicy,
     DnsBlocklistCategory, DnsEventReport, EnrollRequest, EnrollResponse, GlobalSchedule,
     InstallProgressReport, JournalEntryUpload, LockedReportRequest, PendingCommand,
-    PermissionResultReport, PlaySigninRequest, PlaySigninResponse, PolicyResponse,
+    PermissionResultReport, PlaySigninRequest, PolicyResponse,
     StatusReportRequest, TrackedApp, TrackedAppSplit, TrackedAppUpdate,
 };
 use crate::permissions::{self, PermissionState};
@@ -210,11 +210,21 @@ pub async fn policy(
              AND (command != 'wipe' OR (? AND wipe_admin_id IS NOT NULL AND state='pending' AND expires_at IS NOT NULL)) ORDER BY requested_at ASC LIMIT 1",
         ).bind(device.id).bind(device.id).bind(online_wipe).fetch_optional(&mut *tx).await?;
         let pending_command = pending.map(|cmd| PendingCommand { id: cmd.id, command: cmd.command, command_uuid: cmd.command_uuid, expires_at: cmd.expires_at });
-        let network_rules = sqlx::query_as::<_,(String,i64)>("SELECT package_name,minutes FROM device_network_rules WHERE device_id=?")
-            .bind(device.id).fetch_all(&mut *tx).await?.into_iter().collect();
+        let mut network_rules: std::collections::BTreeMap<String,i64> = sqlx::query_as::<_,(String,i64)>("SELECT package_name,minutes FROM app_network_defaults")
+            .fetch_all(&mut *tx).await?.into_iter().collect();
+        let default_minutes: i64 = sqlx::query_scalar("SELECT network_default_minutes FROM device_policy WHERE device_id=?").bind(device.id).fetch_one(&mut *tx).await?;
+        network_rules.insert("*".into(),default_minutes);
+        network_rules.extend(sqlx::query_as::<_,(String,i64)>("SELECT package_name,minutes FROM device_network_rules WHERE device_id=?")
+            .bind(device.id).fetch_all(&mut *tx).await?);
+        // Kept on the wire for older launchers; activation is derived, never an experimental switch.
+        let network_firewall_enabled=network_rules.values().any(|minutes| (0..=1440).contains(minutes));
+        let groups=sqlx::query_as::<_,crate::models::AppGroup>("SELECT * FROM app_groups WHERE device_id=? ORDER BY name COLLATE NOCASE,id")
+            .bind(device.id).fetch_all(&mut *tx).await?;
+        let dns_filter_version=compute_dns_filter_version_transaction(&state,&mut tx,device.id).await?;
         tx.commit().await?;
         let vpn_bypass_packages = policy.vpn_bypass_packages();
         Ok(PolicyResponse {
+            network_firewall_enabled,
             network_rules,
             speaker_max: policy.speaker_max, wired_max: policy.wired_max, bluetooth_max: policy.bluetooth_max,
             allowlist, policy_state, app_access_mode, policy_revision, policy_epoch,
@@ -223,9 +233,9 @@ pub async fn policy(
             lock_task_features: policy.lock_task_features.unwrap_or(0) & !2, override_pin_hash: policy.override_pin_hash,
             override_pin_salt: policy.override_pin_salt, quick_controls_mask: 0,
             pending_command, vpn_filter_enabled: policy.vpn_filter_enabled,
-            dns_filter_version: compute_dns_filter_version_strict(&state, device.id).await?, dns_upstream_provider,
+            dns_filter_version, dns_upstream_provider,
             packages_to_uninstall, lock_override, lock_override_until_ms,
-            app_groups: crate::handlers::app_groups::groups_for_device(&state, device.id).await.iter().map(|g| AppGroupPolicy::from_group(g, now_ms)).collect(),
+            app_groups: groups.iter().map(|g| AppGroupPolicy::from_group(g, now_ms)).collect(),
             vpn_bypass_packages, permission_policy,
         })
     }.await;
@@ -245,14 +255,25 @@ async fn compute_dns_filter_version_strict(
     state: &AppState,
     device_id: i64,
 ) -> Result<String, sqlx::Error> {
+    let mut tx=state.db.begin().await?;
+    let version=compute_dns_filter_version_transaction(state,&mut tx,device_id).await?;
+    tx.commit().await?;
+    Ok(version)
+}
+
+async fn compute_dns_filter_version_transaction(
+    state:&AppState,
+    tx:&mut sqlx::Transaction<'_,sqlx::Sqlite>,
+    device_id:i64,
+) ->Result<String,sqlx::Error>{
     use sha2::{Digest, Sha256};
     let global_hash = state.dns_compiled.read().await.content_hash.clone();
-    let overrides: Vec<(i64, bool)> = sqlx::query_as("SELECT blocklist_id, enabled FROM device_blocklist_overrides WHERE device_id = ? ORDER BY blocklist_id").bind(device_id).fetch_all(&state.db).await?;
+    let overrides: Vec<(i64, bool)> = sqlx::query_as("SELECT blocklist_id, enabled FROM device_blocklist_overrides WHERE device_id = ? ORDER BY blocklist_id").bind(device_id).fetch_all(&mut **tx).await?;
     let custom: Vec<(String, String)> = sqlx::query_as(
         "SELECT domain, list_type FROM dns_custom_domains WHERE device_id = ? ORDER BY domain",
     )
     .bind(device_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut **tx)
     .await?;
     let mut hasher = Sha256::new();
     hasher.update(global_hash.as_bytes());
@@ -941,6 +962,11 @@ mod permission_result_tests {
                 assert_eq!(policy["allowlist"], serde_json::json!([]));
             }
         }
+        sqlx::query("DROP TABLE app_groups").execute(&state.db).await.unwrap();
+        let mut headers=super::HeaderMap::new();
+        headers.insert("x-kids-policy-format","2".parse().unwrap());
+        let response=super::policy(State(state),Extension(super::AuthedDevice(device)),headers).await.into_response();
+        assert_eq!(response.status(),axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
@@ -976,36 +1002,18 @@ pub async fn play_signin(
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
     Json(request): Json<PlaySigninRequest>,
 ) -> impl IntoResponse {
-    let settings = crate::play::settings(&state).await;
-    let Some(email) = settings
-        .signin_email
-        .clone()
-        .filter(|_| settings.signin_window_open(now_epoch_ms()))
-    else {
-        return Json(PlaySigninResponse {
-            ok: false,
-            message: "The server isn't expecting a sign-in. On the parent website, open \
-                      Settings → Google Play and press \"Sign in using a phone\" first."
-                .to_string(),
-        });
-    };
-    match crate::play::sign_in(&state, &email, &request.oauth_token).await {
-        Ok(()) => {
+    let result=super::google_play::complete_phone_signin(&state,&request.oauth_token).await;
+    if result.ok {
             security::record_security_event(
                 &state.db,
                 "google_play_signed_in",
                 None,
                 None,
-                Some(&format!("{email} (from device {})", device.id)),
+                Some(&format!("From device {}", device.id)),
             )
             .await;
-            Json(PlaySigninResponse {
-                ok: true,
-                message: format!("Signed in to Google Play as {email}."),
-            })
-        }
-        Err(message) => Json(PlaySigninResponse { ok: false, message }),
     }
+    Json(result)
 }
 
 pub async fn locked_report(

@@ -5,7 +5,7 @@
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::{Html, IntoResponse, Redirect};
-use axum::{Extension, Form, http::StatusCode};
+use axum::{Extension, Form, Json, http::{HeaderMap, StatusCode}};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -72,6 +72,7 @@ pub struct EmailForm {
 /// (`device_api::play_signin`). Nothing else ever lets a device change the server's account.
 pub async fn start_phone_signin(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<EmailForm>,
 ) -> impl IntoResponse {
     let email = form.email.trim();
@@ -84,17 +85,48 @@ pub async fn start_phone_signin(
         .await
         .into_response();
     }
-    sqlx::query(
+    if sqlx::query(
         "UPDATE play_settings SET signin_window_until_ms = ?, signin_email = ? WHERE id = 1",
     )
     .bind(now_epoch_ms() + SIGNIN_WINDOW_MINUTES * 60_000)
     .bind(email)
     .execute(&state.db)
-    .await
-    .ok();
-    Redirect::to("/settings/google-play").into_response()
+    .await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let native = headers.get(axum::http::header::USER_AGENT).and_then(|v|v.to_str().ok())
+        .is_some_and(|v|v.split_ascii_whitespace().any(|part|part=="KidsMDMParentAndroid"));
+    Redirect::to(if native { "/settings/google-play?native-signin=1" } else { "/settings/google-play" }).into_response()
 }
 
+/// Shared by enrolled-device and parent-session sign-in. No admin session is
+/// ever accepted by the device API, and no device bearer authenticates this route.
+pub(super) async fn complete_phone_signin(state: &AppState, token: &str) -> crate::models::PlaySigninResponse {
+    use crate::models::PlaySigninResponse;
+    let settings = play::settings(state).await;
+    let Some(email) = settings.signin_email.clone().filter(|_| settings.signin_window_open(now_epoch_ms())) else {
+        return PlaySigninResponse { ok:false, message:"The sign-in window is closed. Open Settings → Google Play and choose “Sign in using a phone” again.".into() };
+    };
+    if token.trim().is_empty() || token.len()>16_384 {
+        return PlaySigninResponse {ok:false,message:"Invalid Google sign-in code. Please start again.".into()};
+    }
+    match play::sign_in(state,&email,token).await {
+        Ok(())=>PlaySigninResponse {ok:true,message:format!("Signed in to Google Play as {email}.")},
+        Err(message)=>PlaySigninResponse {ok:false,message},
+    }
+}
+
+pub async fn parent_phone_signin(
+    State(state): State<AppState>,
+    Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
+    Json(request): Json<crate::models::PlaySigninRequest>,
+) -> impl IntoResponse {
+    let result=complete_phone_signin(&state,&request.oauth_token).await;
+    if result.ok {
+        security::record_security_event(&state.db,"google_play_signed_in",Some(&admin.username),None,Some("From Android parent app")).await;
+    }
+    ([(axum::http::header::CACHE_CONTROL,"no-store")],Json(result))
+}
 pub async fn cancel_phone_signin(State(state): State<AppState>) -> impl IntoResponse {
     sqlx::query(
         "UPDATE play_settings SET signin_window_until_ms = NULL, signin_email = NULL WHERE id = 1",

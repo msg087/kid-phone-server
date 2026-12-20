@@ -269,10 +269,29 @@ struct ComplianceReport {
 }
 
 impl ComplianceReport {
+    fn unmanaged_grants(&self) -> std::collections::BTreeMap<&str, Vec<&str>> {
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for failure in self.failures().unwrap_or_default() {
+            if let Some((package, permission)) = failure.unmanaged_grant() {
+                groups.entry(package).or_default().push(permission);
+            }
+        }
+        groups
+    }
+
     fn failures(&self) -> Option<&[ControlFailureReport]> {
         self.control_failures_json
             .as_ref()
             .map(|list| list.0.as_slice())
+    }
+}
+
+impl ControlFailureReport {
+    fn unmanaged_grant(&self) -> Option<(&str, &str)> {
+        if self.reason != "grant_state=0 granted=true" {
+            return None;
+        }
+        self.control.split_once(':')
     }
 }
 
@@ -1373,6 +1392,13 @@ mod compliance_tests {
         let other = page(&state, 2).await;
         assert!(other.contains("No compliance report received"));
         assert!(!other.contains("com.example.protected"));
+        sqlx::query("UPDATE device_compliance SET control_failures_json=? WHERE device_id=1")
+            .bind(r#"[{"control":"com.android.settings:android.permission.CAMERA","reason":"grant_state=0 granted=true"},{"control":"com.android.settings:android.permission.READ_CONTACTS","reason":"grant_state=0 granted=true"},{"control":"package_suspension","reason":"other failure"}]"#)
+            .execute(&db).await.unwrap();
+        let grouped = page(&state, 1).await;
+        assert!(grouped.contains("Android Settings · 2 still granted"));
+        assert!(grouped.contains("android.permission.CAMERA"));
+        assert!(grouped.contains("other failure"));
         for (json, expected) in [
             (None, "did not include control failure details"),
             (Some("[]"), "No control failures were reported"),

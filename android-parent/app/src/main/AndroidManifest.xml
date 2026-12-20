@@ -13,6 +13,9 @@
         android:dataExtractionRules="@xml/no_backup"
         android:usesCleartextTraffic="false">
         <activity android:name=".ConsoleActivity" android:exported="false" />
+        <activity android:name=".GooglePlaySignInActivity" android:exported="false"
+            android:process=":google_signin" android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize" />
         <service android:name=".InboxNotifications" android:foregroundServiceType="specialUse" android:exported="false">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-visible persistent self-hosted family inbox notification listener" />
         </service>

@@ -36,7 +36,7 @@ struct ProvisioningSettingsTemplate {
     settings: ProvisioningSettings,
 }
 
-/// Single server_url/tailscale_auth_key pair, embedded verbatim into every device's QR
+/// Public server URL embedded into every device's QR
 /// provisioning payload (`handlers::provisioning`) and read by the launcher's own in-app QR
 /// scanner for devices where Android's native zero-touch flow doesn't run (e.g. GrapheneOS) -
 /// see that handler's own doc comment for why these are global rather than per-device.
@@ -84,18 +84,13 @@ pub async fn update_provisioning_settings(
         )
             .into_response();
     }
-    let tailscale_auth_key = form
-        .get("tailscale_auth_key")
-        .map(|s| s.trim())
-        .unwrap_or("");
 
     let result = sqlx::query(
-        "UPDATE provisioning_settings SET server_url = ?, tailscale_auth_key = ?, \
+        "UPDATE provisioning_settings SET server_url = ?, tailscale_auth_key = '', \
          launcher_cert_sha256 = ?, launcher_apk_url = ?, \
          updated_at = datetime('now') WHERE id = 1",
     )
     .bind(server_url)
-    .bind(tailscale_auth_key)
     .bind(pin)
     .bind(apk_url)
     .execute(&state.db)

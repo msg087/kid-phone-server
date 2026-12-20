@@ -292,13 +292,11 @@ pub struct DnsFilterSettings {
 }
 
 /// Singleton row (id always 1) - see migrations/0018_provisioning_settings.sql. Embedded into
-/// every device's QR provisioning payload (handlers::provisioning) - one server and one reusable
-/// Tailscale pre-auth key cover every device, so neither is per-device.
+/// every device's QR provisioning payload (handlers::provisioning).
 #[derive(sqlx::FromRow, Clone, Default)]
 pub struct ProvisioningSettings {
     pub id: i64,
     pub server_url: String,
-    pub tailscale_auth_key: String,
     pub launcher_cert_sha256: String,
     pub launcher_apk_url: String,
     pub updated_at: String,
@@ -436,6 +434,7 @@ pub struct EnrollResponse {
 
 #[derive(Serialize)]
 pub struct PolicyResponse {
+    pub network_firewall_enabled: bool,
     pub network_rules: std::collections::BTreeMap<String,i64>,
     pub speaker_max: i64,
     pub wired_max: i64,

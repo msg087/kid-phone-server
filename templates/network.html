@@ -11,15 +11,22 @@
 </tbody></table>
 {% else %}<p>Waiting for a network report from an updated launcher.</p>{% endif %}</section>
 <section class="card"><h2>Per-app network access</h2>
+<p>Network restrictions automatically activate VPN lockdown. Apps without a restriction retain normal connectivity. Set rules to Allow or Inherit from an unrestricted default to restore access.</p>
+<form method="post"><input type="hidden" name="package" value="*"><input type="hidden" name="scope" value="device-default">
+<p>Device default: {{ default_minutes }} (−1 allow, 0 block, positive minutes per launch). Applies to new apps too; app rules override it.</p>
+<select name="mode"><option value="allow">Allow</option><option value="block">Block ordinary networks</option><option value="timed">Launch window</option></select>
+<input type="number" name="minutes" min="1" max="1440" value="10" aria-label="Default window minutes"><button>Save device default</button></form>
 <p>Choose unrestricted, blocked, or a launch window. Opening the app again during the window does not extend it.</p>
-<p>Restrictions cover ordinary networks using Android’s enterprise-only routing policy. A matching enterprise network is not blocked. Shared or protected system UIDs cannot be restricted independently.</p>
+<p>Blocked apps are excluded from both the tunnel and lockdown exceptions; exclusion alone is not a block. Shared or protected system UIDs cannot be restricted independently. The compliance report distinguishes configuration readback from traffic qualification.</p>
 <details><summary>Change all currently installed, manageable apps</summary>
 <form method="post" action="/devices/{{ id }}/network"><input type="hidden" name="package" value="*">
 <select name="mode" aria-label="Bulk network mode"><option value="allow">Unrestricted</option><option value="block">Blocked</option><option value="timed">Launch window</option></select>
 <label>Window (minutes) <input type="number" name="minutes" min="1" max="1440" value="10" required></label><button>Apply to all listed installed apps</button></form></details>
 {% for app in settings %}<form id="network-{{ app.0 }}" method="post" class="device-card" action="/devices/{{ id }}/network">
 <input type="hidden" name="package" value="{{ app.0 }}"><strong>{{ app.1 }}</strong><small>{{ app.0 }}</small>
+<p>Requested effective policy: {{ app.3 }}. Actual routing status is in the last device report above.</p>
+<label>Scope <select name="scope"><option value="">This device/app override</option><option value="global">Global app rule (all devices)</option></select></label>
 <a href="/devices/{{ id }}/permissions#package-{{ app.0 }}">Manage app permissions</a>
-<select name="mode" aria-label="Network access for {{ app.1 }}"><option value="allow"{% if app.2 < 0 %} selected{% endif %}>Unrestricted</option><option value="block"{% if app.2 == 0 %} selected{% endif %}>Blocked</option><option value="timed"{% if app.2 > 0 %} selected{% endif %}>Launch window</option></select>
+<select name="mode" aria-label="Network access for {{ app.1 }}"><option value="inherit"{% if app.2 == -2 %} selected{% endif %}>Inherit</option><option value="allow"{% if app.2 == -1 %} selected{% endif %}>Allow</option><option value="block"{% if app.2 == 0 %} selected{% endif %}>Block ordinary networks</option><option value="timed"{% if app.2 > 0 %} selected{% endif %}>Launch window</option></select>
 <label>Window (minutes) <input type="number" min="1" max="1440" name="minutes" value="{% if app.2 > 0 %}{{ app.2 }}{% else %}10{% endif %}" required></label><button>Apply</button></form>{% endfor %}
 </section></main></body></html>

@@ -106,7 +106,6 @@ pub async fn download_launcher(State(state): State<AppState>) -> impl IntoRespon
 #[derive(Serialize)]
 struct AdminExtras {
     server_url: String,
-    tailscale_auth_key: String,
     enrollment_code: String,
 }
 
@@ -295,7 +294,6 @@ async fn render_provision(
         },
         admin_extras: AdminExtras {
             server_url: settings.server_url.clone(),
-            tailscale_auth_key: settings.tailscale_auth_key,
             enrollment_code: code.clone().unwrap_or_default(),
         },
     };

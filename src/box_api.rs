@@ -99,15 +99,6 @@ pub struct App {
 
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(default)]
-pub struct Tailscale {
-    pub version: Option<String>,
-    pub backend_state: Option<String>,
-    pub dns_name: Option<String>,
-    pub progress: Progress,
-}
-
-#[derive(Deserialize, Default, Clone, Debug)]
-#[serde(default)]
 pub struct AutoUpdates {
     pub enabled: bool,
     pub timezone: Option<String>,
@@ -128,7 +119,6 @@ pub struct LastNight {
 pub struct Status {
     pub os: Os,
     pub app: App,
-    pub tailscale: Tailscale,
     /// Unix time of the last successful check
     pub checked_at: Option<i64>,
     pub check_error: Option<String>,
@@ -145,7 +135,6 @@ impl Status {
         self.checking
             || self.os.install.state == "running"
             || self.app.progress.busy()
-            || self.tailscale.progress.busy()
     }
 }
 
@@ -170,8 +159,6 @@ pub enum Action {
     InstallSystem,
     /// Install this app's newest release; the Box restarts this app onto it
     UpdateApp,
-    /// Update Tailscale if there's a newer release
-    UpdateTailscale,
     /// Restart the whole Box
     Restart,
 }
@@ -182,7 +169,6 @@ impl Action {
             Action::Check => "/v1/check",
             Action::InstallSystem => "/v1/os/install",
             Action::UpdateApp => "/v1/app/update",
-            Action::UpdateTailscale => "/v1/tailscale/update",
             Action::Restart => "/v1/restart",
         }
     }
@@ -204,9 +190,6 @@ async fn start_at(socket: &str, action: Action) -> String {
         }
         Action::UpdateApp => {
             "Updating the app. It restarts by itself; this page comes back in about a minute."
-        }
-        Action::UpdateTailscale => {
-            "Checking for a newer Tailscale and installing it if there is one…"
         }
         Action::Restart => "The Box is restarting. This page comes back in a minute or two.",
     };
@@ -240,7 +223,6 @@ mod tests {
         let s: Status = serde_json::from_str(json).unwrap();
         assert_eq!(s.os.install.percent, Some(40));
         assert_eq!(s.app.latest.as_deref(), Some("0.19.0"));
-        assert_eq!(s.tailscale.progress.state, "up_to_date");
         assert!(s.busy(), "a system install is running");
         assert_eq!(
             s.auto_updates.unwrap().timezone.as_deref(),

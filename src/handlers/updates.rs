@@ -86,10 +86,6 @@ pub async fn update_app(State(_state): State<AppState>) -> impl IntoResponse {
     act(Action::UpdateApp, Some(60)).await
 }
 
-pub async fn update_tailscale(State(_state): State<AppState>) -> impl IntoResponse {
-    act(Action::UpdateTailscale, Some(3)).await
-}
-
 pub async fn restart_box(State(_state): State<AppState>) -> impl IntoResponse {
     act(Action::Restart, Some(90)).await
 }
@@ -135,13 +131,14 @@ mod tests {
             "action=\"/updates/app\"",
             "A system update is available: <strong>0.51</strong>",
             "action=\"/updates/system\"",
-            "connected as <strong>box.tail1.ts.net</strong>",
             "Last checked 2026-10-20 04:00 UTC",
             "Europe/Paris time",
             "<strong>test versions</strong>",
         ] {
             assert!(page.contains(expected), "missing {expected:?}");
         }
+        assert!(!page.contains("action=\"/updates/tailscale\""));
+        assert!(!page.contains("<h2>Tailscale</h2>"));
     }
 
     #[tokio::test]
