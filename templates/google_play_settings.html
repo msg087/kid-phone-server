@@ -30,12 +30,19 @@
         {% endif %}
         <div class="inline-controls">
             <form method="post" action="/settings/google-play/test">
-                <button type="submit" class="button-small" data-busy="Testing…">Test</button>
+                <button type="submit" class="button-small" data-busy="Testing…">Test connection</button>
             </form>
             <form method="post" action="/settings/google-play/sign-out" onsubmit="return confirm('Sign the server out of Google Play? Google Play apps stop updating until you sign in again.');">
                 <button type="submit" class="button-small button-secondary">Sign out</button>
             </form>
         </div>
+        <details>
+            <summary>Remote install diagnostic</summary>
+            <p>Check whether Google Play’s website accepts the server’s Play sign-in for device lookup. This experimental test does not download or install an app.</p>
+            <form method="post" action="/settings/google-play/test-remote">
+                <button type="submit" class="button-small" data-busy="Checking…">Test device lookup</button>
+            </form>
+        </details>
         {% else %}
         <p>Not signed in.</p>
         {% endif %}

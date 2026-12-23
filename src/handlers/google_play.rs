@@ -175,6 +175,17 @@ pub async fn test_connection(State(state): State<AppState>) -> impl IntoResponse
     }
 }
 
+pub async fn test_remote(State(state): State<AppState>) -> impl IntoResponse {
+    match play::remote::probe(&state).await {
+        Ok(count) => render_settings(
+            &state,
+            format!("Google Play returned {count} possible device entries. Install permission and tablet identity are still unverified."),
+            String::new(),
+        ).await,
+        Err(error) => render_settings(&state, String::new(), error).await,
+    }
+}
+
 pub async fn sign_out(
     State(state): State<AppState>,
     Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,

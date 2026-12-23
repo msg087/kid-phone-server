@@ -519,6 +519,10 @@ async fn main() {
             post(handlers::google_play::test_connection),
         )
         .route(
+            "/settings/google-play/test-remote",
+            post(handlers::google_play::test_remote),
+        )
+        .route(
             "/settings/google-play/sign-out",
             post(handlers::google_play::sign_out),
         )

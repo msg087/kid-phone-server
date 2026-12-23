@@ -7,6 +7,8 @@
 //! Google can block an account it sees using Play this way (it's against Play's terms), which is
 //! why the admin page asks for a spare account rather than the parent's main one.
 
+pub mod remote;
+
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
