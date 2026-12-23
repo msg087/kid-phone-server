@@ -3,6 +3,9 @@
 <title>{{ title }} · Kids Device MDM</title>
 <meta name="theme-color" content="#6658e8">
 <script>
+if (navigator.userAgent.includes("KidsMDMParentAndroid")) {
+    document.documentElement.classList.add("parent-android");
+}
 try {
     var savedTheme = localStorage.getItem("kids-mdm-theme") || "system";
     if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
@@ -14,6 +17,7 @@ try {
 </script>
 <link rel="stylesheet" href="/static/style.css?v=11">
 <link rel="stylesheet" href="/static/parent-decisions.css?v=1">
+<link rel="stylesheet" href="/static/parent-android.css?v=1">
 <script src="/static/parent-decisions.js?v=1" defer></script>
 
 <link rel="manifest" href="/static/manifest.webmanifest">

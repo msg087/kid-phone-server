@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
+import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -21,6 +22,9 @@ import android.webkit.WebResourceError
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.WebChromeClient
+import android.widget.FrameLayout
+import android.widget.ProgressBar
 import android.widget.Toast
 
 /** Parent forms run at their real origin so login, TOTP, CSRF and wipe reauthentication
@@ -64,9 +68,11 @@ class ConsoleActivity : Activity() {
         // This only establishes the system-default loading surface. The parent
         // console's local manual appearance setting remains entirely web-owned.
         val darkSystem = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        val surface = if (darkSystem) Color.rgb(22, 21, 34) else Color.rgb(247, 247, 252)
+        window.setDecorFitsSystemWindows(false)
         runCatching {
             window.statusBarColor = Color.TRANSPARENT
-            window.navigationBarColor = if (darkSystem) Color.rgb(22, 21, 34) else Color.rgb(247, 247, 252)
+            window.navigationBarColor = Color.TRANSPARENT
         }.onFailure { android.util.Log.w("ParentAppearance","System bar colors unavailable",it) }
         val home = "https://${BuildConfig.PARENT_HOST}/devices"
         val signingInForShare = intent.getBooleanExtra("share_sign_in", false)
@@ -75,8 +81,20 @@ class ConsoleActivity : Activity() {
         awaitingInbox = item > 0 || intent.getBooleanExtra("open_inbox", false)
         InboxNotifications.prepare(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            progressTintList = android.content.res.ColorStateList.valueOf(
+                if (darkSystem) Color.rgb(170, 157, 255) else Color.rgb(98, 84, 221)
+            )
+            visibility = View.GONE
+        }
         web = WebView(this).apply {
-            runCatching { setBackgroundColor(if (darkSystem) Color.rgb(22, 21, 34) else Color.rgb(247, 247, 252)) }
+            setBackgroundColor(surface)
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView, newProgress: Int) {
+                    progress.progress = newProgress
+                    progress.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                }
+            }
             settings.userAgentString = "${settings.userAgentString} KidsMDMParentAndroid"
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -156,14 +174,21 @@ class ConsoleActivity : Activity() {
                 }
             }
         }
-        web.setOnApplyWindowInsetsListener { view, insets ->
-            runCatching {
-                val edges = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+        // Resize the actual browser viewport, including fixed headers and navigation.
+        // WebView padding alone doesn't constrain the page's rendering surface.
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(surface)
+            addView(web, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            addView(progress, ViewGroup.LayoutParams.MATCH_PARENT, (3 * resources.displayMetrics.density).toInt())
+            setOnApplyWindowInsetsListener { view, insets ->
+                val edges = insets.getInsets(WindowInsets.Type.systemBars() or
+                    WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
                 view.setPadding(edges.left, edges.top, edges.right, edges.bottom)
-            }.onFailure { android.util.Log.w("ParentAppearance","Window insets unavailable",it) }
-            insets
+                WindowInsets.CONSUMED
+            }
         }
-        setContentView(web)
+        setContentView(frame)
+        frame.requestApplyInsets()
         web.post {
             runCatching {
                 if(!isDestroyed) window.insetsController?.setSystemBarsAppearance(
