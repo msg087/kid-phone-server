@@ -426,6 +426,8 @@ impl ControlFailureReport {
 #[derive(Template)]
 #[template(path = "device_detail.html")]
 struct DeviceDetailTemplate {
+    app_pauses: HashMap<String, i64>,
+    pause_now_ms: i64,
     pending_uninstalls: HashSet<String>,
     volume_limits: [(String, String, i64); 3],
     title: String,
@@ -952,6 +954,12 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     let groups = app_groups::groups_for_device(&state, id).await;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let app_groups_note = app_groups::usage_note(&groups, latest_status.as_ref());
+    let app_pauses = match sqlx::query_as::<_, (String, i64)>(
+        "SELECT package_name,resume_until_ms FROM device_app_pauses WHERE device_id=?"
+    ).bind(id).fetch_all(&state.db).await {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(_) => return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
     let mut app_groups = app_groups::summaries(&groups, now_ms, &today);
     let labels: HashMap<_, _> = installed.iter().map(|app| (&app.package_name, &app.label)).collect();
     for group in &mut app_groups {
@@ -1053,6 +1061,8 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     }).collect();
     Html(
         DeviceDetailTemplate {
+            app_pauses,
+            pause_now_ms: now_ms,
             pending_uninstalls,
             installation_sources,
             installation_overrides,

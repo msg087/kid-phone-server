@@ -13,7 +13,7 @@
 {% if events.is_empty() %}<section class="card"><h2>{% if tab == "history" %}No history yet{% else %}No important alerts{% endif %}</h2><p class="subtitle">You’re up to date.</p></section>{% endif %}
 {% for event in events %}
 <article class="parent-alert">
-<h2>{% if event.read_at.is_none() %}<span aria-label="Unread">● </span>{% endif %}{{ event.label() }}</h2>
+<h2>{% if event.read_at.is_none() %}<span aria-label="Unread">● </span>{% endif %}<a href="/inbox/{{ event.id }}">{{ event.label() }}</a></h2>
 <p>{{ event.device_name }}</p><p class="alert-meta">{{ event.received_at }} UTC{% if event.recurrence_count > 1 %} · {{ event.recurrence_count }} occurrences grouped{% endif %}</p>
 <div class="parent-alert-actions"><a href="/devices/{{ event.device_id }}#compliance" class="button-small button-secondary">Review device</a>
 {% if event.read_at.is_none() %}<form method="post" action="/inbox/read"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="id" value="{{ event.id }}"><button type="submit" class="button-link">Mark read</button></form>{% endif %}

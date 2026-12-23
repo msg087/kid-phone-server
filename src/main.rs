@@ -365,6 +365,8 @@ async fn main() {
         )
         .route("/devices/{id}/app-groups/{gid}/pass", post(handlers::app_groups::set_time_pass))
         .route("/devices/{id}/app-groups/assign", post(handlers::app_groups::assign_one))
+        .route("/devices/{id}/app-groups/learn-first", post(handlers::app_groups::learn_first))
+        .route("/devices/{id}/apps/pause", post(handlers::app_groups::pause_app))
         .route(
             "/devices/{id}/regenerate-code",
             post(handlers::devices::regenerate_code),

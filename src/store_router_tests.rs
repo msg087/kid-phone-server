@@ -89,6 +89,8 @@ fn router(state: AppState) -> Router {
         .route("/api/store/setup", post(handlers::store::setup_info))
         .route("/api/store/register", post(handlers::store::register));
     let admin = Router::new()
+        .route("/devices/{id}/apps/pause", post(handlers::app_groups::pause_app))
+        .route("/devices/{id}/app-groups/learn-first", post(handlers::app_groups::learn_first))
         .route("/apps/play/new", get(handlers::google_play::add_form))
         .route("/apps/saved", get(handlers::google_play::saved_apps).post(handlers::google_play::save_bookmark))
         .route("/apps/saved/remove", post(handlers::google_play::remove_bookmark))
@@ -98,6 +100,7 @@ fn router(state: AppState) -> Router {
         .route("/apps/requests/{id}", post(handlers::app_requests::decide))
         .route("/apps/requests/{id}/install", post(handlers::app_requests::retry_install))
         .route("/inbox", get(handlers::parent_events::inbox))
+        .route("/inbox/{id}", get(handlers::parent_events::detail))
         .route("/apps/tracked/{id}/unlist", post(handlers::google_play::unlist))
         .route("/api/parent/dashboard", get(handlers::devices::parent_dashboard))
         .route("/api/parent/notification-cursor", get(handlers::parent_events::notification_cursor))
@@ -272,8 +275,9 @@ async fn two_native_listeners_receive_committed_events_and_resume() {
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address=listener.local_addr().unwrap();
     let server=tokio::spawn(async move { axum::serve(listener,app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap(); });
-    let open=|after:i64|{
+    let open=|after:i64, previews:bool|{
         let mut req=format!("ws://{address}/api/parent/inbox-socket").into_client_request().unwrap();
+        if previews { req.headers_mut().insert("x-parent-preview","1".parse().unwrap()); }
         req.headers_mut().insert(header::ORIGIN,ORIGIN.parse().unwrap());
         req.headers_mut().insert(header::COOKIE,cookie.parse().unwrap());
         async move {
@@ -284,8 +288,8 @@ async fn two_native_listeners_receive_committed_events_and_resume() {
             ws
         }
     };
-    let mut first=open(0).await;
-    let mut second=open(0).await;
+    let mut first=open(0,false).await;
+    let mut second=open(0,false).await;
     sqlx::query("INSERT INTO parent_events(id,device_id,event_id,event_type,source,payload_json) VALUES
         (1,1,'dns','dns_block_observed','device','{}'),
         (2,1,'test','app_request_created','server','{}')")
@@ -296,8 +300,10 @@ async fn two_native_listeners_receive_committed_events_and_resume() {
         assert_eq!(message.into_text().unwrap(),r#"{"id":2}"#);
     }
     drop(first);
-    let mut resumed=open(0).await;
-    assert_eq!(resumed.next().await.unwrap().unwrap().into_text().unwrap(),r#"{"id":2}"#);
+    let mut resumed=open(0,true).await;
+    let preview = resumed.next().await.unwrap().unwrap().into_text().unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&preview).unwrap(),
+        serde_json::json!({"id":2,"kind":"app_request_created","device":"tablet","app":null}));
     drop(resumed);
     drop(second);
     server.abort();
@@ -343,6 +349,79 @@ async fn connected_parent_store_lists_apps_before_any_search_or_upstream_request
     assert!(html.contains("Recently added to your family catalog"));
     assert!(html.contains("Family paint") && html.contains("https://play-lh.googleusercontent.com/fixture"));
     assert!(html.contains("data-load-live=\"false\""));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn device_learning_and_individual_pause_are_independent_of_approval() {
+    use axum::{Extension, extract::State, response::IntoResponse};
+    let fixture = Fixture::new().await;
+    let db = &fixture.db;
+    let app = router(fixture.state.clone());
+    let session = login(app.clone(), db).await;
+    sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Tablet'),(2,'Other')").execute(db).await.unwrap();
+    sqlx::query("INSERT INTO parent_events(id,device_id,event_id,event_type,source,payload_json)
+        VALUES(31,1,'pin-31','parent_pin_failed','device','{}')").execute(db).await.unwrap();
+    let mut alert = request("GET","/inbox/31",Body::empty());
+    alert.headers_mut().insert(header::COOKIE,session.parse().unwrap());
+    let response = send(app.clone(),alert).await;
+    assert_eq!(response.status(),StatusCode::OK);
+    let body = to_bytes(response.into_body(),200_000).await.unwrap();
+    let html = std::str::from_utf8(&body).unwrap();
+    assert!(html.contains("/devices/1#parent-pin") && html.contains("Unsuccessful parent code attempt"));
+    sqlx::query("INSERT INTO device_policy(device_id,policy_state,app_access_mode,allowlist_json)
+        VALUES(1,'active','allowlist','[\"org.example.math\",\"org.example.game\"]')")
+        .execute(db).await.unwrap();
+    sqlx::query("INSERT INTO device_status(device_id,installed_apps_json) VALUES(1,
+        '[{\"package_name\":\"org.example.game\",\"label\":\"Game\"},{\"package_name\":\"org.example.math\",\"label\":\"Math\"}]')")
+        .execute(db).await.unwrap();
+    sqlx::query("INSERT INTO app_groups(id,device_id,name,packages_json) VALUES
+        (1,1,'Learning','[\"org.example.math\"]'),(2,2,'Other','[\"org.example.other\"]'),(3,1,'Empty','[]')")
+        .execute(db).await.unwrap();
+    let post = |path: &str, body: &'static str| {
+        let mut req = request("POST", path, body);
+        req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
+        req.headers_mut().insert(header::ORIGIN, ORIGIN.parse().unwrap());
+        req.headers_mut().insert(header::CONTENT_TYPE, "application/x-www-form-urlencoded".parse().unwrap());
+        send(app.clone(), req)
+    };
+    let policy = || async {
+        let device = sqlx::query_as("SELECT * FROM devices WHERE id=1").fetch_one(db).await.unwrap();
+        let response = handlers::device_api::policy(State(fixture.state.clone()),
+            Extension(security::AuthedDevice(device)), Default::default()).await.into_response();
+        assert!(response.status().is_success());
+        serde_json::from_slice::<serde_json::Value>(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap()
+    };
+    let learn = "/devices/1/app-groups/learn-first";
+    let pause = "/devices/1/apps/pause";
+    assert_eq!(post(learn,"action=start&schedule=manual&minutes=20&group_id=1").await.status(),StatusCode::SEE_OTHER);
+    for body in ["action=save&schedule=daily&minutes=20&group_id=2","action=start&schedule=manual&minutes=20&group_id=3"] {
+        assert!(post(learn,body).await.headers()[header::LOCATION].to_str().unwrap().contains("invalid"));
+    }
+    assert_eq!(post(pause,"action=pause&package=com.android.vending").await.status(),StatusCode::BAD_REQUEST);
+    assert_eq!(post(pause,"action=pause&package=org.example.other").await.status(),StatusCode::CONFLICT);
+    assert_eq!(post(pause,"action=pause&package=org.example.game").await.status(),StatusCode::OK);
+    let wire = policy().await;
+    fn group(wire: &serde_json::Value, id: i64) -> &serde_json::Value {
+        wire["app_groups"].as_array().unwrap().iter().find(|g| g["id"] == id).unwrap()
+    }
+    assert_eq!(group(&wire,1)["learn_first_action"],"start");
+    assert_eq!(group(&wire,1)["learn_first_minutes"],20);
+    assert_eq!(group(&wire,-2)["override_mode"],"pause");
+    assert_eq!(group(&wire,-2)["packages"],serde_json::json!(["org.example.game"]));
+    assert_eq!(wire["allowlist"],serde_json::json!(["org.example.math","org.example.game"]));
+    assert_eq!(wire["packages_to_uninstall"],serde_json::json!([]));
+    assert_eq!(post(pause,"action=15&package=org.example.game").await.status(),StatusCode::OK);
+    let timed = policy().await;
+    assert_eq!(group(&timed,-2)["time_passes"]["org.example.game"]["mode"],"allow");
+    assert_eq!(post(learn,"action=skip&group_id=1").await.status(),StatusCode::SEE_OTHER);
+    assert_eq!(group(&policy().await,1)["learn_first_action"],"skip");
+    assert_eq!(post(pause,"action=resume&package=org.example.game").await.status(),StatusCode::OK);
+    assert_eq!(post(learn,"action=off&group_id=1").await.status(),StatusCode::SEE_OTHER);
+    let clear = policy().await;
+    assert_eq!(clear["app_groups"].as_array().unwrap().len(),2);
+    assert!(group(&clear,1)["learn_first_minutes"].is_null());
+    assert_eq!(clear["allowlist"],wire["allowlist"]);
     fixture.close().await;
 }
 
@@ -469,10 +548,21 @@ async fn sharing_saves_a_family_bookmark_without_catalog_or_device_authority() {
     let inbox = get("/inbox").await;
     let body = to_bytes(inbox.into_body(), 200_000).await.unwrap();
     assert!(std::str::from_utf8(&body).unwrap().contains(&format!("/apps/requests/{id}/install")));
+    let event_id = count("SELECT id FROM parent_events WHERE event_type='app_request_decided'
+        AND json_extract(payload_json,'$.package_name')='org.example.race'").await.unwrap();
+    let path = format!("/inbox/{event_id}");
+    let detail = get(&path).await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let body = to_bytes(detail.into_body(), 200_000).await.unwrap();
+    let html = std::str::from_utf8(&body).unwrap();
+    assert!(html.contains(&format!("/apps/requests/{id}/install")) && !html.contains("org.example.paint"));
+    assert_eq!(count("SELECT count(*) FROM parent_events WHERE read_at IS NOT NULL").await.unwrap(),0);
     let installed: Vec<crate::models::InstalledApp> = serde_json::from_value(serde_json::json!([
         {"package_name":"org.example.race","label":"Race","installer_package":"com.android.vending"}
     ])).unwrap();
     handlers::app_requests::reconcile_install_inventory(&fixture.state,1,&installed).await.unwrap();
+    let body = to_bytes(get(&path).await.into_body(),200_000).await.unwrap();
+    assert!(!std::str::from_utf8(&body).unwrap().contains(&format!("/apps/requests/{id}/install")));
     assert_eq!(count("SELECT count(*) FROM actionable_app_requests a JOIN app_requests r ON a.id=r.id
         WHERE r.package_name='org.example.race'").await.unwrap(),0);
     assert_eq!(count("SELECT count(*) FROM app_requests WHERE package_name='org.example.race' AND installation_state='installed'").await.unwrap(),1);

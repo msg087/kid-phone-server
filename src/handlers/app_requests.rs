@@ -129,6 +129,10 @@ pub(super) struct AppRequestRow {
 }
 
 pub(super) async fn request_cards(db:&sqlx::SqlitePool,pending_only:bool)->Result<Vec<AppRequestRow>,sqlx::Error> {
+    request_cards_for(db, pending_only, None).await
+}
+
+pub(super) async fn request_cards_for(db:&sqlx::SqlitePool,pending_only:bool, target:Option<(i64,i64)>)->Result<Vec<AppRequestRow>,sqlx::Error> {
     sqlx::query_as::<_, AppRequestRow>(
         "SELECT r.id,d.name AS device_name,r.title,r.developer,COALESCE(r.play_icon_url,track.play_icon_url) AS icon_url,r.package_name,r.status,r.installation_state,r.created_at,
         track.id AS track_id,
@@ -146,9 +150,10 @@ pub(super) async fn request_cards(db:&sqlx::SqlitePool,pending_only:bool)->Resul
         FROM app_requests r JOIN devices d ON d.id=r.device_id
         LEFT JOIN tracked_apps track ON track.id=(SELECT MIN(id) FROM tracked_apps WHERE package_name=r.package_name)
         LEFT JOIN device_tracked_apps assignment ON assignment.device_id=r.device_id AND assignment.tracked_app_id=track.id
-        WHERE r.id IN (SELECT id FROM actionable_app_requests) OR (?=0 AND r.status='approved')
+        WHERE (r.id IN (SELECT id FROM actionable_app_requests) OR (?=0 AND r.status='approved'))
+          AND (? IS NULL OR (r.id=? AND r.device_id=?))
         ORDER BY r.created_at DESC,r.id DESC LIMIT 100"
-    ).bind(pending_only).fetch_all(db).await
+    ).bind(pending_only).bind(target.map(|t|t.0)).bind(target.map(|t|t.0)).bind(target.map(|t|t.1)).fetch_all(db).await
 }
 #[derive(Template)]
 #[template(path = "app_requests.html")]

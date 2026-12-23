@@ -197,12 +197,20 @@ pub fn summaries(groups: &[AppGroup], now_ms: i64, today: &str) -> Vec<AppGroupS
                 progress: g.used_minutes.zip(g.daily_limit_minutes)
                     .filter(|(_, limit)| *limit > 0 && g.usage_day.as_deref() == Some(today))
                     .map(|(used, limit)| used.saturating_mul(100).saturating_div(limit).clamp(0, 100)),
-                goal: g.learning_group_id.zip(g.learning_goal_minutes).and_then(|(id, goal)| {
+                goal: g.learn_first_minutes.map(|goal| {
+                    let schedule = if g.learn_first_daily { "daily" } else { "manual" };
+                    let progress = match (g.learn_first_remaining, g.usage_day.as_deref()) {
+                        (Some(0), Some(day)) => format!("Other apps released from learning · {day}"),
+                        (Some(left), Some(day)) => format!("{left} min left · {day}"),
+                        _ => "Waiting for device report".into(),
+                    };
+                    format!("Learn first · {goal} min · {schedule} · {progress}")
+                }).or_else(|| g.learning_group_id.zip(g.learning_goal_minutes).and_then(|(id, goal)| {
                     let source = groups.iter().find(|s| s.id == id)?;
                     let progress = source.used_minutes.filter(|_| source.usage_day.as_deref() == Some(today))
                         .map(|used| format!("{} of ", duration_label(used))).unwrap_or_default();
                     Some(format!("Learn first: {} · {progress}{} required", source.name, duration_label(goal)))
-                }).unwrap_or_default(),
+                })).unwrap_or_default(),
                 id: g.id,
                 name: g.name.clone(),
                 rules_label: rules.join(" · "),
@@ -225,6 +233,10 @@ const NOTE_NO_USAGE_ACCESS: &str = "This phone can't count app time yet, so dail
 /// A warning for the device page/manage page when app groups can't fully work on this phone, or
 /// an empty string when they can.
 pub fn usage_note(groups: &[AppGroup], latest_status: Option<&DeviceStatus>) -> String {
+    if groups.iter().any(|g| g.learn_first_minutes.is_some()) &&
+        latest_status.and_then(|s| s.app_version_code).unwrap_or(0) < 168 {
+        return "Device-wide Learn first requires launcher 0.59.22 or newer. This device hasn't reported support yet.".into();
+    }
     if groups.is_empty() {
         return String::new();
     }
@@ -234,7 +246,7 @@ pub fn usage_note(groups: &[AppGroup], latest_status: Option<&DeviceStatus>) -> 
     }
     match latest_status.map(|s| s.usage_access_granted) {
         Some(None) => NOTE_OLD_LAUNCHER.to_string(),
-        Some(Some(false)) if groups.iter().any(|g| g.learning_group_id.is_some()) =>
+        Some(Some(false)) if groups.iter().any(|g| g.learning_group_id.is_some() || g.learn_first_minutes.is_some()) =>
             "App time tracking is off. Groups with learning goals stay locked on supported launchers. Enable App time tracking in launcher settings.".into(),
         Some(Some(false)) if groups.iter().any(|g| g.daily_limit_minutes.is_some()) => {
             NOTE_NO_USAGE_ACCESS.to_string()
@@ -275,6 +287,10 @@ struct GroupForm {
 #[derive(Template)]
 #[template(path = "app_groups.html")]
 struct AppGroupsTemplate {
+    has_learning_candidate: bool,
+    learning_id: i64,
+    learning_minutes: i64,
+    learning_daily: bool,
     selected_app: Option<(String, String, i64)>,
     title: String,
     device: Device,
@@ -344,7 +360,7 @@ pub async fn show_app_groups(
         }
     }
 
-    let forms = groups
+    let forms: Vec<GroupForm> = groups
         .iter()
         .map(|g| {
             let in_group: HashSet<String> = g.packages().into_iter().collect();
@@ -403,8 +419,14 @@ pub async fn show_app_groups(
         })
         .collect();
 
+    let learning = groups.iter().find(|g| g.learn_first_minutes.is_some());
     Html(
         AppGroupsTemplate {
+            has_learning_candidate: forms.iter().any(|g| g.member_count > 0 && g.learning_group_id == 0 &&
+                g.no_limit && g.allowed_start == g.allowed_end),
+            learning_id: learning.map_or(0, |g| g.id),
+            learning_minutes: learning.and_then(|g| g.learn_first_minutes).unwrap_or(20),
+            learning_daily: learning.is_none_or(|g| g.learn_first_daily),
             selected_app: params.get("app").and_then(|package| {
                 candidates.iter().find(|a| a.package_name == *package).map(|a| {
                     (package.clone(), a.label.clone(), owner.get(package).map_or(0, |o| o.0))
@@ -582,6 +604,11 @@ pub async fn update_group(
 }
 
 fn valid_goals(groups: &[AppGroup]) -> bool {
+    if groups.iter().any(|g| g.learn_first_minutes.is_some() &&
+        (g.packages().is_empty() || g.learning_group_id.is_some() || g.daily_limit_minutes.is_some() ||
+         g.allowed_start_minutes.zip(g.allowed_end_minutes).is_some_and(|(a,b)| a != b))) {
+        return false;
+    }
     groups.iter().all(|target| match (target.learning_group_id, target.learning_goal_minutes) {
         (None, None) => true,
         (Some(id), Some(goal @ 1..=1440)) => groups.iter().any(|source| {
@@ -598,7 +625,7 @@ pub async fn delete_group(
     Path((id, gid)): Path<(i64, i64)>,
     Extension(_admin): Extension<CurrentAdmin>,
 ) -> impl IntoResponse {
-    let deleted = sqlx::query("DELETE FROM app_groups WHERE id = ? AND device_id = ?
+    let deleted = sqlx::query("DELETE FROM app_groups WHERE id = ? AND device_id = ? AND learn_first_minutes IS NULL
         AND NOT EXISTS (SELECT 1 FROM app_groups WHERE learning_group_id=?)")
         .bind(gid)
         .bind(id)
@@ -667,6 +694,109 @@ async fn commit_group_change(state: &AppState, mut tx: sqlx::Transaction<'_, sql
     tx.commit().await.map_err(db_error)?;
     let _ = state.command_notify.send(id);
     Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct LearningForm {
+    group_id: i64,
+    minutes: Option<i64>,
+    schedule: Option<String>,
+    action: String,
+}
+
+pub async fn learn_first(
+    State(state): State<AppState>, Path(id): Path<i64>,
+    Extension(_admin): Extension<CurrentAdmin>, Form(form): Form<LearningForm>,
+) -> Result<Redirect, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let db_error = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    let invalid = || Redirect::to(&format!("/devices/{id}/app-groups?invalid=1"));
+    match form.action.as_str() {
+        "save" | "start" => {
+            let Some(minutes) = form.minutes.filter(|v| (1..=1440).contains(v)) else { return Ok(invalid()) };
+            let daily = match form.schedule.as_deref() {
+                Some("daily") => true,
+                Some("manual") => false,
+                _ => return Ok(invalid()),
+            };
+            sqlx::query("UPDATE app_groups SET learn_first_minutes=NULL,learn_first_daily=0,
+                learn_first_action=NULL,learn_first_at_ms=NULL,learn_first_remaining=NULL
+                WHERE device_id=? AND learn_first_minutes IS NOT NULL")
+                .bind(id).execute(&mut *tx).await.map_err(db_error)?;
+            let row = sqlx::query_as::<_, AppGroup>("UPDATE app_groups SET learn_first_minutes=?,
+                learn_first_daily=?,learn_first_action=?,learn_first_at_ms=?,learn_first_remaining=NULL
+                WHERE device_id=? AND id=? RETURNING *")
+                .bind(minutes).bind(daily).bind((form.action == "start").then_some("start"))
+                .bind(now_epoch_ms()).bind(id).bind(form.group_id)
+                .fetch_optional(&mut *tx).await.map_err(db_error)?;
+            let Some(group) = row else { return Ok(invalid()) };
+            if !valid_goals(&[group]) { return Ok(invalid()); }
+        }
+        "skip" | "off" => {
+            let changed = sqlx::query("UPDATE app_groups SET
+                learn_first_minutes=CASE WHEN ? THEN NULL ELSE learn_first_minutes END,
+                learn_first_action=?,learn_first_at_ms=?,learn_first_remaining=NULL
+                WHERE device_id=? AND id=? AND learn_first_minutes IS NOT NULL")
+                .bind(form.action == "off").bind((form.action == "skip").then_some("skip"))
+                .bind(now_epoch_ms()).bind(id).bind(form.group_id)
+                .execute(&mut *tx).await.map_err(db_error)?;
+            if changed.rows_affected() != 1 { return Ok(invalid()); }
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
+    }
+    commit_group_change(&state, tx, id).await?;
+    Ok(Redirect::to(&format!("/devices/{id}/app-groups#learn-first")))
+}
+
+#[derive(Deserialize)]
+pub struct PauseAppForm {
+    package: String,
+    action: String,
+}
+
+pub async fn pause_app(
+    State(state): State<AppState>, Path(id): Path<i64>,
+    Extension(_admin): Extension<CurrentAdmin>, Form(form): Form<PauseAppForm>,
+) -> Result<axum::Json<Option<i64>>, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let db_error = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let pkg = form.package.as_str();
+    if !super::google_play::valid_bookmark(pkg) { return Err(StatusCode::BAD_REQUEST); }
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    if form.action == "resume" {
+        sqlx::query("DELETE FROM device_app_pauses WHERE device_id=? AND package_name=?")
+            .bind(id).bind(pkg).execute(&mut *tx).await.map_err(db_error)?;
+    } else {
+        let eligible = sqlx::query_scalar::<_,bool>("SELECT EXISTS(
+            SELECT 1 FROM device_policy p, json_each((SELECT installed_apps_json FROM device_status
+                WHERE device_id=p.device_id AND installed_apps_json IS NOT NULL ORDER BY reported_at DESC,id DESC LIMIT 1)) a
+            WHERE p.device_id=? AND p.policy_state='active'
+              AND (p.app_access_mode='unrestricted' OR ? IN (SELECT value FROM json_each(p.allowlist_json)))
+              AND json_extract(a.value,'$.package_name')=? AND COALESCE(json_extract(a.value,'$.installed'),1)
+              AND COALESCE(json_extract(a.value,'$.access_class'),'')!='protected_service'
+              AND NOT EXISTS(SELECT 1 FROM device_self_install_blocks b WHERE b.device_id=p.device_id AND b.package_name=?))")
+            .bind(id).bind(pkg).bind(pkg).bind(pkg).fetch_one(&mut *tx).await.map_err(db_error)?;
+        if !eligible { return Err(StatusCode::CONFLICT); }
+        match form.action.as_str() {
+            "pause" => {
+                sqlx::query("INSERT INTO device_app_pauses(device_id,package_name) VALUES(?,?)
+                    ON CONFLICT(device_id,package_name) DO UPDATE SET resume_until_ms=0")
+                    .bind(id).bind(pkg).execute(&mut *tx).await.map_err(db_error)?;
+            }
+            minutes @ ("15" | "30" | "60") => {
+                let until = now_epoch_ms() + minutes.parse::<i64>().unwrap() * 60_000;
+                let result = sqlx::query("UPDATE device_app_pauses SET resume_until_ms=? WHERE device_id=? AND package_name=?")
+                    .bind(until).bind(id).bind(pkg).execute(&mut *tx).await.map_err(db_error)?;
+                if result.rows_affected() != 1 { return Err(StatusCode::CONFLICT); }
+            }
+            _ => return Err(StatusCode::BAD_REQUEST),
+        }
+    }
+    let until = sqlx::query_scalar("SELECT resume_until_ms FROM device_app_pauses WHERE device_id=? AND package_name=?")
+        .bind(id).bind(pkg).fetch_optional(&mut *tx).await.map_err(db_error)?;
+    commit_group_change(&state, tx, id).await?;
+    Ok(axum::Json(until))
 }
 
 #[derive(Deserialize)]

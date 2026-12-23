@@ -220,6 +220,23 @@ pub async fn policy(
         let network_firewall_enabled=network_rules.values().any(|minutes| (0..=1440).contains(minutes));
         let groups=sqlx::query_as::<_,crate::models::AppGroup>("SELECT * FROM app_groups WHERE device_id=? ORDER BY name COLLATE NOCASE,id")
             .bind(device.id).fetch_all(&mut *tx).await?;
+        let mut app_groups: Vec<_> = groups.iter().map(|g| AppGroupPolicy::from_group(g, now_ms)).collect();
+        let pauses = sqlx::query_as::<_,(String,i64)>("SELECT package_name,resume_until_ms FROM device_app_pauses WHERE device_id=? ORDER BY package_name")
+            .bind(device.id).fetch_all(&mut *tx).await?;
+        if !pauses.is_empty() {
+            // A separate suspension layer; do not move these apps out of their real groups.
+            let mut pause = AppGroupPolicy::from_group(&crate::models::AppGroup {
+                id: -2, name: "Paused apps".into(), override_mode: Some("pause".into()),
+                packages_json: "[]".into(), ..Default::default()
+            }, now_ms);
+            for (pkg, until_ms) in pauses {
+                if until_ms > now_ms {
+                    pause.time_passes.insert(pkg.clone(), crate::models::TimePass { mode: "allow".into(), until_ms });
+                }
+                pause.packages.push(pkg);
+            }
+            app_groups.push(pause);
+        }
         let dns_filter_version=compute_dns_filter_version_transaction(&state,&mut tx,device.id).await?;
         tx.commit().await?;
         let vpn_bypass_packages = policy.vpn_bypass_packages();
@@ -236,7 +253,7 @@ pub async fn policy(
             google_play_compatibility: policy.google_play_compatibility,
             dns_filter_version, dns_upstream_provider,
             packages_to_uninstall, lock_override, lock_override_until_ms,
-            app_groups: groups.iter().map(|g| AppGroupPolicy::from_group(g, now_ms)).collect(),
+            app_groups,
             vpn_bypass_packages, permission_policy,
         })
     }.await;
@@ -608,11 +625,14 @@ pub async fn status(
     for usage in report.app_group_usage.iter().flatten() {
         sqlx::query(
             "UPDATE app_groups SET used_minutes = ?, usage_day = ?, blocked_reason = ?, \
+             learn_first_remaining = CASE WHEN learn_first_at_ms = ? THEN ? ELSE learn_first_remaining END, \
              usage_reported_at = datetime('now') WHERE id = ? AND device_id = ?",
         )
         .bind(usage.used_minutes)
         .bind(&usage.day)
         .bind(&usage.blocked_reason)
+        .bind(usage.learn_first_at_ms)
+        .bind(usage.learn_first_remaining)
         .bind(usage.group_id)
         .bind(device.id)
         .execute(&state.db)

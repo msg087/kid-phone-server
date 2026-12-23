@@ -133,6 +133,11 @@ pub struct DeviceStatus {
 /// pause/allow override - see migrations/0024_app_groups.sql and `handlers::app_groups`.
 #[derive(sqlx::FromRow, Clone, Default)]
 pub struct AppGroup {
+    pub learn_first_minutes: Option<i64>,
+    pub learn_first_daily: bool,
+    pub learn_first_action: Option<String>,
+    pub learn_first_at_ms: Option<i64>,
+    pub learn_first_remaining: Option<i64>,
     pub time_passes_json: String,
     pub learning_group_id: Option<i64>,
     pub learning_goal_minutes: Option<i64>,
@@ -561,6 +566,10 @@ pub struct PolicyResponse {
 /// `PolicyResponse::lock_override`.
 #[derive(Serialize)]
 pub struct AppGroupPolicy {
+    pub learn_first_minutes: Option<i64>,
+    pub learn_first_daily: bool,
+    pub learn_first_action: Option<String>,
+    pub learn_first_at_ms: Option<i64>,
     pub time_passes: std::collections::BTreeMap<String, TimePass>,
     pub learning_group_id: Option<i64>,
     pub learning_goal_minutes: Option<i64>,
@@ -582,6 +591,10 @@ impl AppGroupPolicy {
         };
         Self {
             id: group.id,
+            learn_first_minutes: group.learn_first_minutes,
+            learn_first_daily: group.learn_first_daily,
+            learn_first_action: group.learn_first_action.clone(),
+            learn_first_at_ms: group.learn_first_at_ms,
             name: group.name.clone(),
             packages: group.packages(),
             time_passes: group.active_passes(now_ms),
@@ -684,6 +697,8 @@ pub struct PlaySigninResponse {
 /// The phone's view of one app group right now - see `handlers::device_api::status`.
 #[derive(Deserialize)]
 pub struct AppGroupUsageReport {
+    pub learn_first_at_ms: Option<i64>,
+    pub learn_first_remaining: Option<i64>,
     pub group_id: i64,
     /// None when the phone can't count time (no usage access).
     pub used_minutes: Option<i64>,

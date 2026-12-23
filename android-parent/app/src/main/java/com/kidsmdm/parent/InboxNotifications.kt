@@ -65,7 +65,8 @@ class InboxNotifications : Service() {
     override fun onCreate() {
         super.onCreate()
         prepare(this)
-        val open = PendingIntent.getActivity(this,0,Intent(this,ConsoleActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this,0,Intent(this,ConsoleActivity::class.java)
+            .putExtra("open_inbox",true),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         startForeground(1200, Notification.Builder(this,SERVICE).setSmallIcon(R.drawable.inbox_notification)
             .setContentTitle("Kids MDM Parent").setContentText("Listening for family inbox alerts")
             .setContentIntent(open).setOngoing(true).build())
@@ -81,7 +82,7 @@ class InboxNotifications : Service() {
         if (!active || network == null || socket != null) return
         val cookie = CookieManager.getInstance().getCookie(origin) ?: run { stopSelf(); return }
         val request = Request.Builder().url("wss://${BuildConfig.PARENT_HOST}/api/parent/inbox-socket")
-            .header("Cookie",cookie).header("Origin",origin).build()
+            .header("Cookie",cookie).header("Origin",origin).header("X-Parent-Preview","1").build()
         socket = client.newWebSocket(request, object : WebSocketListener() {
             var key: String? = null
             override fun onMessage(ws: WebSocket, text:String) { main.post {
@@ -103,7 +104,7 @@ class InboxNotifications : Service() {
                         val id=msg.getLong("id")
                         val k=key!!
                         if (id>prefs.getLong(k,0)) {
-                            notifyItem(id)
+                            notifyItem(id, msg)
                             if (!prefs.edit().putLong(k,id).commit()) ws.cancel()
                         }
                     }
@@ -123,14 +124,27 @@ class InboxNotifications : Service() {
         main.postDelayed(retry,delay+Random.nextLong(delay/2))
         delay=(delay*2).coerceAtMost(60_000)
     } }
-    private fun notifyItem(id:Long) {
+    private fun notifyItem(id:Long, msg:JSONObject) {
+        val device = msg.optString("device").ifBlank { "Kids MDM Parent" }
+        val app = if (msg.isNull("app")) "" else msg.optString("app")
+        val (title, action) = when (msg.optString("kind")) {
+            "app_request_decided" -> "Finish Google Play installation" to "Select $device in Google Play"
+            "app_request_created" -> "App approval needed" to "Review the request for $device"
+            "parent_pin_failed" -> "Incorrect parent PIN" to "Review activity on $device"
+            "offline_override_used" -> "Parent unlock code used" to "Check restrictions on $device"
+            "policy_apply_failed" -> "Protection needs attention" to "Check what failed on $device"
+            "management_state_changed" -> "Device protection changed" to "Review $device"
+            "unauthorized_package_observed" -> "Unapproved app detected" to "Review apps on $device"
+            else -> "Kids MDM Parent" to "Review this inbox item"
+        }
+        val text = if (app.isBlank()) action else "$app · $action"
         val open=Intent(this,ConsoleActivity::class.java).setData(Uri.parse("$origin/inbox/$id"))
             .putExtra("inbox_id",id)
         val pending=PendingIntent.getActivity(this,0,open,PendingIntent.FLAG_IMMUTABLE)
         getSystemService(NotificationManager::class.java).notify("inbox:$id",1203,
             Notification.Builder(this,INBOX).setSmallIcon(R.drawable.inbox_notification)
-                .setContentTitle("Kids MDM Parent").setContentText("New family inbox activity")
-                .setVisibility(Notification.VISIBILITY_PRIVATE).setAutoCancel(true).setOnlyAlertOnce(true)
+                .setContentTitle(title).setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
+                .setVisibility(Notification.VISIBILITY_SECRET).setAutoCancel(true).setOnlyAlertOnce(true)
                 .setContentIntent(pending).build())
     }
     override fun onDestroy() {

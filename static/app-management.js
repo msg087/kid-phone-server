@@ -8,6 +8,52 @@
     const message = document.querySelector("[data-app-message]");
     let saving = false;
 
+    function renderPauses() {
+        list.querySelectorAll("[data-resume-until]").forEach(label => {
+            const end = Number(label.dataset.resumeUntil);
+            label.textContent = end > Date.now() ?
+                `Pause lifted until ${new Date(end).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})}` : "Paused";
+        });
+    }
+    renderPauses();
+    setInterval(renderPauses, 15000);
+    list.addEventListener("click", async event => {
+        const button = event.target.closest("[data-pause-action]");
+        if (!button || saving) return;
+        const row = button.form;
+        const controls = button.closest("[data-pause-controls]");
+        const result = controls.querySelector("[data-pause-result]");
+        if (changes.has(row)) {
+            result.textContent = "Apply or discard this app’s changes first.";
+            return;
+        }
+        saving = list.inert = true;
+        updateControls();
+        result.textContent = "Saving…";
+        try {
+            const response = await fetch(controls.dataset.pauseControls, {
+                method: "POST", redirect: "error",
+                body: new URLSearchParams({package: row.elements.package_name.value, action: button.dataset.pauseAction})
+            });
+            if (!response.ok) throw new Error();
+            const until = await response.json();
+            const label = row.querySelector("[data-pause-label]");
+            label.hidden = until === null;
+            if (until === null) delete label.dataset.resumeUntil;
+            else label.dataset.resumeUntil = String(until);
+            controls.querySelectorAll("[data-pause-action]").forEach(b => {
+                b.hidden = until === null && b.dataset.pauseAction !== "pause";
+            });
+            renderPauses();
+            result.textContent = "Saved. Takes effect on device sync.";
+        } catch {
+            result.textContent = "Could not confirm the change. Refresh and check this app.";
+        } finally {
+            saving = list.inert = false;
+            updateControls();
+        }
+    });
+
     function stage(row, checked, explicitBlock = false, uninstallOnly = false) {
         if (explicitBlock || uninstallOnly || checked !== row.elements.selected.defaultChecked) changes.set(row, {checked, uninstallOnly});
         else changes.delete(row);
@@ -75,6 +121,8 @@
             for (const [row, {checked, uninstallOnly}] of changes) {
                 const uninstall = row.querySelector("[data-app-uninstall]");
                 if (uninstall) uninstall.hidden = !checked;
+                const pause = row.querySelector("[data-pause-controls]");
+                if (pause) pause.hidden = !checked;
                 row.dataset.removing = String(!checked && row.dataset.onPhone === "true" && row.dataset.preinstalled !== "true");
                 if (uninstallOnly) {
                     row.elements.selected.disabled = true;

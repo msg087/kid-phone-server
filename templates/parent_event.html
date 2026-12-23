@@ -1,0 +1,42 @@
+<!DOCTYPE html><html lang="en"><head>{% include "partials/head.html" %}</head><body>
+{% include "partials/app_header.html" %}
+<main class="container parent-decisions">
+    <a href="/inbox{% if !event.event_type.starts_with("app_request_") %}?tab=alerts{% endif %}">‹ Inbox</a>
+    <h1>{{ event.label() }}</h1>
+    {% if !requests.is_empty() %}
+        {% include "partials/request_cards.html" %}
+    {% else %}
+    <article class="parent-alert">
+        <h2>{{ event.device_name }}</h2>
+        <p class="alert-meta">{{ event.received_at }} UTC{% if event.recurrence_count > 1 %} · {{ event.recurrence_count }} occurrences{% endif %}</p>
+        {% if event.event_type.starts_with("app_request_") %}
+            <p>This request no longer needs action. Check the latest installation status for {{ event.application() }}.</p>
+            <a class="button-small" href="/apps/requests">View installs</a>
+        {% else %}
+            {% if event.actionable_state == "resolved" %}<p><strong>Resolved</strong></p>{% endif %}
+            {% if event.application() != "Not reported" %}<p>{{ event.application() }}</p>{% endif %}
+            {% if event.control() != "Not reported" %}<p><strong>{{ event.control() }}</strong></p>{% endif %}
+            {% if event.reason() != "Not reported" %}<p>{{ event.reason() }}</p>{% endif %}
+            {% if event.desired() != "Not reported" %}<p>Expected: {{ event.desired() }}</p>{% endif %}
+            {% if event.observed() != "Not reported" %}<p>Reported: {{ event.observed() }}</p>{% endif %}
+            <div class="parent-alert-actions">
+            {% if event.event_type == "unauthorized_package_observed" %}
+                <a class="button-small" href="/devices/{{ event.device_id }}#apps">Review apps</a>
+            {% else if event.event_type == "parent_pin_failed" || event.event_type == "offline_override_used" %}
+                <a class="button-small" href="/devices/{{ event.device_id }}#parent-pin">Review parent PIN</a>
+            {% else %}
+                <a class="button-small" href="/devices/{{ event.device_id }}#compliance">Review device protection</a>
+            {% endif %}
+            {% if event.read_at.is_none() %}
+            <form method="post" action="/inbox/read">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="id" value="{{ event.id }}">
+                <button type="submit" class="button-secondary">Mark read</button>
+            </form>
+            {% endif %}
+            </div>
+        {% endif %}
+    </article>
+    {% endif %}
+    <p><a href="/devices/{{ event.device_id }}">Open {{ event.device_name }} ›</a></p>
+</main></body></html>

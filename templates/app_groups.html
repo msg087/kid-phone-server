@@ -7,9 +7,43 @@
     <a href="/devices/{{ device.id }}#app-groups">‹ {{ device.name }}</a>
     <div class="page-header"><h1>Groups &amp; limits</h1><a href="/devices/{{ device.id }}#time-report">App time ›</a></div>
     {% if invalid %}
-    <p class="error" role="alert">Changes weren’t saved. Choose a learning group on this device with apps, no goal of its own and enough daily time. Remove linked goals before emptying or deleting that group.</p>
+    <p class="error" role="alert">Changes weren’t saved. Learn first needs a group with apps, no daily limit, no restricted hours and no prerequisite. Turn it off and remove linked goals before emptying or deleting that group.</p>
     {% endif %}
     {% if !note.is_empty() %}<p class="error">{{ note }}</p>{% endif %}
+    <section class="card quick-group" id="learn-first">
+        <h2>Learn first</h2>
+        <p>Choose one learning group. All other child apps, including new installs, wait until the goal is met. Other limits still apply.</p>
+        {% if has_learning_candidate %}
+        <form method="post" action="/devices/{{ device.id }}/app-groups/learn-first">
+            <label>Learning group<select name="group_id" required>
+                {% if learning_id == 0 %}<option value="">Choose a group</option>{% endif %}
+                {% for g in groups %}
+                {% if g.member_count > 0 && g.learning_group_id == 0 && g.no_limit && g.allowed_start == g.allowed_end %}
+                <option value="{{ g.id }}" {% if g.id == learning_id %}selected{% endif %}>{{ g.name }}</option>
+                {% endif %}
+                {% endfor %}
+            </select></label>
+            <label>Learning minutes<input type="number" name="minutes" min="1" max="1440" required value="{{ learning_minutes }}"></label>
+            <label>When<select name="schedule">
+                <option value="daily" {% if learning_daily %}selected{% endif %}>Every day from midnight</option>
+                <option value="manual" {% if !learning_daily %}selected{% endif %}>Only when I start it</option>
+            </select></label>
+            <p class="subtitle">Save uses today’s foreground time for daily goals and clears manual sessions. Start now saves these settings and counts from zero. Sessions and skips end at midnight on the device.</p>
+            <button type="submit" name="action" value="save">Save schedule</button>
+            <button type="submit" name="action" value="start">Start now</button>
+        </form>
+        {% else %}
+        <p class="subtitle">Create a Learning group below and choose its apps. Leave its daily limit, hours and prerequisite unset.</p>
+        {% endif %}
+        {% if learning_id != 0 %}
+        {% for info in summaries %}{% if info.id == learning_id %}<p><strong>{{ info.name }}</strong> · {{ info.goal }}</p>{% endif %}{% endfor %}
+        <form method="post" action="/devices/{{ device.id }}/app-groups/learn-first">
+            <input type="hidden" name="group_id" value="{{ learning_id }}">
+            <button type="submit" class="button-secondary" name="action" value="skip">Skip today</button>
+            <button type="submit" class="button-secondary" name="action" value="off">Turn off Learn first</button>
+        </form>
+        {% endif %}
+    </section>
     {% if let Some(app) = selected_app %}
     <section class="card quick-group">
         <h2>{{ app.1 }}</h2>
@@ -46,7 +80,7 @@
         {% endfor %}
     </section>
     {% else %}
-    <p class="subtitle">Each group shares a daily time limit. For learn before play, add learning apps to one group, then set a goal in the games group.</p>
+    <p class="subtitle">Use additional groups only for shared limits, hours or separate goals.</p>
     {% endif %}
     <details class="card setting" id="new-group" {% if groups.is_empty() %}open{% endif %}>
         <summary>＋ Add a group<small>Choose a type or make your own</small></summary>

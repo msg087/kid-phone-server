@@ -167,6 +167,7 @@
 
     <div class="card" id="app-groups" data-device-section="applications">
         <div class="app-list-heading"><h2>Groups &amp; limits</h2><a href="#time-report">App time ›</a></div>
+        <a class="button-small button-secondary" href="/devices/{{ device.id }}/app-groups#learn-first">Learn first · schedule or start now</a>
         {% if app_groups.is_empty() %}
         <p class="subtitle">Share time limits across apps or require a learning goal before games.</p>
         <a href="/devices/{{ device.id }}/app-groups" class="button-small">Set up app groups</a>
@@ -325,12 +326,26 @@
                     <span class="app-row-title" data-app-name>{{ app.label }}</span>
                     <span class="app-access-label subtitle">{% if app.checked %}Approved{% else if !app.is_update && !app.catalog_blocked %}Not assigned{% else %}Not approved{% endif %}</span>
                     <strong data-block-label {% if !app.catalog_blocked %}hidden{% endif %}>Blocked on this phone</strong>
+                    <strong data-pause-label {% if let Some(until) = app_pauses.get(app.package_name.as_str()) %}data-resume-until="{{ until }}"{% else %}hidden{% endif %}>{% if let Some(until) = app_pauses.get(app.package_name.as_str()) %}{% if **until > pause_now_ms %}Temporarily resumed{% else %}Paused{% endif %}{% endif %}</strong>
                     <span class="app-status" data-installing="{{ app.is_installing }}" data-failed="{{ app.install_failed }}" data-awaiting="{{ app.awaiting_install }}" data-update="{{ app.is_update }}"{% if let Some(tid) = app.tracked_app_id %} data-tracked-app-id="{{ tid }}"{% endif %}>{{ app.status_label }}</span>
                     {% if app.show_no_release_hint %} <span class="subtitle">(requires a verified release before installation)</span>{% endif %}
                 </label>
                 {% if !app.package_name.is_empty() %}
                 <details class="app-options" {% if let Some(tid) = app.tracked_app_id %}{% if self.uses_play(tid) %}data-play-delivery{% endif %}{% endif %}>
                 <summary aria-label="Manage {{ app.label }}">Manage</summary>
+                {% if app.checked && app.is_update && !app.catalog_blocked && !pending_uninstalls.contains(app.package_name.as_str()) %}
+                <div data-pause-controls="/devices/{{ device.id }}/apps/pause">
+                    <p class="subtitle">Pause keeps this app installed. Resuming still respects learning, hours and limits.</p>
+                    <div class="routine-app-actions">
+                        <button type="button" class="button-small button-secondary" data-pause-action="pause">Pause app</button>
+                        <button type="button" class="button-small" data-pause-action="resume" {% if !app_pauses.contains_key(app.package_name.as_str()) %}hidden{% endif %}>Resume</button>
+                        {% for duration in [15,30,60] %}
+                        <button type="button" class="button-small button-secondary" data-pause-action="{{ duration }}" {% if !app_pauses.contains_key(app.package_name.as_str()) %}hidden{% endif %}>Allow {{ duration }} min</button>
+                        {% endfor %}
+                    </div>
+                    <span role="status" data-pause-result></span>
+                </div>
+                {% endif %}
                 {% if let Some(tid) = app.tracked_app_id %}
                 <p class="subtitle">Install with {% if self.uses_play(tid) %}Google Play{% else %}MDM server{% endif %}{% if installation_overrides.contains_key(tid) %} · device override{% endif %}</p>
                 {% endif %}
@@ -382,8 +397,8 @@
         {% if offline_override_used %}
         <div class="error">The offline override was used since this device's last check-in.</div>
         {% endif %}
-        <details><summary>Offline override PIN · {% if pin_configured %}Set{% else %}Not set{% endif %}</summary>
-        <p class="subtitle">Entering this PIN on an offline device lifts all restrictions until it syncs again.</p>
+        <details id="parent-pin"><summary>Offline override PIN · {% if pin_configured %}Set{% else %}Not set{% endif %}</summary>
+        <p class="subtitle">Use this PIN in Home → Settings → Parent passes for a timed learning or app exception. The lock screen’s recovery code lifts all restrictions until sync or expiry.</p>
         <label for="new_pin">{% if pin_configured %}Change PIN{% else %}Set a PIN{% endif %} (6-10 digits, leave blank to keep the current one)</label>
         <input type="text" id="new_pin" name="new_pin" inputmode="numeric" pattern="[0-9]{6,10}" maxlength="10" autocomplete="off">
         {% if pin_configured %}

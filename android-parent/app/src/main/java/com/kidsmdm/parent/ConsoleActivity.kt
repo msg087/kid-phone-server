@@ -181,7 +181,7 @@ class ConsoleActivity : Activity() {
                     if (awaitingListing && uri.path == "/devices" && listing != null) {
                         view.loadUrl(listing)
                     } else {
-                        if (uri.path == inboxPath) awaitingInbox = false
+                        if (uri.path == inboxPath || uri.path == "/inbox") awaitingInbox = false
                         if (awaitingInbox && uri.path == "/devices") view.loadUrl("https://${BuildConfig.PARENT_HOST}$inboxPath")
                         if (!checkedAlerts && uri.path in setOf("/devices", "/inbox",inboxPath)) {
                             checkedAlerts = true
@@ -195,7 +195,9 @@ class ConsoleActivity : Activity() {
                     AlertDialog.Builder(this@ConsoleActivity)
                         .setTitle("Can’t reach the parent dashboard")
                         .setMessage("Check your connection and try again.")
-                        .setPositiveButton("Retry") { _, _ -> view.loadUrl(home) }
+                        .setPositiveButton("Retry") { _, _ ->
+                            view.loadUrl(if (awaitingInbox) "https://${BuildConfig.PARENT_HOST}$inboxPath" else home)
+                        }
                         .setNeutralButton("Open in browser") { _, _ ->
                             try {
                                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(home)))

@@ -32,11 +32,12 @@ pub async fn connect(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let previews = headers.get("x-parent-preview").is_some_and(|v| v == "1");
     ws.max_message_size(128)
         .max_frame_size(128)
-        .on_upgrade(move |socket| listen(socket, state, session, admin.id))
+        .on_upgrade(move |socket| listen(socket, state, session, admin.id, previews))
 }
-async fn listen(mut socket: WebSocket, state: AppState, session: Session, account: i64) {
+async fn listen(mut socket: WebSocket, state: AppState, session: Session, account: i64, previews: bool) {
     let mut events = EVENTS.subscribe();
     let Ok(latest) = sqlx::query_scalar::<_, i64>("SELECT coalesce(max(id),0) FROM parent_notification_events")
         .fetch_one(&state.db)
@@ -75,8 +76,14 @@ async fn listen(mut socket: WebSocket, state: AppState, session: Session, accoun
         {
             return;
         }
-        let Ok(rows) = sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM parent_notification_events WHERE id>? ORDER BY id LIMIT 64",
+        // Only short server-owned labels. Never forward device payloads, URLs or PIN details.
+        let Ok(rows) = sqlx::query_as::<_, (i64,String,String,Option<String>)>(
+            "SELECT e.id,e.event_type,substr(d.name,1,60),substr(r.title,1,80)
+             FROM parent_notification_events n JOIN parent_events e ON e.id=n.id
+             JOIN devices d ON d.id=e.device_id
+             LEFT JOIN app_requests r ON e.source='server' AND r.device_id=e.device_id
+                AND r.id=json_extract(e.payload_json,'$.request_id')
+             WHERE e.id>? ORDER BY e.id LIMIT 64",
         )
         .bind(after)
         .fetch_all(&state.db)
@@ -85,12 +92,17 @@ async fn listen(mut socket: WebSocket, state: AppState, session: Session, accoun
             return;
         };
         let full = rows.len() == 64;
-        for id in rows {
+        for (id, kind, device, app) in rows {
+            let message = if previews {
+                serde_json::json!({"id":id,"kind":kind,"device":device,"app":app})
+            } else {
+                serde_json::json!({"id":id})
+            };
             if !matches!(
                 tokio::time::timeout(
                     Duration::from_secs(10),
                     socket.send(Message::Text(
-                        serde_json::json!({"id":id}).to_string().into()
+                        message.to_string().into()
                     ))
                 )
                 .await,

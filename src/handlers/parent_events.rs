@@ -252,7 +252,7 @@ pub async fn mark_read(State(state):State<AppState>, Extension(_):Extension<Curr
     if expected != form.csrf_token { return StatusCode::FORBIDDEN.into_response(); }
     match sqlx::query("UPDATE parent_events SET read_at=COALESCE(read_at,datetime('now')) WHERE (? IS NULL OR id=?)")
         .bind(form.id).bind(form.id).execute(&state.db).await {
-        Ok(_) => axum::response::Redirect::to("/inbox").into_response(),
+        Ok(_) => axum::response::Redirect::to("/inbox?tab=alerts").into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -906,21 +906,50 @@ fn encrypted_generic_message(
         .map_err(|_| "push payload unavailable".to_string())
 }
 
+#[derive(Template)]
+#[template(path = "parent_event.html")]
+struct EventTemplate {
+    title: String,
+    event: InboxRow,
+    requests: Vec<super::app_requests::AppRequestRow>,
+    csrf_token: String,
+}
+
 /// Notification clicks are allowed to navigate only to this same-origin,
 /// authenticated view. It has no side effects: a click is never approval/read.
 pub async fn detail(
     State(state): State<AppState>,
     Extension(_admin): Extension<CurrentAdmin>,
     Path(id): Path<i64>,
+    session: Session,
 ) -> Response {
-    let exists: Result<Option<i64>, _> =
-        sqlx::query_scalar("SELECT id FROM parent_events WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await;
-    match exists {
-        Ok(Some(_)) => axum::response::Redirect::to("/inbox").into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+    let event = match sqlx::query_as::<_, InboxRow>(
+        "SELECT e.*,d.name AS device_name,
+            COALESCE((SELECT GROUP_CONCAT(DISTINCT state) FROM parent_push_outbox WHERE event_row_id=e.id),'not queued') AS delivery_health
+         FROM parent_events e JOIN devices d ON d.id=e.device_id WHERE e.id=?"
+    ).bind(id).fetch_optional(&state.db).await {
+        Ok(Some(event)) => event,
+        Ok(None) => return axum::response::Redirect::to("/inbox?tab=history&resolved=true").into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let mut requests = Vec::new();
+    if event.source == "server" && event.event_type.starts_with("app_request_") &&
+        event.actionable_state != "resolved" {
+        if let Some(request) = serde_json::from_str::<Value>(&event.payload_json).ok()
+            .and_then(|v|v["request_id"].as_i64()) {
+            requests = match super::app_requests::request_cards_for(&state.db,true,Some((request,event.device_id))).await {
+                Ok(cards) => cards,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+        }
+    }
+    let csrf_token = session.get::<String>("parent_alerts_csrf").await.ok().flatten()
+        .unwrap_or_else(security::generate_csrf_token);
+    if session.insert("parent_alerts_csrf",csrf_token.clone()).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    match (EventTemplate { title: event.label().into(), event, requests, csrf_token }).render() {
+        Ok(html) => Html(html).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
