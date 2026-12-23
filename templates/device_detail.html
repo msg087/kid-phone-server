@@ -236,7 +236,7 @@
         <p class="subtitle">Nothing to show yet - the phone hasn't reported its installed apps, and nothing's been added to the <a href="/apps">Apps</a> catalog either.</p>
         {% else %}
         <div class="app-batch-toolbar" id="app-changes">
-            <label>Find an app <input type="search" data-app-search placeholder="Name or package"></label>
+            <label>Find an app <input type="search" data-app-search placeholder="Search apps"></label>
             <label>Show <select data-device-app-filter aria-label="Filter applications"><option value="all">All apps</option><option value="installed">Installed</option><option value="available">Available</option><option value="blocked">Blocked</option><option value="installing">Installing</option></select></label>
             <button type="button" data-app-apply disabled>Apply changes</button>
             <button type="button" data-app-discard disabled>Discard</button>
@@ -282,14 +282,17 @@
                 </label>
                 {% if app.checked %}<p class="app-choice-hint subtitle">Turning off access {% if app.is_update %}requests an uninstall and blocks future installation{% else %}blocks this app on the phone{% endif %}.</p>{% endif %}
                 {% if !app.package_name.is_empty() %}
-                <details class="app-row-details"><summary>Manage app</summary>
-                    <p>To pause use without removing the app, use <a href="#app-groups">App groups</a>.</p>
+                <div class="routine-app-actions">
+                    <a href="#app-groups" class="button-small button-secondary">Use &amp; time limits</a>
+                    {% if app.is_update %}
+                    <button type="button" data-network-mode="allow" data-network-url="/devices/{{ device.id }}/network" data-package="{{ app.package_name }}" class="button-small button-secondary">Allow internet</button>
+                    <button type="button" data-network-mode="block" data-network-url="/devices/{{ device.id }}/network" data-package="{{ app.package_name }}" class="button-small button-secondary">Block internet</button>
+                    {% else if app.tracked_app_id.is_some() %}<button type="button" data-app-install class="button-small">Install</button>{% endif %}
                     {% if app.is_update || app.tracked_app_id.is_some() %}<a href="/devices/{{ device.id }}/permissions#package-{{ app.package_name }}" class="button-small button-secondary">Permissions</a>{% endif %}
                     <a href="/devices/{{ device.id }}/network#network-{{ app.package_name }}" class="button-small button-secondary">Network rules</a>
-                    {% if let Some(evidence) = app_evidence.get(app.package_name.as_str()) %}<details><summary>Device report &amp; effective network</summary><p>{{ evidence }}</p></details>{% endif %}
-                    <button type="button" data-app-remove class="button-small button-danger" {% if app.checked || app.catalog_blocked %}hidden{% endif %}>{% if app.preinstalled %}Block on this phone{% else if app.is_update %}Uninstall and block{% else %}Block on this phone{% endif %}</button>
-                    <details><summary>Technical details</summary><code>{{ app.package_name }}</code></details>
-                </details>
+                    {% if let Some(evidence) = app_evidence.get(app.package_name.as_str()) %}<details><summary>Advanced</summary><p>{{ evidence }}</p><code>{{ app.package_name }}</code></details>{% endif %}
+                    <button type="button" data-app-remove class="button-small button-danger" {% if app.catalog_blocked %}hidden{% endif %}>{% if app.preinstalled %}Block on this phone{% else if app.is_update %}Uninstall{% else %}Block installation{% endif %}</button>
+                </div>
                 {% endif %}
                 <strong data-app-preview></strong>
                 <noscript><button type="submit">Apply this app</button></noscript>

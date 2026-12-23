@@ -584,6 +584,11 @@ async fn sync_one_app(state: &AppState, app: &TrackedApp) -> Result<(), String> 
 
 /// The check itself, for a caller already holding the app's [CheckGuard].
 async fn run_check(state: &AppState, app: &TrackedApp) -> Result<(), String> {
+    if !app.is_launcher && (app.installation_source=="google_play" || !app.family_catalog) {
+        let mdm_override:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_tracked_apps d JOIN tracked_apps t ON t.id=d.tracked_app_id LEFT JOIN device_installation_sources o ON o.device_id=d.device_id AND o.tracked_app_id=d.tracked_app_id WHERE d.tracked_app_id=? AND COALESCE(o.installation_source,t.installation_source)='mdm_server')")
+            .bind(app.id).fetch_one(&state.db).await.map_err(|e|e.to_string())?;
+        if !mdm_override { return Ok(()); }
+    }
     let result = match app.source_type.as_str() {
         "github" => sync_github_app(state, app).await,
         "play" => sync_play_app(state, app).await,

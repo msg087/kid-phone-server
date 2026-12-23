@@ -21,6 +21,7 @@
     <a class="family-attention" href="/apps/requests"><span><strong>A little help from you</strong><br>{{ pending_requests }} app request{% if pending_requests != 1 %}s{% endif %} waiting for a decision</span><span aria-hidden="true">→</span></a>
     {% endif %}
     <div class="family-section-heading"><h2>Your devices</h2><a href="/devices/locate">Find a device →</a></div>
+    {% if !requests.is_empty() %}<section aria-label="Pending requests"><h2>Waiting for your approval</h2>{% include "partials/request_cards.html" %}</section>{% endif %}
     {% if devices.is_empty() %}
     <section class="card family-empty"><span class="family-device-art" aria-hidden="true">♡</span><h2>Welcome to your family space</h2><p>Add your child's device to set up apps, daily routines and a little more independence.</p><a href="/devices/new" class="button">Set up your first device</a></section>
     {% else %}

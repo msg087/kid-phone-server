@@ -569,7 +569,7 @@ pub async fn catalog(
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT a.name, a.latest_release_id, d.name FROM store_device_apps x \
          JOIN tracked_apps a ON a.id = x.tracked_app_id JOIN store_devices d ON d.id = x.device_id \
-         WHERE x.device_id = ? AND a.enabled = 1 AND a.latest_release_id IS NOT NULL",
+          WHERE x.device_id = ? AND a.enabled = 1 AND a.installation_source='mdm_server' AND a.latest_release_id IS NOT NULL",
     )
     .bind(device.id)
     .fetch_all(&state.db)
@@ -614,7 +614,7 @@ pub async fn asset(
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM store_device_apps x JOIN tracked_apps a ON a.id=x.tracked_app_id \
           JOIN tracked_app_releases r ON r.tracked_app_id=a.id \
-          WHERE x.device_id=? AND a.enabled=1 AND r.release_id=?)",
+          WHERE x.device_id=? AND a.enabled=1 AND a.installation_source='mdm_server' AND r.release_id=?)",
     ).bind(device.id).bind(&release_id).fetch_one(&state.db).await.unwrap_or(false);
     if !allowed {
         return StatusCode::NOT_FOUND.into_response();

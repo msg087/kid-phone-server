@@ -188,6 +188,7 @@ pub struct BannedIp {
 
 #[derive(sqlx::FromRow, Clone)]
 pub struct TrackedApp {
+    pub installation_source: String,
     pub id: i64,
     pub family_catalog: bool,
     pub name: String,
@@ -734,6 +735,7 @@ pub struct DnsBlocklistCategory {
 
 #[derive(Serialize)]
 pub struct TrackedAppUpdate {
+    pub vps_replacement_authorized: bool,
     pub id: i64,
     /// The admin-facing name from the Apps catalog (e.g. "Tailscale") - used client-side for the
     /// install-progress notification, since [package_name] can no longer be relied on to be

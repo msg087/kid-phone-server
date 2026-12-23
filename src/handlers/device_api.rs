@@ -652,6 +652,10 @@ pub async fn status(
     // asking the device to do. See migrations/0014_device_pending_uninstalls.sql's doc comment for
     // why this table exists instead of reusing the device_commands queue.
     if let Some(installed) = &report.installed_apps {
+        if let Err(error)=super::app_requests::reconcile_play_inventory(&state,device.id,installed).await {
+            tracing::error!("Play inventory reconciliation: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         let removable: Vec<_> = installed
             .iter()
             .filter(|app| {
@@ -1282,6 +1286,7 @@ pub async fn tracked_app_updates(
             continue;
         }
         if (!canonical_launcher && app_is_blocked(&state, device.id, &app.package_name).await)
+            || (!canonical_launcher && crate::handlers::app_requests::effective_source(&state.db,device.id,app.id).await.ok().as_deref()!=Some("mdm_server"))
             || (!app.enabled && !canonical_launcher)
             || (!app_is_assigned(&state, device.id, app.id).await && !canonical_launcher)
         {
@@ -1311,6 +1316,7 @@ pub async fn tracked_app_updates(
             });
         }
         updates.push(TrackedAppUpdate {
+            vps_replacement_authorized: crate::handlers::app_requests::replacement_authorized(&state.db,device.id,app.id).await,
             id: app.id,
             name: app.name,
             package_name: app.package_name,
@@ -1352,6 +1358,7 @@ pub async fn tracked_app_release_manifest(
         })
         .collect();
     Json(serde_json::json!({
+        "vps_replacement_authorized": crate::handlers::app_requests::replacement_authorized(&state.db,device.id,app.id).await,
         "release_id": release.manifest.release_id,
         "package_name": release.manifest.package_name,
         "version_code": release.manifest.version_code,
@@ -1529,6 +1536,7 @@ async fn authorized_release(
     let canonical_launcher = is_verified_production_launcher(&app, &release);
     (canonical_launcher
         || (!app_is_blocked(state, device_id, &app.package_name).await
+            && crate::handlers::app_requests::effective_source(&state.db,device_id,app.id).await.ok().as_deref()==Some("mdm_server")
             && app.enabled
             && app_is_assigned(state, device_id, app.id).await))
         .then_some((app, release))

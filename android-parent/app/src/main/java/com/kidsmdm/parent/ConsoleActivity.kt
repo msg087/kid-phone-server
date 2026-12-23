@@ -87,6 +87,13 @@ class ConsoleActivity : Activity() {
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (request.isForMainFrame && request.url.scheme=="https" &&
+                        request.url.host=="play.google.com" && request.url.path=="/store/apps/details" &&
+                        request.url.getQueryParameter("id")?.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+"))==true) {
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW,request.url)) }
+                            .onFailure { Toast.makeText(this@ConsoleActivity,"No app can open the Google Play listing.",Toast.LENGTH_LONG).show() }
+                        return true
+                    }
                     if (request.isForMainFrame && isParentSite(request.url) &&
                         request.url.path == "/settings/google-play" && request.url.getQueryParameter("native-signin") == "1") {
                         signInToGooglePlay()

@@ -170,6 +170,7 @@ struct DevicesListTemplate {
     online_count: usize,
     pending_requests: i64,
     unread_alerts: i64,
+    requests: Vec<super::app_requests::AppRequestRow>,
 }
 
 pub async fn list_devices(State(state): State<AppState>) -> impl IntoResponse {
@@ -205,6 +206,7 @@ pub async fn list_devices(State(state): State<AppState>) -> impl IntoResponse {
     let rows: Vec<_> = devices.into_iter().map(|d| overview_row(d, now)).collect();
     let online_count = rows.iter().filter(|d| d.online).count();
     let pending_requests = rows.iter().map(|d| d.pending_requests).sum();
+    let requests = super::app_requests::request_cards(&state.db,true).await.unwrap_or_default();
 
     Html(
         DevicesListTemplate {
@@ -213,6 +215,7 @@ pub async fn list_devices(State(state): State<AppState>) -> impl IntoResponse {
             online_count,
             pending_requests,
             unread_alerts,
+            requests,
         }
         .render()
         .unwrap(),
@@ -408,6 +411,8 @@ struct DeviceDetailTemplate {
     device: Device,
     apps: Vec<UnifiedAppRow>,
     app_evidence: HashMap<String, String>,
+    installation_sources: HashMap<i64,String>,
+    installation_overrides: HashMap<i64,String>,
     protected_apps: HashSet<String>,
     pin_configured: bool,
     offline_override_used: bool,
@@ -476,9 +481,12 @@ pub async fn install_status(
     Path(id): Path<i64>,
 ) -> impl IntoResponse {
     let rows = sqlx::query_as::<_, (i64, i64, bool, Option<String>)>(
-        "SELECT tracked_app_id, percent, failed, source FROM device_install_progress \
-         WHERE device_id = ? AND (updated_at > datetime('now', '-10 minutes') \
-         OR (failed = 1 AND updated_at > datetime('now', '-1 day')))",
+        "SELECT p.tracked_app_id, p.percent, p.failed, p.source FROM device_install_progress p \
+         JOIN tracked_apps t ON t.id=p.tracked_app_id \
+         LEFT JOIN device_installation_sources o ON o.tracked_app_id=t.id AND o.device_id=p.device_id \
+         WHERE p.device_id = ? AND COALESCE(o.installation_source,t.installation_source)='mdm_server' \
+         AND (p.updated_at > datetime('now', '-10 minutes') \
+         OR (p.failed = 1 AND p.updated_at > datetime('now', '-1 day')))",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -945,6 +953,23 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
         .filter(|app| app.access_class.as_deref() == Some("protected_service"))
         .map(|app| app.package_name.clone()).collect();
     let network_labels = super::network::policy_labels(&state,id).await;
+    let source_rows:Vec<(i64,String,Option<String>)>=sqlx::query_as("SELECT t.id,COALESCE(o.installation_source,t.installation_source),o.installation_source FROM tracked_apps t LEFT JOIN device_installation_sources o ON o.tracked_app_id=t.id AND o.device_id=?")
+        .bind(id).fetch_all(&state.db).await.unwrap_or_default();
+    let installation_sources:HashMap<i64,String>=source_rows.iter().map(|(id,source,_)|(*id,source.clone())).collect();
+    let installation_overrides:HashMap<i64,String>=source_rows.into_iter().filter_map(|(id,_,source)|source.map(|s|(id,s))).collect();
+    for row in &mut apps {
+        if row.tracked_app_id.and_then(|id|installation_sources.get(&id)).is_some_and(|s|s=="google_play") {
+            row.show_no_release_hint=false;row.is_installing=false;row.awaiting_install=false;
+            row.install_failed=false;row.failure_text.clear();
+            let observed=installed.iter().find(|a|a.package_name==row.package_name && a.installed);
+            row.status_label=match observed {
+                Some(a) if a.installer_package.as_deref()==Some("com.android.vending")=>"Installed through Google Play",
+                Some(_)=>"Installed · Google Play acquisition unverified",
+                None if row.checked=>"Approved · awaiting Google Play installation",
+                None=>"Not installed · Google Play",
+            }.into();
+        }
+    }
     let app_evidence: HashMap<String,String> = apps.iter().map(|row| {
         let evidence = installed.iter().find(|app| app.package_name == row.package_name)
             .map(|app| format!("{}Reported hidden: {} · suspended: {} · installer: {} · version: {} ({}) · restriction: {}",
@@ -976,6 +1001,8 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     }).collect();
     Html(
         DeviceDetailTemplate {
+            installation_sources,
+            installation_overrides,
             app_evidence,
             protected_apps,
             volume_limits: [
@@ -1306,7 +1333,7 @@ async fn allow_package(
     id: i64,
     package: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE device_policy SET allowlist_json = json_insert(coalesce(allowlist_json, '[]'), '$[#]', ?), updated_at = datetime('now')
+    sqlx::query("UPDATE device_policy SET allowlist_json = json_insert(coalesce(allowlist_json, '[]'), '$[#]', ?), policy_revision=policy_revision+1, updated_at = datetime('now')
         WHERE device_id = ? AND NOT EXISTS (SELECT 1 FROM json_each(allowlist_json) WHERE value = ?)
         AND NOT EXISTS (SELECT 1 FROM device_catalog_blocks WHERE device_id = ? AND package_name = ?)")
         .bind(package).bind(id).bind(package).bind(id).bind(package).execute(conn).await?;

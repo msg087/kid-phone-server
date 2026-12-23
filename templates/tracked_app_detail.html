@@ -31,6 +31,20 @@
 
     {% if app.is_launcher %}
     <p class="hint">This is the launcher app itself - it's always installed on every device and can't be removed from this list.</p>
+    {% else %}
+    <section class="card">
+        <h2>Installation method</h2>
+        <form method="post" action="/apps/tracked/{{ app.id }}/installation-source">
+            <label>App default
+                <select name="installation_source">
+                    <option value="mdm_server" {% if app.installation_source == "mdm_server" %}selected{% endif %}>MDM Server · automatic reviewed APK delivery</option>
+                    <option value="google_play" {% if app.installation_source == "google_play" %}selected{% endif %}>Google Play · parent confirms on official listing</option>
+                </select>
+            </label>
+            <button type="submit">Save installation method</button>
+        </form>
+        <p>Device overrides take precedence. Google Play approval does not require a server APK release. Selecting a method does not uninstall or reinstall an app.</p>
+    </section>
     {% endif %}
 
     {% if app.has_pending() %}

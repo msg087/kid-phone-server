@@ -15,15 +15,125 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::security::CurrentAdmin;
 
-#[derive(sqlx::FromRow)]
-struct AppRequestRow {
-    id: i64,
-    device_name: String,
-    title: String,
-    developer: String,
-    icon_url: Option<String>,
+pub(crate) fn valid_source(value:&str)->bool {matches!(value,"google_play"|"mdm_server")}
+
+pub(crate) async fn effective_source(db:&sqlx::SqlitePool,device_id:i64,app_id:i64)->Result<String,sqlx::Error> {
+    sqlx::query_scalar("SELECT COALESCE(o.installation_source,t.installation_source) FROM tracked_apps t LEFT JOIN device_installation_sources o ON o.tracked_app_id=t.id AND o.device_id=? WHERE t.id=?")
+        .bind(device_id).bind(app_id).fetch_one(db).await
+}
+pub(crate) async fn replacement_authorized(db:&sqlx::SqlitePool,device:i64,app:i64)->bool {
+    sqlx::query_scalar("SELECT COALESCE(o.installation_source,t.installation_source)='mdm_server' AND (o.installation_source IS NOT NULL OR t.installation_source_explicit=1) FROM tracked_apps t LEFT JOIN device_installation_sources o ON o.device_id=? AND o.tracked_app_id=t.id WHERE t.id=?")
+        .bind(device).bind(app).fetch_one(db).await.unwrap_or(false)
 }
 
+pub(crate) async fn reconcile_play_inventory(state:&AppState,device:i64,installed:&[crate::models::InstalledApp])->Result<(),sqlx::Error> {
+    let mut tx=state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let requests:Vec<(i64,String,String)>=sqlx::query_as("SELECT id,package_name,installation_state FROM app_requests WHERE device_id=? AND status='approved' AND installation_source='google_play'")
+        .bind(device).fetch_all(&mut *tx).await?;
+    for (id,package,previous) in requests {
+        let app=installed.iter().find(|a|a.package_name==package && a.installed);
+        let status=match app {
+            Some(a) if a.installer_package.as_deref()==Some("com.android.vending")=>"installed",
+            Some(a) if a.installer_package.is_some()=>"installed_other_source",
+            Some(_)=>"installed_unverified_source",
+            None=>"awaiting_google_play",
+        };
+        if status!=previous {
+            sqlx::query("UPDATE app_requests SET installation_state=? WHERE id=?").bind(status).bind(id).execute(&mut *tx).await?;
+            if status=="installed" {
+                crate::handlers::parent_events::record_request_event(&mut tx,device,id,"app_request_installed",&package,"resolved").await?;
+                sqlx::query("UPDATE parent_events SET actionable_state='resolved' WHERE device_id=? AND event_id IN (?,?)")
+                    .bind(device).bind(format!("request-{id}-app_request_created")).bind(format!("request-{id}-app_request_decided"))
+                    .execute(&mut *tx).await?;
+            }
+        }
+    }
+    tx.commit().await?;
+    super::inbox_socket::committed();
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct SourceForm { installation_source:String, device_id:Option<i64> }
+
+pub async fn retry_install(State(state):State<AppState>,Path(id):Path<i64>,
+    Extension(_):Extension<CurrentAdmin>)->axum::response::Response {
+    let request:Option<(i64,String)>=sqlx::query_as("SELECT r.device_id,r.package_name FROM app_requests r JOIN device_policy p ON p.device_id=r.device_id WHERE r.id=? AND r.status='approved' AND r.installation_source='google_play' AND p.policy_state='active' AND (p.app_access_mode='unrestricted' OR EXISTS(SELECT 1 FROM json_each(p.allowlist_json) WHERE value=r.package_name)) AND NOT EXISTS(SELECT 1 FROM device_catalog_blocks b WHERE b.device_id=r.device_id AND b.package_name=r.package_name) AND NOT EXISTS(SELECT 1 FROM device_pending_uninstalls u WHERE u.device_id=r.device_id AND u.package_name=r.package_name)")
+        .bind(id).fetch_optional(&state.db).await.ok().flatten();
+    let Some((device,package))=request else {return (StatusCode::CONFLICT,"This app must remain approved for Google Play installation.").into_response()};
+    let _=state.command_notify.send(device);
+    Redirect::to(&format!("https://play.google.com/store/apps/details?id={package}")).into_response()
+}
+
+/// Preferences never uninstall, reinstall, or change approval. Device overrides
+/// apply only to that device; inherit removes an override without changing the app default.
+pub async fn save_source(State(state):State<AppState>,Path(id):Path<i64>,
+    Extension(_):Extension<CurrentAdmin>,Form(form):Form<SourceForm>)->axum::response::Response {
+    if !valid_source(&form.installation_source) && !(form.device_id.is_some() && form.installation_source=="inherit") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut tx=match state.db.begin_with("BEGIN IMMEDIATE").await {Ok(tx)=>tx,Err(_)=>return StatusCode::INTERNAL_SERVER_ERROR.into_response()};
+    let app:Option<(String,bool)>=sqlx::query_as("SELECT package_name,is_launcher FROM tracked_apps WHERE id=?")
+        .bind(id).fetch_optional(&mut *tx).await.ok().flatten();
+    let Some((package,launcher))=app else {return StatusCode::NOT_FOUND.into_response()};
+    if launcher || package==crate::handlers::device_api::PRODUCTION_LAUNCHER_PACKAGE ||
+        (form.installation_source=="google_play" && !crate::permissions::is_valid_package_name(&package)) {
+        return (StatusCode::BAD_REQUEST,"A real third-party package is required.").into_response();
+    }
+    let result=if let Some(device)=form.device_id {
+        if form.installation_source=="inherit" {
+            sqlx::query("DELETE FROM device_installation_sources WHERE device_id=? AND tracked_app_id=?")
+                .bind(device).bind(id).execute(&mut *tx).await
+        } else {
+            sqlx::query("INSERT INTO device_installation_sources(device_id,tracked_app_id,installation_source) VALUES(?,?,?) ON CONFLICT(device_id,tracked_app_id) DO UPDATE SET installation_source=excluded.installation_source")
+                .bind(device).bind(id).bind(&form.installation_source).execute(&mut *tx).await
+        }
+    } else {
+        sqlx::query("UPDATE tracked_apps SET installation_source=?,installation_source_explicit=1 WHERE id=?").bind(&form.installation_source).bind(id).execute(&mut *tx).await
+    };
+    if result.is_err() {return StatusCode::INTERNAL_SERVER_ERROR.into_response()}
+    let devices:Vec<i64>=if let Some(device)=form.device_id {vec![device]} else {
+        sqlx::query_scalar("SELECT device_id FROM device_tracked_apps WHERE tracked_app_id=?").bind(id).fetch_all(&mut *tx).await.unwrap_or_default()
+    };
+    for device in &devices {
+        let source:String=sqlx::query_scalar("SELECT COALESCE(o.installation_source,t.installation_source) FROM tracked_apps t LEFT JOIN device_installation_sources o ON o.tracked_app_id=t.id AND o.device_id=? WHERE t.id=?")
+            .bind(device).bind(id).fetch_one(&mut *tx).await.unwrap_or("mdm_server".into());
+        if sqlx::query("UPDATE app_requests SET installation_source=?,installation_state=? WHERE device_id=? AND package_name=? AND status='approved'")
+            .bind(&source).bind(if source=="google_play" {"awaiting_google_play"} else {"awaiting_mdm"})
+            .bind(device).bind(&package).execute(&mut *tx).await.is_err() {return StatusCode::INTERNAL_SERVER_ERROR.into_response()}
+        if sqlx::query("UPDATE device_policy SET policy_revision=policy_revision+1,updated_at=CURRENT_TIMESTAMP WHERE device_id=?")
+            .bind(device).execute(&mut *tx).await.is_err() {return StatusCode::INTERNAL_SERVER_ERROR.into_response()}
+    }
+    if tx.commit().await.is_err() {return StatusCode::INTERNAL_SERVER_ERROR.into_response()}
+    for device in devices {let _=state.command_notify.send(device);}
+    if form.installation_source=="mdm_server" {crate::handlers::tracked_apps::start_check(&state,id);}
+    Redirect::to(&form.device_id.map(|device|format!("/devices/{device}")).unwrap_or_else(||format!("/apps/tracked/{id}"))).into_response()
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct AppRequestRow {
+    pub id: i64,
+    pub device_name: String,
+    pub title: String,
+    pub developer: String,
+    pub icon_url: Option<String>,
+    pub package_name: String,
+    pub installation_source: String,
+    pub status: String,
+    pub installation_state: String,
+    pub created_at: String,
+}
+
+pub(super) async fn request_cards(db:&sqlx::SqlitePool,pending_only:bool)->Result<Vec<AppRequestRow>,sqlx::Error> {
+    sqlx::query_as::<_, AppRequestRow>(
+        "SELECT r.id,d.name AS device_name,r.title,r.developer,r.play_icon_url AS icon_url,r.package_name,r.status,r.installation_state,r.created_at,
+        CASE WHEN r.status='pending' THEN COALESCE((SELECT COALESCE(o.installation_source,t.installation_source) FROM tracked_apps t
+        LEFT JOIN device_installation_sources o ON o.tracked_app_id=t.id AND o.device_id=r.device_id
+        WHERE t.package_name=r.package_name ORDER BY t.id LIMIT 1),'mdm_server') ELSE r.installation_source END AS installation_source
+        FROM app_requests r JOIN devices d ON d.id=r.device_id
+        WHERE r.status='pending' OR (?=0 AND r.status='approved') ORDER BY r.id DESC LIMIT 100"
+    ).bind(pending_only).fetch_all(db).await
+}
 #[derive(Template)]
 #[template(path = "app_requests.html")]
 struct AppRequestsTemplate {
@@ -34,14 +144,7 @@ struct AppRequestsTemplate {
 /// The parent inbox. Only pending requests are actionable; completed requests
 /// are deliberately kept out of the UI rather than inviting a second decision.
 pub async fn inbox(State(state): State<AppState>) -> axum::response::Response {
-    let requests = match sqlx::query_as::<_, AppRequestRow>(
-        "SELECT r.id, d.name AS device_name, r.title, r.developer, r.play_icon_url AS icon_url \
-         FROM app_requests r JOIN devices d ON d.id = r.device_id \
-         WHERE r.status = 'pending' ORDER BY r.id",
-    )
-    .fetch_all(&state.db)
-    .await
-    {
+    let requests = match request_cards(&state.db,false).await {
         Ok(requests) => requests,
         Err(error) => {
             tracing::error!("loading app request inbox: {error}");
@@ -67,6 +170,10 @@ pub async fn inbox(State(state): State<AppState>) -> axum::response::Response {
 #[derive(Deserialize)]
 pub struct DecideForm {
     decision: String,
+    #[serde(default)]
+    installation_source: Option<String>,
+    #[serde(default)]
+    source_scope: Option<String>,
 }
 
 enum Decision {
@@ -125,6 +232,10 @@ pub async fn decide(
     let Some(decision) = Decision::parse(&form.decision) else {
         return (StatusCode::BAD_REQUEST, "Unknown app request decision.").into_response();
     };
+    if form.installation_source.as_deref().is_some_and(|s| !valid_source(s)) ||
+        form.source_scope.as_deref().is_some_and(|s| !matches!(s,"device"|"app")) {
+        return (StatusCode::BAD_REQUEST,"Invalid installation method.").into_response();
+    }
 
     // SQLite's deferred transactions can both read "no tracked app" before
     // either writes it. Taking the write lock up front serializes approvals
@@ -159,6 +270,7 @@ pub async fn decide(
 
     let mut should_nudge = false;
     let mut start_check = None;
+    let mut installation_source = "mdm_server".to_string();
     if !matches!(decision, Decision::Deny) {
         let family_catalog = matches!(decision, Decision::ApproveForFamily);
         let existing = match sqlx::query_as::<_, MatchingApp>(
@@ -237,6 +349,22 @@ pub async fn decide(
             start_check = Some(app.id);
             app
         };
+        installation_source = match form.installation_source.clone() {
+            Some(source) => source,
+            None => sqlx::query_scalar("SELECT COALESCE(o.installation_source,t.installation_source) FROM tracked_apps t LEFT JOIN device_installation_sources o ON o.tracked_app_id=t.id AND o.device_id=? WHERE t.id=?")
+                .bind(request.device_id).bind(app.id).fetch_one(&mut *tx).await.unwrap_or("mdm_server".into()),
+        };
+        let preference = if form.source_scope.as_deref()==Some("app") {
+            sqlx::query("UPDATE tracked_apps SET installation_source=?,installation_source_explicit=1 WHERE id=?")
+                .bind(&installation_source).bind(app.id).execute(&mut *tx).await
+        } else {
+            sqlx::query("INSERT INTO device_installation_sources(device_id,tracked_app_id,installation_source) VALUES(?,?,?) ON CONFLICT(device_id,tracked_app_id) DO UPDATE SET installation_source=excluded.installation_source")
+                .bind(request.device_id).bind(app.id).bind(&installation_source).execute(&mut *tx).await
+        };
+        if preference.is_err() {return StatusCode::INTERNAL_SERVER_ERROR.into_response();}
+        if form.source_scope.as_deref()==Some("app") && sqlx::query("DELETE FROM device_installation_sources WHERE device_id=? AND tracked_app_id=?")
+            .bind(request.device_id).bind(app.id).execute(&mut *tx).await.is_err() {return StatusCode::INTERNAL_SERVER_ERROR.into_response();}
+        if installation_source=="google_play" {start_check=None;}
 
         // The canonical production launcher is hidden/system-managed and is
         // already delivered to every device. A mutable catalog flag must not
@@ -287,8 +415,10 @@ pub async fn decide(
         "approved"
     };
     let Ok(result) =
-        sqlx::query("UPDATE app_requests SET status = ? WHERE id = ? AND status = 'pending'")
+        sqlx::query("UPDATE app_requests SET status = ?, installation_source=?, installation_state=? WHERE id = ? AND status = 'pending'")
             .bind(status)
+            .bind(&installation_source)
+            .bind(if status=="denied" {"not_requested"} else if installation_source=="google_play" {"awaiting_google_play"} else {"awaiting_mdm"})
             .bind(id)
             .execute(&mut *tx)
             .await
@@ -308,7 +438,7 @@ pub async fn decide(
         request.id,
         "app_request_decided",
         &request.package_name,
-        "resolved",
+        if installation_source=="google_play" && status=="approved" {"action_required"} else {"resolved"},
     )
     .await
     {
@@ -334,12 +464,59 @@ pub async fn decide(
     if let Some(app_id) = start_check {
         crate::handlers::tracked_apps::start_check(&state, app_id);
     }
-    Redirect::to("/apps/requests").into_response()
+    if status=="approved" && installation_source=="google_play" {
+        Redirect::to(&format!("https://play.google.com/store/apps/details?id={}",request.package_name)).into_response()
+    } else {
+        Redirect::to("/apps/requests").into_response()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Decision, MatchingApp, approval_conflict};
+
+    #[tokio::test]
+    async fn play_approval_needs_no_apk_and_inventory_alone_confirms_installation() {
+        use super::*;
+        let db=sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query("INSERT INTO admin_users(id,username,password_hash) VALUES(1,'parent','hash')")
+            .execute(&db).await.unwrap();
+        let admin=sqlx::query_as::<_,crate::models::AdminUser>("SELECT * FROM admin_users WHERE id=1").fetch_one(&db).await.unwrap();
+        sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Tablet'),(2,'Other')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO device_policy(device_id,policy_state,app_access_mode,allowlist_json) VALUES(1,'active','allowlist','[]'),(2,'active','allowlist','[]')")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO app_requests(id,device_id,package_name,title,developer) VALUES(1,1,'com.lego.supermario','LEGO','LEGO')")
+            .execute(&db).await.unwrap();
+        let state=AppState {db:db.clone(),trusted_proxies:vec![],canonical_origin:"https://test.invalid".into(),
+            shutdown:tokio::sync::watch::channel(false).0,command_notify:tokio::sync::broadcast::channel(4).0,
+            dns_compiled:crate::dns_engine::empty_compiled_blocklist()};
+        let response=decide(State(state.clone()),Path(1),Extension(CurrentAdmin(admin.clone())),
+            Form(DecideForm{decision:"approve".into(),installation_source:Some("google_play".into()),source_scope:None})).await;
+        assert_eq!(response.status(),StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[axum::http::header::LOCATION],"https://play.google.com/store/apps/details?id=com.lego.supermario");
+        let (status,install):(String,String)=sqlx::query_as("SELECT status,installation_state FROM app_requests WHERE id=1").fetch_one(&db).await.unwrap();
+        assert_eq!((status,install),("approved".into(),"awaiting_google_play".into()));
+        let (app,no_release):(i64,bool)=sqlx::query_as("SELECT id,latest_release_id IS NULL FROM tracked_apps WHERE package_name='com.lego.supermario'").fetch_one(&db).await.unwrap();
+        assert!(no_release);
+        assert_eq!(effective_source(&db,1,app).await.unwrap(),"google_play");
+        assert_eq!(effective_source(&db,2,app).await.unwrap(),"mdm_server");
+        assert!(!replacement_authorized(&db,1,app).await);
+        let approved:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_policy,json_each(allowlist_json) WHERE device_id=1 AND value='com.lego.supermario')").fetch_one(&db).await.unwrap();
+        assert!(approved);
+        let retry=retry_install(State(state.clone()),Path(1),Extension(CurrentAdmin(admin.clone()))).await;
+        assert_eq!(retry.status(),StatusCode::SEE_OTHER);
+        let mut inventory:Vec<crate::models::InstalledApp>=serde_json::from_str(r#"[{"package_name":"com.lego.supermario","label":"LEGO","installer_package":"com.kidslauncher.mdm"}]"#).unwrap();
+        reconcile_play_inventory(&state,1,&inventory).await.unwrap();
+        let state_value:String=sqlx::query_scalar("SELECT installation_state FROM app_requests WHERE id=1").fetch_one(&db).await.unwrap();
+        assert_eq!(state_value,"installed_other_source");
+        inventory[0].installer_package=Some("com.android.vending".into());
+        reconcile_play_inventory(&state,1,&inventory).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT installation_state FROM app_requests WHERE id=1").fetch_one(&db).await.unwrap(),"installed");
+        sqlx::query("INSERT INTO device_catalog_blocks(device_id,package_name) VALUES(1,'com.lego.supermario')").execute(&db).await.unwrap();
+        assert_eq!(retry_install(State(state.clone()),Path(1),Extension(CurrentAdmin(admin))).await.status(),StatusCode::CONFLICT);
+        assert_eq!(effective_source(&db,1,app).await.unwrap(),"google_play");
+    }
 
     #[test]
     fn only_known_decisions_are_accepted() {

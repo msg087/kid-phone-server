@@ -6,7 +6,7 @@ use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::{Extension, Json};
+use axum::{Extension, Json, Form};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Sqlite, Transaction};
@@ -38,12 +38,17 @@ const PUSH_READ_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Deserialize)]
 pub struct InboxQuery {
     #[serde(default)]
+    tab: String,
+    #[serde(default)]
     page: i64,
+    #[serde(default)]
+    resolved: bool,
 }
 
 #[derive(sqlx::FromRow)]
 struct InboxRow {
     id: i64,
+    device_id: i64,
     device_name: String,
     event_type: String,
     source: String,
@@ -52,6 +57,35 @@ struct InboxRow {
     actionable_state: String,
     read_at: Option<String>,
     delivery_health: String,
+    payload_json: String,
+    first_occurred_at: Option<String>,
+    latest_occurred_at: Option<String>,
+    recurrence_count: i64,
+}
+impl InboxRow {
+    fn label(&self)->&str {match self.event_type.as_str() {
+        "policy_apply_failed"=>"Device needs attention",
+        "policy_apply_recovered"=>"Device protection restored",
+        "app_request_created"=>"App requested",
+        "app_request_decided"=>"App request reviewed",
+        "offline_override_used"=>"Parent unlock code used",
+        "parent_pin_failed"=>"Unsuccessful parent code attempt",
+        "unauthorized_package_observed"=>"Unapproved app detected",
+        "management_state_changed"=>"Device protection changed",
+        _=>"Device activity",
+    }}
+    fn field(&self,key:&str)->String {
+        serde_json::from_str::<Value>(&self.payload_json).ok()
+            .and_then(|v|v.get(key).and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(||"Not reported".into())
+    }
+    fn application(&self)->String { let name=self.field("application_name");
+        if name=="Not reported" {self.field("package_name")} else {name} }
+    fn control(&self)->String {self.field("control")}
+    fn desired(&self)->String {self.field("desired")}
+    fn observed(&self)->String {self.field("observed")}
+    fn reason(&self)->String {self.field("reason")}
+    fn severity(&self)->String {self.field("severity")}
 }
 
 #[derive(Template)]
@@ -61,6 +95,11 @@ struct InboxTemplate {
     events: Vec<InboxRow>,
     next_page: Option<i64>,
     previous_page: Option<i64>,
+    csrf_token: String,
+    resolved: bool,
+    tab: String,
+    unread_count: i64,
+    requests: Vec<super::app_requests::AppRequestRow>,
 }
 
 #[derive(Template)]
@@ -135,19 +174,34 @@ pub async fn inbox(
     State(state): State<AppState>,
     Extension(_admin): Extension<CurrentAdmin>,
     Query(query): Query<InboxQuery>,
+    session: Session,
 ) -> Response {
+    let csrf_token = session.get::<String>("parent_alerts_csrf").await.ok().flatten()
+        .unwrap_or_else(security::generate_csrf_token);
+    if session.insert("parent_alerts_csrf",csrf_token.clone()).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     let page = query.page.max(0);
+    let tab = match query.tab.as_str() {"alerts"=>"alerts","history"=>"history",_=>"requests"}.to_string();
+    let requests = super::app_requests::request_cards(&state.db,true).await.unwrap_or_default();
+    let unread_count:i64=sqlx::query_scalar("SELECT count(*) FROM parent_events WHERE read_at IS NULL AND event_type IN ('policy_apply_failed','parent_pin_failed','offline_override_used','unauthorized_package_observed','management_state_changed')")
+        .fetch_one(&state.db).await.unwrap_or(0);
     let rows = sqlx::query_as::<_, InboxRow>(
-        "SELECT e.id, d.name AS device_name, e.event_type, e.source, e.observed_at,
-                e.received_at, e.actionable_state, e.read_at,
+        "SELECT e.id, e.device_id, d.name AS device_name, e.event_type, e.source, e.observed_at,
+                e.received_at, e.actionable_state, e.read_at, e.payload_json,
+                e.first_occurred_at,e.latest_occurred_at,e.recurrence_count,
                 COALESCE(GROUP_CONCAT(DISTINCT o.state), 'not queued') AS delivery_health
          FROM parent_events e
          JOIN devices d ON d.id = e.device_id
          LEFT JOIN parent_push_outbox o ON o.event_row_id = e.id
+         WHERE (? OR e.actionable_state != 'resolved')
+           AND (?='history' OR e.event_type IN ('policy_apply_failed','parent_pin_failed','offline_override_used','unauthorized_package_observed','management_state_changed'))
          GROUP BY e.id
          ORDER BY e.received_at DESC, e.id DESC
          LIMIT ? OFFSET ?",
     )
+    .bind(query.resolved)
+    .bind(&tab)
     .bind(INBOX_PAGE_SIZE + 1)
     .bind(page * INBOX_PAGE_SIZE)
     .fetch_all(&state.db)
@@ -167,11 +221,31 @@ pub async fn inbox(
             events,
             next_page,
             previous_page: (page > 0).then_some(page - 1),
+            csrf_token,
+            resolved: query.resolved,
+            tab,
+            unread_count,
+            requests,
         }
         .render()
         .unwrap_or_else(|_| "Could not render the parent inbox.".to_string()),
     )
     .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ReadForm { csrf_token:String, id:Option<i64> }
+pub async fn mark_read(State(state):State<AppState>, Extension(_):Extension<CurrentAdmin>,
+    session:Session, Form(form):Form<ReadForm>) -> Response {
+    let Ok(Some(expected))=session.get::<String>("parent_alerts_csrf").await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if expected != form.csrf_token { return StatusCode::FORBIDDEN.into_response(); }
+    match sqlx::query("UPDATE parent_events SET read_at=COALESCE(read_at,datetime('now')) WHERE (? IS NULL OR id=?)")
+        .bind(form.id).bind(form.id).execute(&state.db).await {
+        Ok(_) => axum::response::Redirect::to("/inbox").into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// A small authenticated watermark for Android notifications. Family details stay in the inbox.
@@ -940,6 +1014,7 @@ async fn persist_device_event(
     .fetch_optional(&mut **tx)
     .await?;
     if let Some((event_type, observed_at, policy_revision, existing_payload)) = existing {
+        if !matches!(event.event_type.as_str(),"policy_apply_failed"|"policy_apply_recovered") {
         return Ok(
             if event_type == event.event_type
                 && observed_at == event.observed_at
@@ -951,8 +1026,40 @@ async fn persist_device_event(
                 InsertResult::Rejected("event_id_conflict")
             },
         );
+        }
     }
 
+    let is_failure = event.event_type == "policy_apply_failed";
+    let is_recovery = event.event_type == "policy_apply_recovered";
+    let control_key = format!("{}:{}",event.payload["control"].as_str().unwrap_or("unknown"),
+        event.payload["package_name"].as_str().unwrap_or(""));
+    if is_failure || is_recovery {
+        let old:Option<(String,Option<String>,Option<i64>,String)>=sqlx::query_as(
+            "SELECT event_type,observed_at,policy_revision,payload_json FROM parent_control_reports WHERE device_id=? AND event_id=?")
+            .bind(device_id).bind(&event.event_id).fetch_optional(&mut **tx).await?;
+        if let Some(old)=old {
+            return Ok(if old==(event.event_type.clone(),event.observed_at.clone(),event.policy_revision,payload_json.clone()) {
+                InsertResult::Accepted
+            } else { InsertResult::Rejected("event_id_conflict") });
+        }
+        sqlx::query("INSERT INTO parent_control_reports(device_id,event_id,event_type,observed_at,policy_revision,payload_json) VALUES(?,?,?,?,?,?)")
+            .bind(device_id).bind(&event.event_id).bind(&event.event_type).bind(&event.observed_at)
+            .bind(event.policy_revision).bind(&payload_json).execute(&mut **tx).await?;
+        let outcome=event.payload["outcome"].as_str().unwrap_or_else(||
+            event.payload["reason"].as_str().unwrap_or("").split(':').next().unwrap_or(""));
+        if is_failure && matches!(outcome,"unchanged"|"not_applicable"|"pending"|"applied") {
+            return Ok(InsertResult::Accepted);
+        }
+        let active:Option<i64>=sqlx::query_scalar("SELECT id FROM parent_events WHERE device_id=? AND control_key=? AND actionable_state='active' ORDER BY id DESC LIMIT 1")
+            .bind(device_id).bind(&control_key).fetch_optional(&mut **tx).await?;
+        if let Some(id)=active {
+            sqlx::query("UPDATE parent_events SET latest_occurred_at=datetime('now'),recurrence_count=recurrence_count+?,payload_json=?,actionable_state=? WHERE id=?")
+                .bind(if is_failure {1} else {0}).bind(&payload_json)
+                .bind(if is_failure {"active"} else {"resolved"}).bind(id).execute(&mut **tx).await?;
+            return Ok(InsertResult::Accepted);
+        }
+        if is_recovery { return Ok(InsertResult::Accepted); }
+    }
     let event_row_id: i64 = sqlx::query_scalar(
         "INSERT INTO parent_events
          (device_id, event_id, event_type, source, observed_at, policy_revision, payload_json,
@@ -967,6 +1074,10 @@ async fn persist_device_event(
     .bind(payload_json)
     .fetch_one(&mut **tx)
     .await?;
+    if is_failure {
+        sqlx::query("UPDATE parent_events SET control_key=?,actionable_state='active',first_occurred_at=received_at,latest_occurred_at=received_at WHERE id=?")
+            .bind(&control_key).bind(event_row_id).execute(&mut **tx).await?;
+    }
     queue_subscriber_jobs(tx, event_row_id).await?;
     Ok(InsertResult::Accepted)
 }
@@ -999,7 +1110,7 @@ pub async fn record_request_event(
 ) -> Result<(), sqlx::Error> {
     debug_assert!(matches!(
         event_type,
-        "app_request_created" | "app_request_decided"
+        "app_request_created" | "app_request_decided" | "app_request_installed"
     ));
     let event_id = format!("request-{request_id}-{event_type}");
     let payload_json = serde_json::json!({
@@ -1042,6 +1153,7 @@ fn valid_device_event(event: &DeviceEvent) -> Option<String> {
             "unauthorized_package_observed"
                 | "app_launch_denied"
                 | "policy_apply_failed"
+                | "policy_apply_recovered"
                 | "management_state_changed"
                 | "parent_pin_failed"
                 | "offline_override_used"
@@ -1104,6 +1216,37 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_control_failure_updates_episode_without_new_notifications_and_recovers() {
+        let db=sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Tablet')").execute(&db).await.unwrap();
+        let mut event=DeviceEvent {event_id:"first".into(),event_type:"policy_apply_failed".into(),
+            observed_at:None,policy_revision:Some(1),
+            payload:json!({"control":"kiosk","desired":"locked","observed":"none","reason":"refused"})};
+        let mut tx=db.begin().await.unwrap();
+        persist_device_event(&mut tx,1,&event).await.unwrap();
+        event.event_id="retry".into();
+        persist_device_event(&mut tx,1,&event).await.unwrap();
+        persist_device_event(&mut tx,1,&event).await.unwrap();
+        let row:(i64,i64,String)=sqlx::query_as("SELECT count(*),recurrence_count,actionable_state FROM parent_events")
+            .fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(row,(1,2,"active".into()));
+        event.event_id="recovered".into();event.event_type="policy_apply_recovered".into();
+        persist_device_event(&mut tx,1,&event).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT actionable_state FROM parent_events")
+            .fetch_one(&mut *tx).await.unwrap(),"resolved");
+        event.event_id="new-episode".into();event.event_type="policy_apply_failed".into();
+        persist_device_event(&mut tx,1,&event).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM parent_events")
+            .fetch_one(&mut *tx).await.unwrap(),2);
+        event.event_id="ordinary-pending".into();event.payload=json!({"control":"other","reason":"pending: waiting"});
+        persist_device_event(&mut tx,1,&event).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM parent_events")
+            .fetch_one(&mut *tx).await.unwrap(),2);
+        tx.commit().await.unwrap();
     }
 
     #[tokio::test]

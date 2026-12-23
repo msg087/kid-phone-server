@@ -1,31 +1,5 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-{% include "partials/head.html" %}
-<link rel="stylesheet" href="/static/store-product.css?v=2">
-</head>
-<body>
+<!DOCTYPE html><html lang="en"><head>{% include "partials/head.html" %}</head><body>
 {% include "partials/app_header.html" %}
-<main class="container request-inbox">
-    <header class="store-hero"><p class="store-kicker">Parent decisions</p><h1>App requests</h1><p class="store-lede">A request does not install anything by itself. Choose the right level of approval for your family.</p><a href="/apps" class="button-small button-secondary">Back to app library</a></header>
-    {% if requests.is_empty() %}
-    <p class="empty-state">No app requests waiting for your decision.</p>
-    {% else %}
-    <div class="app-catalog-grid">
-        {% for request in requests %}
-        <section class="request-card">
-            <span class="catalog-art">{% if let Some(icon) = request.icon_url %}<img src="{{ icon }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% else %}▦{% endif %}</span>
-            <h2>{{ request.title }}</h2>
-            <p class="request-meta">{{ request.developer }} · Requested for {{ request.device_name }}</p>
-            <form method="post" action="/apps/requests/{{ request.id }}" class="request-actions">
-                <button type="submit" name="decision" value="approve" class="button-small">Approve for this phone</button>
-                <button type="submit" name="decision" value="family" class="button-small button-secondary">Approve and allow family self-selection</button>
-                <button type="submit" name="decision" value="deny" class="button-small button-secondary">Deny</button>
-            </form>
-        </section>
-        {% endfor %}
-    </div>
-    {% endif %}
-</main>
-</body>
-</html>
+<main class="container parent-decisions"><div class="page-header"><div><p class="eyebrow">A little help from you</p><h1>App requests</h1></div><a href="/inbox?tab=history" class="button-small button-secondary">History</a></div>
+{% if requests.is_empty() %}<section class="card"><h2>All caught up</h2><p class="subtitle">New app requests will appear here.</p><a href="/apps">Your family’s apps →</a></section>{% else %}{% include "partials/request_cards.html" %}{% endif %}
+</main></body></html>

@@ -320,7 +320,15 @@ async fn select_or_request(
             .await?;
     if let Some(id) = release {
         crate::handlers::devices::assign_tracked_app(&mut tx, device_id, id, package).await?;
+        let source:String=sqlx::query_scalar("SELECT COALESCE(o.installation_source,t.installation_source) FROM tracked_apps t LEFT JOIN device_installation_sources o ON o.tracked_app_id=t.id AND o.device_id=? WHERE t.id=?")
+            .bind(device_id).bind(id).fetch_one(&mut *tx).await?;
+        if source=="google_play" {
+            let request_id:i64=sqlx::query_scalar("INSERT INTO app_requests(device_id,package_name,title,developer,status,installation_source,installation_state) SELECT ?,package_name,name,COALESCE(play_developer,''),'approved','google_play','awaiting_google_play' FROM tracked_apps WHERE id=? ON CONFLICT(device_id,package_name) DO UPDATE SET status='approved',installation_source='google_play',installation_state=CASE WHEN app_requests.installation_source='google_play' THEN app_requests.installation_state ELSE 'awaiting_google_play' END RETURNING id")
+                .bind(device_id).bind(id).fetch_one(&mut *tx).await?;
+            super::parent_events::record_request_event(&mut tx,device_id,request_id,"app_request_decided",package,"action_required").await?;
+        }
         tx.commit().await?;
+        super::inbox_socket::committed();
         let _ = state.command_notify.send(device_id);
         return Ok(Some(StatusCode::NO_CONTENT));
     }
