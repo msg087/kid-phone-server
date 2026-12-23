@@ -38,10 +38,14 @@
                 <a class="button-small button-secondary" href="/devices/locate?device={{ d.id }}"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10q0 5-8 12Q4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>Locate</a>
             </div>
             {% if !d.online %}<p class="family-action-note">Changes take effect when the device reconnects.</p>{% endif %}
-            <div class="family-rule-tags"><a href="/schedules?device={{ d.id }}">{{ d.schedule_text }}</a><a href="/devices/{{ d.id }}/network">{{ d.filter_text }}</a></div>
+            <div class="family-rule-tags"><a href="/schedules?device={{ d.id }}">{{ d.schedule_text }}</a><a href="/devices/{{ d.id }}#filter-policy">{{ d.filter_text }}</a></div>
             {% endif %}
             {% if d.pending_requests > 0 %}<a class="family-request-link" href="/inbox">{{ d.pending_requests }} pending app request{% if d.pending_requests != 1 %}s{% endif %} →</a>{% endif %}
-            <a href="/devices/{{ d.id }}" class="family-manage">{% if d.enrolled %}Manage device{% else %}Continue setup{% endif %}<span aria-hidden="true">→</span></a>
+            <div class="family-tools">
+                {% if d.enrolled %}<a href="/devices/{{ d.id }}#device-section-applications">Apps</a>
+                <a href="/devices/{{ d.id }}#device-section-controls">Controls</a>{% endif %}
+                <a href="/devices/{{ d.id }}">{% if d.enrolled %}Overview{% else %}Continue setup{% endif %} ›</a>
+            </div>
         </article>
         {% endfor %}
     </div>

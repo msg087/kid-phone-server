@@ -100,6 +100,7 @@ document.addEventListener("submit", (event) => {
                     label.textContent = "No longer reported installed";
                 }
             });
+            list.dispatchEvent(new Event("apps-updated"));
         } finally {
             refreshing = false;
         }

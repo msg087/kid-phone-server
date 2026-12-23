@@ -10,9 +10,10 @@
 <body>
 {% include "partials/app_header.html" %}
 <main class="container app-product">
+    <a class="device-up" href="/apps">‹ App library</a>
     <header class="product-head">
-        <span class="product-art">{% if let Some(icon) = app.play_icon_url %}<img src="{{ icon }}" alt="" referrerpolicy="no-referrer">{% else %}▦{% endif %}</span>
-        <div><p class="store-kicker">App library</p><h1>{{ app.name }}</h1><p>{% if app.is_launcher %}The launcher that keeps this phone family working.{% else if app.enabled %}Available in your family app library.{% else %}This app is paused and will not be sent to phones.{% endif %}</p><a href="/apps" class="button-small button-secondary">Back to apps</a></div>
+        <span class="app-art" aria-hidden="true">{{ app.name.chars().next().unwrap_or('?') }}{% if let Some(icon) = app.play_icon_url %}<img src="{{ icon }}" alt="" referrerpolicy="no-referrer">{% endif %}</span>
+        <div><h1>{{ app.name }}</h1><p>{% if app.is_launcher %}Device launcher{% else if !app.enabled %}Paused{% else if app.family_catalog %}{% if app.self_selection_enabled %}Kids’ store · Preapproved{% else %}Parent library{% endif %}{% else %}Approved devices only{% endif %}</p></div>
     </header>
 
     {% if let Some(e) = error %}
@@ -32,18 +33,34 @@
     {% if app.is_launcher %}
     <p class="hint">This is the launcher app itself - it's always installed on every device and can't be removed from this list.</p>
     {% else %}
-    <section class="card">
-        <h2>Installation method</h2>
+    <section class="card delivery">
+        <h2>Assigned devices</h2>
+        {% if assignments.is_empty() %}<p class="subtitle">No devices assigned.</p>{% endif %}
+        {% for item in assignments %}
+        <a class="delivery-row" href="/devices/{{ item.0 }}#device-section-applications"><strong>{{ item.1 }}</strong><span>{% if item.2 == "google_play" %}Google Play{% else %}MDM server{% endif %} ›</span></a>
+        {% endfor %}
+        {% if app.enabled && app.source_type == "play" && !app.package_name.is_empty() %}
+        <a class="button-small" href="/apps/saved?package={{ app.package_name }}">List or approve</a>
+        {% if app.family_catalog && app.self_selection_enabled %}
+        <details><summary>Kids’ store visibility</summary>
+            <p>Kids can install published releases without asking. Hiding the listing keeps existing approvals and installations.</p>
+            <form action="/apps/tracked/{{ app.id }}/unlist" method="post">
+                <button class="button-secondary">Hide from family catalog</button>
+            </form>
+        </details>
+        {% endif %}
+        {% endif %}
+        <details><summary>Default installation method</summary>
         <form method="post" action="/apps/tracked/{{ app.id }}/installation-source">
             <label>App default
                 <select name="installation_source">
-                    <option value="mdm_server" {% if app.installation_source == "mdm_server" %}selected{% endif %}>MDM Server · automatic reviewed APK delivery</option>
-                    <option value="google_play" {% if app.installation_source == "google_play" %}selected{% endif %}>Google Play · parent confirms on official listing</option>
+                    <option value="mdm_server" {% if app.installation_source == "mdm_server" %}selected{% endif %}>MDM server · automatic APK</option>
+                    <option value="google_play" {% if app.installation_source == "google_play" %}selected{% endif %}>Google Play · parent confirms</option>
                 </select>
             </label>
             <button type="submit">Save installation method</button>
         </form>
-        <p>Device overrides take precedence. Google Play approval does not require a server APK release. Selecting a method does not uninstall or reinstall an app.</p>
+        <p>Device overrides take precedence. Google Play does not require a server APK.</p></details>
     </section>
     {% endif %}
 
@@ -78,8 +95,8 @@
     {% endif %}
 
     <div class="product-layout">
-    <section class="card product-card">
-        <h2>App name and source</h2>
+    <details class="card product-card">
+        <summary>App name and source</summary>
         <form method="post" action="/apps/tracked/{{ app.id }}/edit">
             <label for="name">Name</label>
             <input type="text" id="name" name="name" value="{{ app.name }}" required>
@@ -95,10 +112,10 @@
 
             <button type="submit">Save</button>
         </form>
-    </section>
+    </details>
 
     <section class="card product-card">
-        <h2>Release status</h2>
+        <h2>Server release</h2>
         {% if app.source_type == "play" %}<p>From Google Play. <a href="/settings/google-play">Manage Play connection</a></p>{% else if app.source_type == "manual" %}<p>Updates are added by your family.</p>{% else %}<p>Updates are checked from the source you chose.</p>{% endif %}
         {% if let Some(tag) = app.latest_release_tag %}
         <p>Published for devices: <strong>{{ tag }}</strong></p>
@@ -107,7 +124,7 @@
         <p class="subtitle">Comes as {{ split_count + 1 }} pieces (a main APK plus {{ split_count }} split APKs), installed together - phones need launcher v0.55.0 or newer for this app.</p>
         {% endif %}
         {% else %}
-        <p class="subtitle">No release published yet.</p>
+        <p class="subtitle">{% if app.self_selection_enabled %}Hidden from kids until a verified APK is published.{% else %}No server APK. Google Play installation is independent.{% endif %}</p>
         {% endif %}
         {% if let Some(e) = app.last_check_error %}
         <div class="error">Last update check failed: {{ e }}</div>
@@ -127,6 +144,7 @@
         <a href="/apps/tracked/{{ app.id }}/permissions" class="button-small">Manage permissions</a>
     </div>
 
+    <details class="product-settings"><summary>Release and maintenance settings</summary>
     {% if app.source_type == "github" || app.source_type == "play" %}
     <div class="card product-card">
         <form method="post" action="/apps/tracked/{{ app.id }}/check">
@@ -202,6 +220,7 @@
         </details>
     </div>
     {% endif %}
+    </details>
 </main>
 </body>
 </html>

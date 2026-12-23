@@ -29,7 +29,7 @@
             </intent-filter>
         </activity-alias>
         <activity android:name=".SavePlayListing" android:taskAffinity="" android:excludeFromRecents="true"
-            android:label="Kids MDM Parent: Download app" android:exported="true">
+            android:label="Kids MDM Parent: Review app" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />

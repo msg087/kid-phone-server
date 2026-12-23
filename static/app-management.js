@@ -6,7 +6,6 @@
     const apply = document.querySelector("[data-app-apply]");
     const discard = document.querySelector("[data-app-discard]");
     const message = document.querySelector("[data-app-message]");
-    const search = document.querySelector("[data-app-search]");
     let saving = false;
 
     function stage(row, checked, explicitBlock = false) {
@@ -22,7 +21,11 @@
     function updateControls() {
         apply.disabled = discard.disabled = saving || !changes.size;
         apply.textContent = changes.size ? `Apply ${changes.size} change${changes.size === 1 ? "" : "s"}` : "Apply changes";
-        message.textContent = changes.size ? "Not applied yet" : "";
+        const removals = Array.from(changes).filter(([row, checked]) =>
+            !checked && row.dataset.onPhone === "true" && row.dataset.preinstalled !== "true"
+        ).map(([row]) => row.querySelector("[data-app-name]").textContent);
+        message.textContent = removals.length ? `Will uninstall: ${removals.join(", ")}` :
+            changes.size ? "Not applied yet" : "";
     }
 
     list.addEventListener("change", e => {
@@ -42,13 +45,7 @@
         }
         changes.clear();
         updateControls();
-    });
-    search.addEventListener("input", () => {
-        const text = search.value.trim().toLowerCase();
-        list.querySelectorAll("[data-app-row]").forEach(row => {
-            row.hidden = !(row.querySelector("[data-app-name]").textContent + " " +
-                row.elements.package_name.value).toLowerCase().includes(text);
-        });
+        list.dispatchEvent(new Event("apps-updated"));
     });
     window.addEventListener("beforeunload", e => {
         if (changes.size) { e.preventDefault(); e.returnValue = ""; }
@@ -74,13 +71,14 @@
                 row.elements.selected.defaultChecked = checked;
                 row.elements.selected.checked = checked;
                 row.dataset.blocked = String(!checked);
-                row.querySelector(".app-access-label").textContent = checked ? "Desired: approved" : "Desired: blocked";
+                row.querySelector(".app-access-label").textContent = checked ? "Approved" : "Not approved";
                 row.querySelector("[data-block-label]").hidden = checked;
                 const remove = row.querySelector("[data-app-remove]");
-                if (remove) remove.hidden = true;
+                if (remove) remove.hidden = !checked;
                 row.querySelector("[data-app-preview]").textContent = "";
                 const status = row.querySelector(".app-status");
-                status.dataset.awaiting = String(checked && row.dataset.onPhone !== "true" && !!row.elements.tracked_app_id);
+                const play = !!row.querySelector("[data-play-delivery]");
+                status.dataset.awaiting = String(checked && !play && row.dataset.onPhone !== "true" && !!row.elements.tracked_app_id);
                 if (!checked) {
                     status.dataset.installing = "false";
                     status.dataset.failed = "false";
@@ -88,11 +86,16 @@
                     status.textContent = row.dataset.preinstalled === "true" ? "Blocked · preinstalled app" :
                         row.dataset.onPhone === "true" ? "Uninstall requested · waiting for phone" :
                         "Blocked · not reported installed";
+                } else if (play && row.dataset.onPhone !== "true") {
+                    status.textContent = "Approved · confirm installation on Google Play";
                 } else if (status.dataset.awaiting === "true") {
                     status.textContent = "Install requested · waiting for phone";
+                } else {
+                    status.textContent = "Approved · waiting for device report";
                 }
             }
             changes.clear();
+            list.dispatchEvent(new Event("apps-updated"));
         } catch {
             // A lost response may follow a successful commit. Retrying the same batch is safe.
             message.textContent = "Could not confirm the save. Your selections are kept; try Apply again.";

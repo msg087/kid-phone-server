@@ -1,5 +1,6 @@
 <!DOCTYPE html><html lang="en"><head>{% include "partials/head.html" %}</head><body>
 {% include "partials/app_header.html" %}
-<main class="container parent-decisions"><div class="page-header"><div><p class="eyebrow">A little help from you</p><h1>App requests</h1></div><a href="/inbox?tab=history" class="button-small button-secondary">History</a></div>
+<main class="container parent-decisions"><div class="page-header"><h1>Requests &amp; installs</h1><a href="/inbox?tab=history&amp;resolved=true">History</a></div>
+<nav class="library-links" aria-label="Library"><a href="/apps">All apps</a><a href="/apps/saved">Saved</a><a href="/apps/requests" aria-current="page">Requests</a></nav>
 {% if requests.is_empty() %}<section class="card"><h2>All caught up</h2><p class="subtitle">New app requests will appear here.</p><a href="/apps">Your family’s apps →</a></section>{% else %}{% include "partials/request_cards.html" %}{% endif %}
 </main></body></html>

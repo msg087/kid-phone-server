@@ -133,6 +133,9 @@ pub struct DeviceStatus {
 /// pause/allow override - see migrations/0024_app_groups.sql and `handlers::app_groups`.
 #[derive(sqlx::FromRow, Clone, Default)]
 pub struct AppGroup {
+    pub time_passes_json: String,
+    pub learning_group_id: Option<i64>,
+    pub learning_goal_minutes: Option<i64>,
     pub id: i64,
     pub device_id: i64,
     pub name: String,
@@ -150,7 +153,25 @@ pub struct AppGroup {
     pub created_at: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TimePass {
+    pub mode: String,
+    pub until_ms: i64,
+}
+
 impl AppGroup {
+    pub fn active_passes(&self, now: i64) -> std::collections::BTreeMap<String, TimePass> {
+        let mut passes: std::collections::BTreeMap<String, TimePass> =
+            serde_json::from_str(&self.time_passes_json).unwrap_or_default();
+        let members = self.packages();
+        passes.retain(|key, pass| pass.until_ms > now && match pass.mode.as_str() {
+            "goal" => self.learning_group_id.is_some() && (key == "*" || members.contains(key)),
+            "allow" => key != "*" && members.contains(key),
+            _ => false,
+        });
+        passes
+    }
+
     pub fn packages(&self) -> Vec<String> {
         serde_json::from_str(&self.packages_json).unwrap_or_default()
     }
@@ -191,6 +212,8 @@ pub struct TrackedApp {
     pub installation_source: String,
     pub id: i64,
     pub family_catalog: bool,
+    pub self_selection_enabled: bool,
+    pub defer_acquisition: bool,
     pub name: String,
     pub package_name: String,
     /// Artwork returned by Google Play and retained for the family catalog.
@@ -255,6 +278,17 @@ fn parse_splits(json: Option<&str>) -> Vec<ReleaseSplit> {
 }
 
 impl TrackedApp {
+    pub fn library_status(&self) -> &'static str {
+        if !self.enabled { "Paused" }
+        else if self.needs_review() { "Needs review" }
+        else if self.has_pending() { "Update waiting" }
+        else if self.installation_source == "google_play" { "Google Play" }
+        else if self.last_check_error.as_deref().is_some_and(|e| !e.is_empty()) { "Check failed" }
+        else if self.latest_release_id.is_some() && self.latest_release_file_path.is_some() { "APK ready" }
+        else if self.defer_acquisition { "On request" }
+        else { "No server release" }
+    }
+
     pub fn latest_splits(&self) -> Vec<ReleaseSplit> {
         parse_splits(self.latest_release_splits_json.as_deref())
     }
@@ -399,6 +433,10 @@ pub struct DeviceCommand {
 /// fail to deserialize.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct InstalledApp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_day: Option<String>,
     #[serde(default)]
     pub installer_package: Option<String>,
     #[serde(default)]
@@ -523,6 +561,9 @@ pub struct PolicyResponse {
 /// `PolicyResponse::lock_override`.
 #[derive(Serialize)]
 pub struct AppGroupPolicy {
+    pub time_passes: std::collections::BTreeMap<String, TimePass>,
+    pub learning_group_id: Option<i64>,
+    pub learning_goal_minutes: Option<i64>,
     pub id: i64,
     pub name: String,
     pub packages: Vec<String>,
@@ -543,6 +584,9 @@ impl AppGroupPolicy {
             id: group.id,
             name: group.name.clone(),
             packages: group.packages(),
+            time_passes: group.active_passes(now_ms),
+            learning_group_id: group.learning_group_id,
+            learning_goal_minutes: group.learning_goal_minutes,
             daily_limit_minutes: group.daily_limit_minutes,
             allowed_start_minutes: group.allowed_start_minutes,
             allowed_end_minutes: group.allowed_end_minutes,

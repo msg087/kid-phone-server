@@ -26,13 +26,15 @@ pub(crate) async fn replacement_authorized(db:&sqlx::SqlitePool,device:i64,app:i
         .bind(device).bind(app).fetch_one(db).await.unwrap_or(false)
 }
 
-pub(crate) async fn reconcile_play_inventory(state:&AppState,device:i64,installed:&[crate::models::InstalledApp])->Result<(),sqlx::Error> {
+pub(crate) async fn reconcile_install_inventory(state:&AppState,device:i64,installed:&[crate::models::InstalledApp])->Result<(),sqlx::Error> {
     let mut tx=state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let requests:Vec<(i64,String,String)>=sqlx::query_as("SELECT id,package_name,installation_state FROM app_requests WHERE device_id=? AND status='approved' AND installation_source='google_play'")
+    let requests:Vec<(i64,String,String,String)>=sqlx::query_as("SELECT id,package_name,installation_state,installation_source FROM app_requests WHERE device_id=? AND status='approved'")
         .bind(device).fetch_all(&mut *tx).await?;
-    for (id,package,previous) in requests {
+    for (id,package,previous,source) in requests {
         let app=installed.iter().find(|a|a.package_name==package && a.installed);
         let status=match app {
+            Some(_) if source == "mdm_server" => "installed",
+            None if source == "mdm_server" => "awaiting_mdm",
             Some(a) if a.installer_package.as_deref()==Some("com.android.vending")=>"installed",
             Some(a) if a.installer_package.is_some()=>"installed_other_source",
             Some(_)=>"installed_unverified_source",
@@ -121,16 +123,29 @@ pub(super) struct AppRequestRow {
     pub installation_source: String,
     pub status: String,
     pub installation_state: String,
+    pub track_id: Option<i64>,
+    pub release_status: String,
     pub created_at: String,
 }
 
 pub(super) async fn request_cards(db:&sqlx::SqlitePool,pending_only:bool)->Result<Vec<AppRequestRow>,sqlx::Error> {
     sqlx::query_as::<_, AppRequestRow>(
-        "SELECT r.id,d.name AS device_name,r.title,r.developer,r.play_icon_url AS icon_url,r.package_name,r.status,r.installation_state,r.created_at,
+        "SELECT r.id,d.name AS device_name,r.title,r.developer,COALESCE(r.play_icon_url,track.play_icon_url) AS icon_url,r.package_name,r.status,r.installation_state,r.created_at,
+        track.id AS track_id,
+        CASE WHEN track.id IS NULL THEN 'Not in the library'
+             WHEN NOT track.enabled THEN 'Paused in the library'
+             WHEN assignment.device_id IS NULL THEN 'No longer assigned'
+             WHEN track.latest_release_id IS NOT NULL THEN 'Waiting for device'
+             WHEN track.pending_release_tag IS NOT NULL AND track.pending_publish_after IS NULL THEN 'Review required'
+             WHEN track.pending_release_tag IS NOT NULL THEN 'Release pending'
+             WHEN COALESCE(track.last_check_error,'') != '' THEN 'Download check failed'
+             ELSE 'Waiting for a verified release' END AS release_status,
         CASE WHEN r.status='pending' THEN COALESCE((SELECT COALESCE(o.installation_source,t.installation_source) FROM tracked_apps t
         LEFT JOIN device_installation_sources o ON o.tracked_app_id=t.id AND o.device_id=r.device_id
         WHERE t.package_name=r.package_name ORDER BY t.id LIMIT 1),'mdm_server') ELSE r.installation_source END AS installation_source
         FROM app_requests r JOIN devices d ON d.id=r.device_id
+        LEFT JOIN tracked_apps track ON track.id=(SELECT MIN(id) FROM tracked_apps WHERE package_name=r.package_name)
+        LEFT JOIN device_tracked_apps assignment ON assignment.device_id=r.device_id AND assignment.tracked_app_id=track.id
         WHERE r.status='pending' OR (?=0 AND r.status='approved') ORDER BY r.id DESC LIMIT 100"
     ).bind(pending_only).fetch_all(db).await
 }
@@ -240,13 +255,70 @@ pub async fn decide(
     // SQLite's deferred transactions can both read "no tracked app" before
     // either writes it. Taking the write lock up front serializes approvals
     // for the same package as well as retried clicks.
-    let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
+    let Ok(tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not start the app request decision.",
         )
             .into_response();
     };
+    apply_decision(state, tx, id, form, decision).await
+}
+
+#[derive(Deserialize)]
+pub struct ListingApproval {
+    package_name: String,
+    device_id: i64,
+    name: String,
+}
+
+/// A parent may initiate the same private approval as a child request. The temporary
+/// pending row and decision commit together; no synthetic child notification is sent.
+pub async fn approve_listing(
+    State(state): State<AppState>, Extension(admin): Extension<CurrentAdmin>,
+    Form(listing): Form<ListingApproval>,
+) -> axum::response::Response {
+    let package = &listing.package_name;
+    let name = listing.name.trim();
+    if !super::google_play::valid_bookmark(package) ||
+        name.is_empty() || name.chars().count() > 255 || name.chars().any(char::is_control) {
+        return (StatusCode::BAD_REQUEST, "Choose a valid Google Play app.").into_response();
+    }
+    let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let eligible = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM device_policy p JOIN devices d ON d.id=p.device_id
+           WHERE p.device_id=? AND d.enrolled_at IS NOT NULL AND p.policy_state='active'
+             AND p.google_play_compatibility=1)
+         AND NOT EXISTS(SELECT 1 FROM tracked_apps WHERE package_name=? AND (is_launcher OR NOT enabled))
+         AND (SELECT count(*) FROM tracked_apps WHERE package_name=?) <= 1",
+    ).bind(listing.device_id).bind(package).bind(package).fetch_one(&mut *tx).await;
+    if !matches!(eligible, Ok(true)) {
+        return (StatusCode::CONFLICT, "Check the device’s Google Play settings and the app’s library status.").into_response();
+    }
+    let row = sqlx::query_as::<_, (i64, String, String)>(
+        "INSERT INTO app_requests(device_id,package_name,title,developer) VALUES(?,?,?,'')
+         ON CONFLICT(device_id,package_name) DO UPDATE SET title=app_requests.title
+         RETURNING id,status,installation_source",
+    ).bind(listing.device_id).bind(package).bind(name).fetch_one(&mut *tx).await;
+    let Ok((id, status, source)) = row else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+    if status == "approved" && source == "google_play" {
+        drop(tx);
+        return retry_install(State(state), Path(id), Extension(admin)).await;
+    }
+    if status != "pending" {
+        return (StatusCode::CONFLICT, "This app already has a decision. Manage its access from the device’s Apps tab.").into_response();
+    }
+    apply_decision(state, tx, id, DecideForm {
+        decision: "approve".into(), installation_source: Some("google_play".into()), source_scope: None,
+    }, Decision::ApproveForPhone).await
+}
+
+async fn apply_decision(
+    state: AppState, mut tx: sqlx::Transaction<'_, sqlx::Sqlite>, id: i64,
+    form: DecideForm, decision: Decision,
+) -> axum::response::Response {
     let request = match sqlx::query_as::<_, PendingRequest>(
         "SELECT id, device_id, package_name, title FROM app_requests
          WHERE id = ? AND status = 'pending'",
@@ -364,7 +436,21 @@ pub async fn decide(
         if preference.is_err() {return StatusCode::INTERNAL_SERVER_ERROR.into_response();}
         if form.source_scope.as_deref()==Some("app") && sqlx::query("DELETE FROM device_installation_sources WHERE device_id=? AND tracked_app_id=?")
             .bind(request.device_id).bind(app.id).execute(&mut *tx).await.is_err() {return StatusCode::INTERNAL_SERVER_ERROR.into_response();}
-        if installation_source=="google_play" {start_check=None;}
+        if installation_source == "google_play" {
+            start_check = None;
+        } else if start_check.is_none() {
+            // Shared request-only listings already have a track, but no APK.
+            // Queue acquisition after commit so the check sees this assignment.
+            let needs_apk = sqlx::query_scalar::<_, bool>(
+                "SELECT source_type='play' AND latest_release_id IS NULL
+                 AND pending_release_tag IS NULL FROM tracked_apps WHERE id=?",
+            ).bind(app.id).fetch_one(&mut *tx).await;
+            match needs_apk {
+                Ok(true) => start_check = Some(app.id),
+                Ok(false) => {}
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
 
         // The canonical production launcher is hidden/system-managed and is
         // already delivered to every device. A mutable catalog flag must not
@@ -507,7 +593,7 @@ mod tests {
         let retry=retry_install(State(state.clone()),Path(1),Extension(CurrentAdmin(admin.clone()))).await;
         assert_eq!(retry.status(),StatusCode::SEE_OTHER);
         let mut inventory:Vec<crate::models::InstalledApp>=serde_json::from_str(r#"[{"package_name":"com.lego.supermario","label":"LEGO","installer_package":"com.kidslauncher.mdm"}]"#).unwrap();
-        reconcile_play_inventory(&state,1,&inventory).await.unwrap();
+        reconcile_install_inventory(&state,1,&inventory).await.unwrap();
         let state_value:String=sqlx::query_scalar("SELECT installation_state FROM app_requests WHERE id=1").fetch_one(&db).await.unwrap();
         assert_eq!(state_value,"installed_other_source");
         inventory[0].installer_package=Some("com.android.vending".into());

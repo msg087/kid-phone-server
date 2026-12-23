@@ -96,7 +96,10 @@
             }
             if (fromHash && location.hash) {
                 var target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
-                if (target) setTimeout(function () { target.scrollIntoView({ block: "start" }); }, 0);
+                if (target) {
+                    if (target.matches("details")) target.open = true;
+                    setTimeout(function () { target.scrollIntoView({ block: "start" }); }, 0);
+                }
             }
         }
         controls.querySelectorAll("[data-device-tab]").forEach(function (tab) {
@@ -139,6 +142,37 @@
     }
 
     function setupAppFilters() {
+        const rules = document.querySelector('[data-rule-search]');
+        if (rules) {
+            rules.hidden = false;
+            const rows = document.querySelectorAll('[data-rule]');
+            const feedback = document.createElement('p');
+            feedback.className = 'subtitle';
+            feedback.setAttribute('role', 'status');
+            rules.after(feedback);
+            function filterRules() {
+                const term = rules.value.toLowerCase().trim();
+                let shown = 0;
+                rows.forEach(row => {
+                    row.hidden = !row.dataset.rule.toLowerCase().includes(term);
+                    if (!row.hidden) shown++;
+                });
+                feedback.hidden = shown > 0;
+                feedback.textContent = rows.length ? 'No matching apps.' : 'Waiting for an app inventory.';
+            }
+            function reveal() {
+                const target = document.getElementById(location.hash.slice(1));
+                if (!target?.matches('[data-rule]')) return;
+                rules.value = '';
+                filterRules();
+                target.open = true;
+                target.scrollIntoView({block:'start'});
+            }
+            rules.addEventListener('input', filterRules);
+            window.addEventListener('hashchange', reveal);
+            filterRules();
+            reveal();
+        }
         var list = document.querySelector("[data-app-apply-url]");
         var filter = document.querySelector("[data-device-app-filter]");
         if (!list || !filter) return;
@@ -151,17 +185,133 @@
             if (value === "installing") return status && (status.dataset.installing === "true" || status.dataset.awaiting === "true");
             return true;
         }
+        const search = document.querySelector('[data-app-search]');
+        const empty = document.querySelector('[data-app-empty]');
+        const rows = Array.from(list.children, row => {
+            const editable = row.matches('[data-app-row]');
+            const text = editable ? row.querySelector('[data-app-name]').textContent + ' ' +
+                row.elements.package_name.value : row.textContent;
+            return {row, editable, text: text.toLowerCase()};
+        });
         function apply() {
-            list.querySelectorAll("[data-app-row]").forEach(function (row) {
-                row.dataset.productFilterHidden = String(!matches(row, filter.value));
-            });
+            const term = search.value.toLowerCase().trim();
+            let shown = 0;
+            for (const {row, editable, text} of rows) {
+                row.hidden = !text.includes(term) || (editable ? !matches(row, filter.value) : filter.value !== 'all');
+                if (!row.hidden) shown++;
+            }
+            empty.hidden = shown !== 0;
         }
         filter.addEventListener("change", apply);
-        list.addEventListener("change", function () { if (filter.value !== "all") apply(); });
+        search.addEventListener('input', apply);
+        list.addEventListener('apps-updated', apply);
+        window.addEventListener('pageshow', apply);
         apply();
     }
 
     document.addEventListener("DOMContentLoaded", function () {
+        document.querySelectorAll('.quick-picks').forEach(picks => {
+            picks.hidden = false;
+            const field = picks.closest('form').elements.namedItem(
+                picks.querySelector('[data-minutes]') ? 'duration_minutes' : 'name'
+            );
+            const buttons = picks.querySelectorAll('button');
+            function highlight() {
+                buttons.forEach(button => button.setAttribute('aria-pressed',
+                    String(field.value === (button.dataset.minutes || button.dataset.preset))));
+            }
+            buttons.forEach(button => button.addEventListener('click', () => {
+                field.value = button.dataset.minutes || button.dataset.preset;
+                highlight();
+            }));
+            field.addEventListener('input', highlight);
+            highlight();
+        });
+        const passes = document.querySelectorAll('[data-pass-until]');
+        if (passes.length) {
+            function showExpiry() {
+                passes.forEach(label => {
+                    const end = new Date(Number(label.dataset.passUntil));
+                    label.closest('form').hidden = end.getTime() <= Date.now();
+                    label.textContent = 'ends ' + end.toLocaleString([], {
+                        ...(end.toDateString() === new Date().toDateString() ? {} : {weekday:'short'}),
+                        hour:'numeric', minute:'2-digit'
+                    });
+                });
+            }
+            showExpiry();
+            setInterval(showExpiry, 15000);
+        }
+        if (document.querySelector('.group-editor')) {
+            function revealGroup() {
+                const group = document.getElementById(location.hash.slice(1));
+                if (!group?.matches('[data-group]')) return;
+                group.open = true;
+                group.scrollIntoView({block: 'start'});
+            }
+            window.addEventListener('hashchange', revealGroup);
+            revealGroup();
+            document.querySelectorAll('[data-group]').forEach(group => {
+                const search = group.querySelector('[data-member-search]');
+                if (search) {
+                    search.hidden = false;
+                    const boxes = group.querySelectorAll('[name=packages]');
+                    search.addEventListener('input', () => {
+                        const term = search.value.trim().toLowerCase();
+                        boxes.forEach(box => {
+                            const row = box.closest('label');
+                            row.hidden = !(row.textContent + ' ' + box.value).toLowerCase().includes(term);
+                        });
+                    });
+                    search.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+                    group.addEventListener('change', () => {
+                        group.querySelector('[data-member-count]').textContent = group.querySelectorAll('[name=packages]:checked').length;
+                    });
+                }
+                const clear = group.querySelector('[data-clear-hours]');
+                clear.hidden = false;
+                clear.addEventListener('click', () => {
+                    group.querySelectorAll('input[type=time]').forEach(input => { input.value = ''; });
+                });
+                const source = group.querySelector('[name=learning_group_id]');
+                if (source) {
+                    const minutes = group.querySelector('[name=learning_goal_minutes]');
+                    function update() {
+                        minutes.disabled = minutes.closest('label').hidden = source.value === '0';
+                        minutes.required = !minutes.disabled;
+                    }
+                    source.addEventListener('change', update);
+                    update();
+                }
+            });
+        }
+        document.querySelectorAll('.network-settings select[name=mode]').forEach(mode => {
+            const minutes = mode.form.elements.minutes;
+            function updateWindow() {
+                minutes.closest('label').hidden = mode.value !== 'timed';
+                minutes.required = mode.value === 'timed';
+                if (!minutes.required && !minutes.validity.valid) minutes.value = minutes.defaultValue;
+            }
+            mode.addEventListener('change', updateWindow);
+            updateWindow();
+        });
+        const picker = document.getElementById('schedule-device');
+        if (picker) {
+            picker.addEventListener('change', () => {
+                location.href = picker.value ? `/schedules?device=${encodeURIComponent(picker.value)}` : '/schedules';
+            });
+            document.querySelectorAll('[data-clear-window]').forEach(button => {
+                const times = button.closest('fieldset').querySelectorAll('input');
+                function update() { button.hidden = !Array.from(times).some(input => input.value); }
+                button.addEventListener('click', () => {
+                    times.forEach(input => { input.value = ''; });
+                    times[0].focus();
+                    update();
+                });
+                times.forEach(input => input.addEventListener('input', update));
+                update();
+            });
+        }
         setupTheme();
         observeHeader();
         setupDeviceSections();

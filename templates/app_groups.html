@@ -1,75 +1,148 @@
 <!DOCTYPE html>
 <html lang="en">
-<head>
-{% include "partials/head.html" %}
-</head>
+<head>{% include "partials/head.html" %}</head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container">
-    <div class="page-header">
-        <h1>App groups</h1>
-    </div>
-    <p class="subtitle"><a href="/devices/{{ device.id }}#app-groups">&larr; Back to {{ device.name }}</a></p>
-
-    <div class="card">
-        <p class="subtitle">Group apps together - like Streaming or Games - and set the rules once for the whole group. A daily limit is shared: 1 hour for Streaming means 1 hour across all of its apps combined, resetting at midnight. While a group is paused, outside its hours, or out of time, its apps stay installed but can't be opened. Apps that aren't in a group just follow the phone's normal schedule. Pause and Allow are on the device's own page.</p>
-        {% if !note.is_empty() %}
-        <div class="error">{{ note }}</div>
-        {% endif %}
-        <form method="post" action="/devices/{{ device.id }}/app-groups" class="inline-controls">
-            <input type="text" name="name" placeholder="New group name, e.g. Streaming" maxlength="40" required aria-label="New group name" style="flex:1; min-width:12em;">
-            <button type="submit" class="button-small">Add group</button>
+<main class="container group-editor">
+    <a href="/devices/{{ device.id }}#app-groups">‹ {{ device.name }}</a>
+    <div class="page-header"><h1>Groups &amp; limits</h1><a href="/devices/{{ device.id }}#time-report">App time ›</a></div>
+    {% if invalid %}
+    <p class="error" role="alert">Changes weren’t saved. Choose a learning group on this device with apps, no goal of its own and enough daily time. Remove linked goals before emptying or deleting that group.</p>
+    {% endif %}
+    {% if !note.is_empty() %}<p class="error">{{ note }}</p>{% endif %}
+    {% if let Some(app) = selected_app %}
+    <section class="card quick-group">
+        <h2>{{ app.1 }}</h2>
+        <form action="/devices/{{ device.id }}/app-groups/assign" method="post">
+            <input type="hidden" name="package" value="{{ app.0 }}">
+            <input type="hidden" name="previous" value="{{ app.2 }}">
+            <label>Group<select name="group_id">
+                <option value="0">No group · device rules only</option>
+                {% for g in groups %}<option value="{{ g.id }}" {% if g.id == app.2 %}selected{% endif %}>{{ g.name }}</option>{% endfor %}
+            </select></label>
+            <button type="submit" class="button-secondary">Save group</button>
         </form>
-    </div>
-
+        {% for g in groups %}
+        {% if g.id == app.2 %}
+        {% let current = summaries[loop.index0] %}
+        {% for pass in current.passes %}
+        {% if pass.0 == app.0 %}
+        <form class="active-pass" method="post" action="/devices/{{ device.id }}/app-groups/{{ g.id }}/pass">
+            <input type="hidden" name="package" value="{{ app.0 }}">
+            <span>{{ pass.2 }} · <time data-pass-until="{{ pass.3 }}"></time></span>
+            <button name="mode" value="end" class="button-small button-secondary">End now</button>
+        </form>
+        {% endif %}
+        {% endfor %}
+        <form method="post" class="time-pass" action="/devices/{{ device.id }}/app-groups/{{ g.id }}/pass">
+            <h3>Temporary pass · {{ g.name }}</h3>
+            <input type="hidden" name="package" value="{{ app.0 }}">
+            {% if g.learning_group_id != 0 %}
+            <label>Exception<select name="mode"><option value="allow">Skip all group rules</option><option value="goal">Skip learning only</option></select></label>
+            {% else %}<input type="hidden" name="mode" value="allow">{% endif %}
+            {% include "partials/pass_duration.html" %}
+        </form>
+        {% endif %}
+        {% endfor %}
+    </section>
+    {% else %}
+    <p class="subtitle">Each group shares a daily time limit. For learn before play, add learning apps to one group, then set a goal in the games group.</p>
+    {% endif %}
+    <details class="card setting" id="new-group" {% if groups.is_empty() %}open{% endif %}>
+        <summary>＋ Add a group<small>Choose a type or make your own</small></summary>
+        <form method="post" action="/devices/{{ device.id }}/app-groups">
+            <div class="quick-picks" hidden>
+                <button type="button" data-preset="Learning">Learning</button>
+                <button type="button" data-preset="Games">Games</button>
+                <button type="button" data-preset="Reading">Reading</button>
+                <button type="button" data-preset="Videos">Videos</button>
+                <button type="button" data-preset="Creative">Creative</button>
+                <button type="button" data-preset="School">School</button>
+            </div>
+            <label>Group name<input type="text" name="name" placeholder="Custom group name" maxlength="40" required></label>
+            <label>Shared daily limit<select name="limit">
+                <option value="0">Skip · no limit</option>
+                <option value="15">15 minutes</option><option value="30">30 minutes</option>
+                <option value="45">45 minutes</option><option value="60">1 hour</option>
+                <option value="90">1½ hours</option><option value="120">2 hours</option>
+            </select></label>
+            <button type="submit">Create &amp; choose apps</button>
+        </form>
+    </details>
     {% for group in groups %}
-    <div class="card" id="group-{{ group.id }}">
+    {% let info = summaries[loop.index0] %}
+    <details class="card setting" id="group-{{ group.id }}" data-group>
+        <summary>{{ group.name }}
+            <small>{{ info.rules_label }}</small>
+            {% if !info.usage_label.is_empty() %}<small>{{ info.usage_label }}</small>{% endif %}
+            {% if !info.goal.is_empty() %}<small>{{ info.goal }}</small>{% endif %}
+        </summary>
         <form method="post" action="/devices/{{ device.id }}/app-groups/{{ group.id }}">
-            <label for="name-{{ group.id }}">Group name</label>
-            <input type="text" id="name-{{ group.id }}" name="name" value="{{ group.name }}" maxlength="40" required>
-
-            <label for="limit-{{ group.id }}">Daily time limit, shared by every app in the group</label>
-            <select id="limit-{{ group.id }}" name="daily_limit_minutes" style="width:100%; padding:10px 12px; border:1px solid var(--color-border); border-radius:8px; background:var(--color-bg); color:var(--color-text); margin-bottom:16px;">
-                <option value="" {% if group.no_limit %}selected{% endif %}>No limit</option>
-                {% for choice in group.limit_choices %}
-                <option value="{{ choice.minutes }}" {% if choice.selected %}selected{% endif %}>{{ choice.label }} a day</option>
-                {% endfor %}
-            </select>
-
-            <div class="schedule-grid">
-                <div>
-                    <label for="start-{{ group.id }}">Allowed from</label>
-                    <input type="time" id="start-{{ group.id }}" name="allowed_start" value="{{ group.allowed_start }}">
+            <label>Group name<input type="text" name="name" value="{{ group.name }}" maxlength="40" required></label>
+            <details class="member-picker" {% if group.member_count == 0 %}open{% endif %}>
+                <summary>Apps in this group · <span data-member-count>{{ group.member_count }}</span></summary>
+                {% if group.apps.is_empty() %}
+                <p class="subtitle">Waiting for approved apps on this device.</p>
+                {% else %}
+                <input type="search" hidden data-member-search placeholder="Find an app" aria-label="Search apps for {{ group.name }}">
+                <div class="member-list">
+                    {% for app in group.apps %}
+                    <label class="checkbox-row">
+                        <input type="checkbox" name="packages" value="{{ app.package_name }}" {% if app.checked %}checked{% endif %}>
+                        <span>{{ app.label }}{% if let Some(other) = app.other_group %}<small>Select to move from {{ other }}</small>{% endif %}</span>
+                    </label>
+                    {% endfor %}
                 </div>
-                <div>
-                    <label for="end-{{ group.id }}">until</label>
-                    <input type="time" id="end-{{ group.id }}" name="allowed_end" value="{{ group.allowed_end }}">
+                {% endif %}
+            </details>
+            <label>Shared daily limit
+                <select name="daily_limit_minutes">
+                    <option value="" {% if group.no_limit %}selected{% endif %}>No limit</option>
+                    {% for choice in group.limit_choices %}
+                    <option value="{{ choice.minutes }}" {% if choice.selected %}selected{% endif %}>{{ choice.label }} a day</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <details class="group-hours" {% if !group.allowed_start.is_empty() %}open{% endif %}>
+                <summary>Allowed hours</summary>
+                <div class="schedule-grid">
+                    <label>From<input type="time" name="allowed_start" value="{{ group.allowed_start }}"></label>
+                    <label>Until<input type="time" name="allowed_end" value="{{ group.allowed_end }}"></label>
                 </div>
-            </div>
-            <p class="subtitle">Leave both blank to allow these apps any time the phone itself is unlocked.</p>
-            <button type="button" class="button-small button-secondary" onclick="document.getElementById('start-{{ group.id }}').value='';document.getElementById('end-{{ group.id }}').value='';">Clear hours</button>
-
-            <label style="margin-top:16px;">Apps in this group</label>
-            {% if group.apps.is_empty() %}
-            <p class="subtitle">No apps to choose from yet - the phone hasn't reported its installed apps, or none are allowed on the device page.</p>
-            {% else %}
-            <div class="app-checkbox-list">
-                {% for app in group.apps %}
-                <label class="checkbox-row">
-                    <input type="checkbox" name="packages" value="{{ app.package_name }}" {% if app.checked %}checked{% endif %}>
-                    {{ app.label }}
-                    {% if let Some(other) = app.other_group %}<span class="app-status">in {{ other }} - ticking moves it</span>{% endif %}
+                <p class="subtitle">Leave both blank to follow the device schedule.</p>
+                <button type="button" hidden class="button-small button-secondary" data-clear-hours>Clear hours</button>
+            </details>
+            <details class="goal-editor" {% if group.learning_group_id != 0 %}open{% endif %}>
+                <summary>Learn before play</summary>
+                {% if group.required_by %}
+                <p class="subtitle">This group provides learning time for another group. Remove that goal before adding a prerequisite here.</p>
+                {% else %}
+                <label>First spend time in
+                    <select name="learning_group_id">
+                        <option value="0">No learning goal</option>
+                        {% for source in groups %}
+                        {% if source.id != group.id && source.learning_group_id == 0 && source.member_count > 0 %}
+                        <option value="{{ source.id }}" {% if group.learning_group_id == source.id %}selected{% endif %}>{{ source.name }}</option>
+                        {% endif %}
+                        {% endfor %}
+                    </select>
                 </label>
-                {% endfor %}
-            </div>
-            {% endif %}
-
+                <label>Minutes required each day<input type="number" min="1" max="1440" name="learning_goal_minutes" value="{{ group.learning_goal_minutes }}"></label>
+                <p class="subtitle">Choose another group with apps. Foreground time counts, not lesson completion. This goal resets at midnight on the device. Other limits still apply.</p>
+                <p class="subtitle">Requires launcher 0.59.21 or later. If tracking is unavailable, this group stays locked until you use Allow or restore tracking.</p>
+                {% endif %}
+            </details>
             <button type="submit">Save {{ group.name }}</button>
         </form>
-        <form method="post" action="/devices/{{ device.id }}/app-groups/{{ group.id }}/delete" style="margin-top:12px;" onsubmit="return confirm('Delete this group? Its apps go back to following the normal schedule.');">
-            <button type="submit" class="button-small button-danger">Delete group</button>
-        </form>
-    </div>
+        {% if !group.required_by %}
+        <details class="group-delete"><summary>Remove group</summary>
+            <p>Apps remain installed and follow the device schedule.</p>
+            <form method="post" action="/devices/{{ device.id }}/app-groups/{{ group.id }}/delete">
+                <button type="submit" class="button-danger">Delete {{ group.name }}</button>
+            </form>
+        </details>
+        {% endif %}
+    </details>
     {% endfor %}
 </main>
 </body>

@@ -451,12 +451,19 @@ struct DeviceDetailTemplate {
     lock_state_label: String,
     /// This device's app groups, one line each - see `handlers::app_groups::summaries`.
     app_groups: Vec<AppGroupSummary>,
+    time_report: Option<app_groups::TimeReport>,
     /// Warning when app groups can't fully work on this phone, else empty.
     app_groups_note: String,
     /// The "Apps that skip the content filter" checkboxes - see [set_vpn_bypass].
     vpn_bypass_apps: Vec<VpnBypassRow>,
     vpn_bypass_count: usize,
     policy_setup_required: bool,
+}
+
+impl DeviceDetailTemplate {
+    fn uses_play(&self, id: &i64) -> bool {
+        self.installation_sources.get(id).is_some_and(|source| source == "google_play")
+    }
 }
 
 struct VpnBypassRow {
@@ -767,7 +774,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
                 None if app.preinstalled => "Preinstalled".to_string(),
                 None => "Installed".to_string(),
             },
-            is_update: true,
+            is_update: app.installed,
             catalog_blocked: removal_requested,
             is_installing: updating.is_some(),
             install_failed: false,
@@ -940,7 +947,18 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     let groups = app_groups::groups_for_device(&state, id).await;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let app_groups_note = app_groups::usage_note(&groups, latest_status.as_ref());
-    let app_groups = app_groups::summaries(&groups, now_ms, &today);
+    let mut app_groups = app_groups::summaries(&groups, now_ms, &today);
+    let labels: HashMap<_, _> = installed.iter().map(|app| (&app.package_name, &app.label)).collect();
+    for group in &mut app_groups {
+        for (pkg, name) in &mut group.members {
+            if let Some(label) = labels.get(pkg) { *name = (*label).clone(); }
+        }
+        group.members.sort_by_key(|(_, label)| label.to_lowercase());
+        for (pkg, name, _, _) in &mut group.passes {
+            if let Some(label) = labels.get(pkg) { *name = (*label).clone(); }
+        }
+    }
+    let time_report = app_groups::time_report(&installed, &groups);
 
     let google_report = sqlx::query_scalar::<_,Option<String>>("SELECT capabilities_json FROM device_capabilities WHERE device_id=?")
         .bind(id).fetch_optional(&state.db).await.ok().flatten().flatten()
@@ -1045,6 +1063,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             lock_override_remaining,
             lock_state_label,
             app_groups,
+            time_report,
             app_groups_note,
             vpn_bypass_apps,
             vpn_bypass_count,

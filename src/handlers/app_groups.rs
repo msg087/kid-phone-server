@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use askama::Template;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{Html, IntoResponse, Redirect};
 use axum::{Extension, Form};
 use serde::Deserialize;
@@ -52,6 +52,44 @@ fn duration_label(minutes: i64) -> String {
     }
 }
 
+pub struct AppTime {
+    pub label: String,
+    pub group: Option<String>,
+    pub duration: String,
+    pub percent: i64,
+}
+
+pub struct TimeReport {
+    pub day: String,
+    pub total: String,
+    pub rows: Vec<AppTime>,
+}
+
+pub fn time_report(installed: &[InstalledApp], groups: &[AppGroup]) -> Option<TimeReport> {
+    let day = installed.iter().find(|a| a.foreground_seconds.is_some())?.usage_day.clone()?;
+    let mut apps: Vec<_> = installed.iter().filter_map(|a| {
+        let seconds = a.foreground_seconds?;
+        (a.installed && a.usage_day.as_ref() == Some(&day) && (1..=90_000).contains(&seconds))
+            .then_some((seconds, a))
+    }).collect();
+    apps.sort_by_key(|(seconds, _)| std::cmp::Reverse(*seconds));
+    let total = apps.iter().map(|(seconds, _)| seconds).sum::<i64>();
+    let display = |seconds| if (1..60).contains(&seconds) { "<1 min".into() } else { duration_label(seconds / 60) };
+    let mut membership = HashMap::new();
+    for group in groups {
+        for package in group.packages() {
+            membership.insert(package, group.name.clone());
+        }
+    }
+    let rows = apps.into_iter().map(|(seconds, app)| AppTime {
+        label: app.label.clone(),
+        group: membership.get(&app.package_name).cloned(),
+        duration: display(seconds),
+        percent: (seconds * 100 / total).max(1),
+    }).collect();
+    Some(TimeReport { day, total: display(total), rows })
+}
+
 /// "3:00 PM" for a minutes-since-midnight value.
 fn clock_label(minutes: i64) -> String {
     let (h, m) = (minutes / 60 % 24, minutes % 60);
@@ -74,6 +112,10 @@ fn hours_label(start: Option<i64>, end: Option<i64>) -> Option<String> {
 
 /// One group's line on the device page - see `device_detail.html`.
 pub struct AppGroupSummary {
+    pub members: Vec<(String, String)>,
+    pub passes: Vec<(String, String, String, i64)>,
+    pub progress: Option<i64>,
+    pub goal: String,
     pub id: i64,
     pub name: String,
     /// e.g. "3 apps · 1 h a day · 3:00 PM to 8:00 PM".
@@ -135,6 +177,9 @@ pub fn summaries(groups: &[AppGroup], now_ms: i64, today: &str) -> Vec<AppGroupS
                 None => match g.blocked_reason.as_deref() {
                     Some("OUTSIDE_HOURS") => ("Blocked - outside allowed hours".to_string(), true),
                     Some("TIME_UP") => ("Blocked - time's up for today".to_string(), true),
+                    Some("LEARNING_GOAL") => ("Learning goal not met".into(), true),
+                    Some("TRACKING_UNAVAILABLE") => ("Blocked · check time tracking".into(), true),
+                    Some("PAUSED") => ("Paused at last report".into(), true),
                     _ if g.usage_reported_at.is_none() => {
                         ("Waiting for the phone to pick this up".to_string(), false)
                     }
@@ -143,6 +188,21 @@ pub fn summaries(groups: &[AppGroup], now_ms: i64, today: &str) -> Vec<AppGroupS
             };
 
             AppGroupSummary {
+                members: g.packages().into_iter().map(|p| (p.clone(), p)).collect(),
+                passes: g.active_passes(now_ms).into_iter().map(|(package, pass)| {
+                    let label = if package == "*" { "Whole group".to_owned() } else { package.clone() };
+                    let mode = if pass.mode == "goal" { "Goal skipped" } else { "Allowed" };
+                    (package, label, format!("{mode} {}", remaining_label(pass.until_ms, now_ms)), pass.until_ms)
+                }).collect(),
+                progress: g.used_minutes.zip(g.daily_limit_minutes)
+                    .filter(|(_, limit)| *limit > 0 && g.usage_day.as_deref() == Some(today))
+                    .map(|(used, limit)| used.saturating_mul(100).saturating_div(limit).clamp(0, 100)),
+                goal: g.learning_group_id.zip(g.learning_goal_minutes).and_then(|(id, goal)| {
+                    let source = groups.iter().find(|s| s.id == id)?;
+                    let progress = source.used_minutes.filter(|_| source.usage_day.as_deref() == Some(today))
+                        .map(|used| format!("{} of ", duration_label(used))).unwrap_or_default();
+                    Some(format!("Learn first: {} · {progress}{} required", source.name, duration_label(goal)))
+                }).unwrap_or_default(),
                 id: g.id,
                 name: g.name.clone(),
                 rules_label: rules.join(" · "),
@@ -168,8 +228,14 @@ pub fn usage_note(groups: &[AppGroup], latest_status: Option<&DeviceStatus>) -> 
     if groups.is_empty() {
         return String::new();
     }
+    if latest_status.and_then(|s| s.app_version_code).unwrap_or(0) < 167 &&
+        groups.iter().any(|g| g.learning_group_id.is_some() || !g.active_passes(now_epoch_ms()).is_empty()) {
+        return "Learning goals and timed passes require launcher 0.59.21 or newer. Older launchers ignore them.".into();
+    }
     match latest_status.map(|s| s.usage_access_granted) {
         Some(None) => NOTE_OLD_LAUNCHER.to_string(),
+        Some(Some(false)) if groups.iter().any(|g| g.learning_group_id.is_some()) =>
+            "App time tracking is off. Groups with learning goals stay locked on supported launchers. Enable App time tracking in launcher settings.".into(),
         Some(Some(false)) if groups.iter().any(|g| g.daily_limit_minutes.is_some()) => {
             NOTE_NO_USAGE_ACCESS.to_string()
         }
@@ -193,6 +259,10 @@ struct LimitChoice {
 }
 
 struct GroupForm {
+    learning_group_id: i64,
+    learning_goal_minutes: i64,
+    member_count: usize,
+    required_by: bool,
     id: i64,
     name: String,
     no_limit: bool,
@@ -205,15 +275,19 @@ struct GroupForm {
 #[derive(Template)]
 #[template(path = "app_groups.html")]
 struct AppGroupsTemplate {
+    selected_app: Option<(String, String, i64)>,
     title: String,
     device: Device,
     groups: Vec<GroupForm>,
     note: String,
+    invalid: bool,
+    summaries: Vec<AppGroupSummary>,
 }
 
 pub async fn show_app_groups(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let device = sqlx::query_as::<_, Device>("SELECT * FROM devices WHERE id = ?")
         .bind(id)
@@ -238,7 +312,7 @@ pub async fn show_app_groups(
             .map(|list| list.into_iter().collect());
 
     let latest_status = sqlx::query_as::<_, DeviceStatus>(
-        "SELECT * FROM device_status WHERE device_id = ? ORDER BY reported_at DESC LIMIT 1",
+        "SELECT * FROM device_status WHERE device_id = ? ORDER BY reported_at DESC,id DESC LIMIT 1",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -255,7 +329,7 @@ pub async fn show_app_groups(
         .unwrap_or_default()
         .into_iter()
         .filter(|a| {
-            allowlist
+            a.installed && a.access_class.as_deref() != Some("protected_service") && allowlist
                 .as_ref()
                 .is_none_or(|al| al.contains(&a.package_name))
         })
@@ -307,6 +381,10 @@ pub async fn show_app_groups(
                 }
             }
             GroupForm {
+                learning_group_id: g.learning_group_id.unwrap_or(0),
+                learning_goal_minutes: g.learning_goal_minutes.unwrap_or(20),
+                member_count: in_group.len(),
+                required_by: groups.iter().any(|other| other.learning_group_id == Some(g.id)),
                 id: g.id,
                 name: g.name.clone(),
                 no_limit: g.daily_limit_minutes.is_none(),
@@ -327,6 +405,13 @@ pub async fn show_app_groups(
 
     Html(
         AppGroupsTemplate {
+            selected_app: params.get("app").and_then(|package| {
+                candidates.iter().find(|a| a.package_name == *package).map(|a| {
+                    (package.clone(), a.label.clone(), owner.get(package).map_or(0, |o| o.0))
+                })
+            }),
+            invalid: params.contains_key("invalid"),
+            summaries: summaries(&groups, now_epoch_ms(), &chrono::Local::now().format("%Y-%m-%d").to_string()),
             title: format!("App groups · {}", device.name),
             note: usage_note(&groups, latest_status.as_ref()),
             device,
@@ -341,6 +426,7 @@ pub async fn show_app_groups(
 #[derive(Deserialize)]
 pub struct CreateGroupForm {
     name: String,
+    limit: Option<i64>,
 }
 
 fn clean_name(raw: &str) -> Option<String> {
@@ -358,9 +444,10 @@ pub async fn create_group(
         return Redirect::to(&format!("/devices/{id}/app-groups"));
     };
     let new_id: Option<i64> =
-        sqlx::query_scalar("INSERT INTO app_groups (device_id, name) VALUES (?, ?) RETURNING id")
+        sqlx::query_scalar("INSERT INTO app_groups (device_id, name, daily_limit_minutes) VALUES (?, ?, ?) RETURNING id")
             .bind(id)
             .bind(&name)
+            .bind(form.limit.filter(|m| (1..=1440).contains(m)))
             .fetch_optional(&state.db)
             .await
             .ok()
@@ -392,12 +479,16 @@ pub async fn update_group(
     let mut start_raw = String::new();
     let mut end_raw = String::new();
     let mut packages: Vec<String> = Vec::new();
+    let mut learning_id = None;
+    let mut goal = None;
     for (key, value) in form_urlencoded::parse(&body) {
         match &*key {
             "name" => name = value.into_owned(),
             "daily_limit_minutes" => limit_raw = value.into_owned(),
             "allowed_start" => start_raw = value.into_owned(),
             "allowed_end" => end_raw = value.into_owned(),
+            "learning_group_id" => learning_id = Some(value.parse::<i64>().unwrap_or(-1)),
+            "learning_goal_minutes" => goal = value.parse::<i64>().ok(),
             "packages" => {
                 let package = value.trim().to_string();
                 if !package.is_empty() && !packages.contains(&package) {
@@ -427,18 +518,32 @@ pub async fn update_group(
         return back;
     };
 
+    let invalid = || Redirect::to(&format!("/devices/{id}/app-groups?invalid=1"));
+    let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else { return invalid() };
+    let Ok(groups) = sqlx::query_as::<_, AppGroup>("SELECT * FROM app_groups WHERE device_id=?")
+        .bind(id).fetch_all(&mut *tx).await else { return invalid() };
+    let Some(current) = groups.iter().find(|g| g.id == gid) else { return invalid() };
+    // A form opened before the upgrade must not clear a newly configured goal.
+    let (source, minutes) = match learning_id {
+        None => (current.learning_group_id, current.learning_goal_minutes),
+        Some(0) => (None, None),
+        Some(source) => (Some(source), goal),
+    };
     let updated = sqlx::query(
         "UPDATE app_groups SET name = ?, packages_json = ?, daily_limit_minutes = ?, \
-         allowed_start_minutes = ?, allowed_end_minutes = ? WHERE id = ? AND device_id = ?",
+         allowed_start_minutes = ?, allowed_end_minutes = ?, learning_group_id=?, learning_goal_minutes=?,
+         usage_reported_at=NULL,blocked_reason=NULL,used_minutes=NULL WHERE id = ? AND device_id = ?",
     )
     .bind(&name)
     .bind(&packages_json)
     .bind(daily_limit_minutes)
     .bind(allowed_start)
     .bind(allowed_end)
+    .bind(source)
+    .bind(minutes)
     .bind(gid)
     .bind(id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map(|r| r.rows_affected() > 0)
     .unwrap_or(false);
@@ -447,7 +552,7 @@ pub async fn update_group(
     }
 
     let moved: HashSet<&String> = packages.iter().collect();
-    for other in groups_for_device(&state, id).await {
+    for other in groups {
         if other.id == gid {
             continue;
         }
@@ -459,17 +564,33 @@ pub async fn update_group(
         let Ok(json) = serde_json::to_string(&after) else {
             continue;
         };
-        sqlx::query("UPDATE app_groups SET packages_json = ? WHERE id = ?")
+        if sqlx::query("UPDATE app_groups SET packages_json = ?,usage_reported_at=NULL,used_minutes=NULL,blocked_reason=NULL WHERE id = ?")
             .bind(&json)
             .bind(other.id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await
-            .ok();
+            .is_err() { return invalid(); }
     }
 
-    bump_policy_revision(&state, id).await;
+    let Ok(proposed) = sqlx::query_as::<_, AppGroup>("SELECT * FROM app_groups WHERE device_id=?")
+        .bind(id).fetch_all(&mut *tx).await else { return invalid() };
+    if !valid_goals(&proposed) { return invalid(); }
+    if sqlx::query("UPDATE device_policy SET policy_revision=policy_revision+1,updated_at=CURRENT_TIMESTAMP WHERE device_id=?")
+        .bind(id).execute(&mut *tx).await.is_err() || tx.commit().await.is_err() { return invalid(); }
     let _ = state.command_notify.send(id);
     back
+}
+
+fn valid_goals(groups: &[AppGroup]) -> bool {
+    groups.iter().all(|target| match (target.learning_group_id, target.learning_goal_minutes) {
+        (None, None) => true,
+        (Some(id), Some(goal @ 1..=1440)) => groups.iter().any(|source| {
+            source.id == id && source.device_id == target.device_id && source.id != target.id
+                && source.learning_group_id.is_none() && !source.packages().is_empty()
+                && source.daily_limit_minutes.is_none_or(|limit| limit >= goal)
+        }),
+        _ => false,
+    })
 }
 
 pub async fn delete_group(
@@ -477,9 +598,11 @@ pub async fn delete_group(
     Path((id, gid)): Path<(i64, i64)>,
     Extension(_admin): Extension<CurrentAdmin>,
 ) -> impl IntoResponse {
-    let deleted = sqlx::query("DELETE FROM app_groups WHERE id = ? AND device_id = ?")
+    let deleted = sqlx::query("DELETE FROM app_groups WHERE id = ? AND device_id = ?
+        AND NOT EXISTS (SELECT 1 FROM app_groups WHERE learning_group_id=?)")
         .bind(gid)
         .bind(id)
+        .bind(gid)
         .execute(&state.db)
         .await
         .map(|result| result.rows_affected() > 0)
@@ -487,8 +610,99 @@ pub async fn delete_group(
     if deleted {
         bump_policy_revision(&state, id).await;
         let _ = state.command_notify.send(id);
+    } else {
+        return Redirect::to(&format!("/devices/{id}/app-groups?invalid=1"));
     }
     Redirect::to(&format!("/devices/{id}/app-groups"))
+}
+
+#[derive(Deserialize)]
+pub struct Assignment {
+    package: String,
+    group_id: i64,
+    previous: i64,
+}
+
+/// A single-app edit must not overwrite other members selected on another page.
+pub async fn assign_one(
+    State(state): State<AppState>, Path(id): Path<i64>, Extension(_admin): Extension<CurrentAdmin>,
+    Form(form): Form<Assignment>,
+) -> Result<Redirect, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let db_error = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let pkg = &form.package;
+    if !super::google_play::valid_bookmark(pkg) { return Err(StatusCode::BAD_REQUEST); }
+    let inventory = super::permissions::installed_inventory(&state, id).await.map_err(db_error)?;
+    if !inventory.iter().any(|a| a.installed && a.package_name == *pkg && a.access_class.as_deref() != Some("protected_service")) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    let mut groups = sqlx::query_as::<_, AppGroup>("SELECT * FROM app_groups WHERE device_id=?")
+        .bind(id).fetch_all(&mut *tx).await.map_err(db_error)?;
+    let owner = groups.iter().find(|g| g.packages().contains(pkg)).map_or(0, |g| g.id);
+    if owner != form.previous || (form.group_id != 0 && !groups.iter().any(|g| g.id == form.group_id)) {
+        return Err(StatusCode::CONFLICT);
+    }
+    for g in &mut groups {
+        if g.id != owner && g.id != form.group_id { continue; }
+        let mut members = g.packages();
+        members.retain(|p| p != pkg);
+        if g.id == form.group_id { members.push(pkg.clone()); }
+        g.packages_json = serde_json::to_string(&members).map_err(|_| StatusCode::BAD_REQUEST)?;
+        sqlx::query("UPDATE app_groups SET packages_json=?,usage_reported_at=NULL,used_minutes=NULL,blocked_reason=NULL WHERE id=? AND device_id=?")
+            .bind(&g.packages_json).bind(g.id).bind(id).execute(&mut *tx).await.map_err(db_error)?;
+    }
+    if !valid_goals(&groups) {
+        return Ok(Redirect::to(&format!("/devices/{id}/app-groups?invalid=1")));
+    }
+    commit_group_change(&state, tx, id).await?;
+    Ok(Redirect::to(&format!("/devices/{id}/app-groups?app={pkg}")))
+}
+
+async fn commit_group_change(state: &AppState, mut tx: sqlx::Transaction<'_, sqlx::Sqlite>, id: i64)
+    -> Result<(), axum::http::StatusCode> {
+    let db_error = |_| axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    sqlx::query("UPDATE device_policy SET policy_revision=policy_revision+1,updated_at=CURRENT_TIMESTAMP WHERE device_id=?")
+        .bind(id).execute(&mut *tx).await.map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+    let _ = state.command_notify.send(id);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct PassForm {
+    package: String,
+    mode: String,
+    duration_minutes: Option<i64>,
+}
+
+pub async fn set_time_pass(
+    State(state): State<AppState>, Path((id, gid)): Path<(i64, i64)>,
+    Extension(_admin): Extension<CurrentAdmin>, Form(form): Form<PassForm>,
+) -> Result<Redirect, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let db_error = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    let group = sqlx::query_as::<_, AppGroup>("SELECT * FROM app_groups WHERE device_id=? AND id=?")
+        .bind(id).bind(gid).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(StatusCode::NOT_FOUND)?;
+    let now = now_epoch_ms();
+    let mut passes = group.active_passes(now);
+    let key = form.package;
+    if form.mode == "end" {
+        passes.remove(&key);
+    } else {
+        let minutes = form.duration_minutes.filter(|m| (1..=1440).contains(m)).ok_or(StatusCode::BAD_REQUEST)?;
+        if !(form.mode == "goal" && group.learning_group_id.is_some() || form.mode == "allow" && key != "*")
+            || key != "*" && (!group.packages().contains(&key) || !super::google_play::valid_bookmark(&key)) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        passes.insert(key, crate::models::TimePass { mode: form.mode, until_ms: now + minutes * 60_000 });
+    }
+    let json = serde_json::to_string(&passes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    sqlx::query("UPDATE app_groups SET time_passes_json=? WHERE id=? AND device_id=?")
+        .bind(json).bind(gid).bind(id).execute(&mut *tx).await.map_err(db_error)?;
+    commit_group_change(&state, tx, id).await?;
+    Ok(Redirect::to(&format!("/devices/{id}#app-groups")))
 }
 
 #[derive(Deserialize)]
@@ -512,6 +726,10 @@ pub async fn set_group_override(
 ) -> impl IntoResponse {
     let (mode, until_ms) = match form.action.as_str() {
         "pause" | "allow" => {
+            if !form.duration_minutes.trim().is_empty() &&
+                !form.duration_minutes.trim().parse::<i64>().is_ok_and(|m| (1..=MAX_OVERRIDE_MINUTES).contains(&m)) {
+                return Redirect::to(&format!("/devices/{id}#app-groups"));
+            }
             let until_ms = form
                 .duration_minutes
                 .trim()
@@ -526,11 +744,13 @@ pub async fn set_group_override(
     };
 
     sqlx::query(
-        "UPDATE app_groups SET override_mode = ?, override_until_ms = ? \
+        "UPDATE app_groups SET override_mode = ?, override_until_ms = ?, \
+         time_passes_json=CASE WHEN ?='pause' THEN '{}' ELSE time_passes_json END \
          WHERE id = ? AND device_id = ?",
     )
     .bind(mode)
     .bind(until_ms)
+    .bind(mode)
     .bind(gid)
     .bind(id)
     .execute(&state.db)
@@ -569,6 +789,76 @@ mod tests {
             allowed_end_minutes: end,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn only_live_member_passes_reach_the_device() {
+        let mut g = group(None, None, None);
+        g.learning_group_id = Some(2);
+        g.time_passes_json = r#"{"a":{"mode":"allow","until_ms":100},"b":{"mode":"goal","until_ms":99},"gone":{"mode":"allow","until_ms":999},"*":{"mode":"allow","until_ms":999}}"#.into();
+        let wire = serde_json::to_value(crate::models::AppGroupPolicy::from_group(&g, 99)).unwrap();
+        assert_eq!(wire["time_passes"], serde_json::json!({"a":{"mode":"allow","until_ms":100}}));
+        assert!(g.active_passes(100).is_empty());
+    }
+
+    #[tokio::test]
+    async fn moving_an_app_revokes_only_its_pass_and_switching_goals_revokes_goal_skips() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::query("INSERT INTO devices (id,name) VALUES (1,'Tablet')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO app_groups (id,device_id,name,packages_json,learning_group_id,learning_goal_minutes,time_passes_json)
+            VALUES(1,1,'Games','[\"a\",\"b\"]',2,20,?)")
+            .bind(r#"{"a":{"mode":"allow","until_ms":100},"b":{"mode":"allow","until_ms":101},"*":{"mode":"goal","until_ms":100}}"#)
+            .execute(&db).await.unwrap();
+        sqlx::query("UPDATE app_groups SET packages_json='[\"b\"]'").execute(&db).await.unwrap();
+        let load = || sqlx::query_as::<_,AppGroup>("SELECT * FROM app_groups").fetch_one(&db);
+        let passes = load().await.unwrap().active_passes(1);
+        assert!(passes.contains_key("*") && passes.contains_key("b") && !passes.contains_key("a"));
+        sqlx::query("UPDATE app_groups SET learning_goal_minutes=25, packages_json='[\"a\",\"b\"]'").execute(&db).await.unwrap();
+        let passes = load().await.unwrap().active_passes(1);
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes["b"].until_ms, 101);
+    }
+
+    #[test]
+    fn daily_goals_require_a_reachable_independent_group_on_the_same_device() {
+        let mut games = group(Some(60), None, None);
+        games.learning_group_id = Some(2);
+        games.learning_goal_minutes = Some(20);
+        let mut source = group(Some(20), None, None);
+        source.id = 2;
+        let valid = |source: &AppGroup| valid_goals(&[games.clone(), source.clone()]);
+        assert!(valid(&source));
+        source.device_id = 99;
+        assert!(!valid(&source));
+        source.device_id = games.device_id;
+        source.learning_group_id = Some(games.id);
+        source.learning_goal_minutes = Some(10);
+        assert!(!valid(&source));
+        source.learning_group_id = None;
+        source.learning_goal_minutes = None;
+        source.daily_limit_minutes = Some(19);
+        assert!(!valid(&source));
+        source.daily_limit_minutes = None;
+        source.packages_json = "[]".into();
+        assert!(!valid(&source));
+    }
+
+    #[test]
+    fn time_breakdown_uses_only_the_reported_day_and_actual_installs() {
+        let apps: Vec<InstalledApp> = serde_json::from_value(serde_json::json!([
+            {"label":"Math","package_name":"a","usage_day":"2026-12-23","foreground_seconds":45},
+            {"label":"Paint","package_name":"c","usage_day":"2026-12-23","foreground_seconds":90},
+            {"label":"Old","package_name":"d","usage_day":"2026-12-22","foreground_seconds":400},
+            {"label":"Absent","package_name":"e","usage_day":"2026-12-23","foreground_seconds":900,"installed":false}
+        ])).unwrap();
+        let report = time_report(&apps, &[group(None, None, None)]).unwrap();
+        assert_eq!(report.total, "2 min");
+        assert_eq!(report.rows.len(), 2);
+        assert_eq!(report.rows[0].label, "Paint");
+        assert_eq!(report.rows[1].group.as_deref(), Some("Streaming"));
+        assert_eq!(report.rows[1].duration, "<1 min");
+        assert!(time_report(&[], &[]).is_none());
     }
 
     #[test]

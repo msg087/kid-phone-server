@@ -2,17 +2,24 @@
 {% for request in requests %}
 <article class="parent-request" data-request-card>
     <a class="request-identity" href="/apps/play/new?q={{ request.package_name }}" aria-label="Details for {{ request.title }}">
-        <span class="request-art">{% if let Some(icon) = request.icon_url %}<img src="{{ icon }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% else %}<span aria-hidden="true">▦</span>{% endif %}</span>
+        <span class="app-art" aria-hidden="true">{{ request.title.chars().next().unwrap_or('?') }}{% if let Some(icon) = request.icon_url %}<img src="{{ icon }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% endif %}</span>
         <span><strong>{{ request.title }}</strong><span class="request-child">{{ request.device_name }}</span><small>{{ request.developer }}</small></span><span aria-hidden="true">›</span>
     </a>
-    <div class="request-facts"><span>Age rating unavailable</span><time data-request-time>{{ request.created_at }} UTC</time></div>
+    <div class="request-facts"><time data-request-time>{{ request.created_at }} UTC</time></div>
     {% if request.status == "pending" %}
     <form method="post" action="/apps/requests/{{ request.id }}" data-request-decision>
-        <label class="request-method">Install with <select name="installation_source" aria-label="Installation method for {{ request.title }}"><option value="mdm_server" {% if request.installation_source == "mdm_server" %}selected{% endif %}>MDM Server · automatic</option><option value="google_play" {% if request.installation_source == "google_play" %}selected{% endif %}>Google Play</option></select></label>
+        <label class="request-method">Install with <select name="installation_source" aria-label="Installation method for {{ request.title }}"><option value="mdm_server" {% if request.installation_source == "mdm_server" %}selected{% endif %}>MDM server</option><option value="google_play" {% if request.installation_source == "google_play" %}selected{% endif %}>Google Play</option></select></label>
+        <p class="subtitle method-note">The launcher installs published releases automatically. New APKs need your review.</p>
         <div class="request-decisions"><button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny" class="button-secondary">Decline</button></div>
     </form>
     {% else %}
-    <p class="request-feedback">{% if request.installation_state == "installed" %}Installed{% else if request.installation_state == "failed" %}Installation failed — open app details{% else if request.installation_source == "google_play" %}Approved · complete installation through Google Play{% else %}Approved · waiting for device{% endif %}</p>
+    <p class="request-feedback">{% if request.installation_state == "installed" %}Installed{% else if request.installation_state == "installed_other_source" %}Installed by another source{% else if request.installation_state == "installed_unverified_source" %}Installed · source unknown{% else if request.installation_state == "failed" %}Installation failed — open app details{% else if request.installation_source == "google_play" %}Approved · waiting for Google Play installation{% else %}Approved · {{ request.release_status }}{% endif %}</p>
+    {% if request.installation_state == "awaiting_mdm" %}{% if let Some(id) = request.track_id %}
+    <a href="/apps/tracked/{{ id }}">{% if request.release_status == "Review required" %}Review APK{% else %}View server release{% endif %} ›</a>
+    {% endif %}{% endif %}
+    {% if request.installation_source == "google_play" && request.installation_state == "awaiting_google_play" %}
+    <form method="post" action="/apps/requests/{{ request.id }}/install"><button type="submit">Open Google Play ↗</button></form>
+    {% endif %}
     {% endif %}
     <p class="request-feedback" role="status" aria-live="polite" hidden></p>
 </article>

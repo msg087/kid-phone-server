@@ -338,8 +338,10 @@ pub struct SharedListing {
 struct SavedAppsTemplate {
     title: &'static str,
     preview: Option<(String, String)>,
+    preview_icon: Option<String>,
     apps: Vec<SavedListing>,
     devices: Vec<(i64, String)>,
+    play_devices: Vec<(i64, String)>,
     store_devices: Vec<(i64, String)>,
 }
 
@@ -352,26 +354,87 @@ struct SavedListing {
     download_status: String,
 }
 
-fn valid_bookmark(package: &str) -> bool {
+pub(super) fn valid_bookmark(package: &str) -> bool {
     package.len() <= 255 && play::parse_package(package).as_deref() == Some(package)
-        && !matches!(package, "com.android.settings" | "com.kidslauncher.mdm")
+        && !matches!(package, "com.android.settings" | "com.kidslauncher.mdm" |
+            "com.android.vending" | "com.google.android.gms" | "com.google.android.gsf" |
+            "com.google.android.apps.work.clouddpc")
+}
+
+/// Explicit family preapproval. Only a verified, published release enters Discover.
+pub async fn list_for_install(
+    State(state): State<AppState>, Form(app): Form<AddPlayAppForm>,
+) -> Result<Redirect, (StatusCode, &'static str)> {
+    let package = app.package_name;
+    let title = app.name.trim();
+    if !valid_bookmark(&package) || title.is_empty() || title.chars().count() > 120
+        || title.chars().any(char::is_control)
+    {
+        return Err((StatusCode::BAD_REQUEST, "Check the Play listing and app name."));
+    }
+    let db_error = |_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not list this app.");
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    let matches = sqlx::query_as::<_, (i64, bool, bool, bool, String)>(
+        "SELECT id,enabled,is_launcher,self_selection_enabled,source_type
+         FROM tracked_apps WHERE package_name=? LIMIT 2",
+    ).bind(&package).fetch_all(&mut *tx).await.map_err(db_error)?;
+    let id: i64 = match matches.as_slice() {
+        [] => sqlx::query_scalar(
+            "INSERT INTO tracked_apps(name,package_name,github_repo,source_type,hold_days,
+               family_catalog,self_selection_enabled,defer_acquisition)
+             VALUES (?,?,'','play',0,1,1,0) RETURNING id",
+        ).bind(title).bind(&package).fetch_one(&mut *tx).await.map_err(db_error)?,
+        [(id, true, false, _, source)] if source == "play" => {
+            sqlx::query(
+                "UPDATE tracked_apps SET family_catalog=1,self_selection_enabled=1,defer_acquisition=0 WHERE id=? AND installation_source='mdm_server'",
+            ).bind(id).execute(&mut *tx).await.map_err(db_error)?;
+            *id
+        }
+        _ => return Err((StatusCode::CONFLICT,
+            "Check this app in the library. Its current source or permissions prevent listing.")),
+    };
+    let needs_check = sqlx::query_scalar::<_,bool>("SELECT latest_release_id IS NULL AND pending_release_tag IS NULL FROM tracked_apps WHERE id=? AND installation_source='mdm_server'")
+        .bind(id).fetch_optional(&mut *tx).await.map_err(db_error)?
+        .ok_or((StatusCode::CONFLICT,"Choose MDM server delivery before listing in the kids’ store."))?;
+    tx.commit().await.map_err(db_error)?;
+    if needs_check { super::tracked_apps::start_check(&state, id); }
+    Ok(Redirect::to(&format!("/apps/tracked/{id}")))
+}
+
+pub async fn unlist(
+    State(state): State<AppState>, axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Result<Redirect, StatusCode> {
+    let result = sqlx::query(
+        "UPDATE tracked_apps SET family_catalog=0,self_selection_enabled=0 WHERE id=? AND source_type='play'
+         AND NOT is_launcher",
+    ).bind(id).execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if result.rows_affected() != 1 { return Err(StatusCode::CONFLICT); }
+    Ok(Redirect::to(&format!("/apps/tracked/{id}")))
 }
 
 pub async fn saved_apps(
     State(state): State<AppState>, Query(shared): Query<SharedListing>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let apps: Vec<SavedListing> = sqlx::query_as(
-        "SELECT s.package_name,s.title,t.id AS track,t.play_icon_url AS icon_url, CASE \
+        "SELECT s.package_name,COALESCE(t.name,s.title) AS title,t.id AS track,t.play_icon_url AS icon_url, CASE \
          WHEN t.id IS NULL THEN 'Saved only' WHEN NOT t.enabled THEN 'Tracking disabled' \
+         WHEN t.installation_source='google_play' THEN 'Google Play' \
          WHEN t.last_check_error IS NOT NULL AND t.last_check_error != '' THEN 'Download check failed' \
          WHEN t.pending_release_tag IS NOT NULL THEN 'Downloaded · pending release' \
-         WHEN t.latest_release_tag IS NOT NULL THEN 'Published' ELSE 'Waiting for download' END AS download_status \
+         WHEN t.latest_release_tag IS NOT NULL THEN 'Published' ELSE 'No server release' END AS download_status \
          FROM saved_play_apps s LEFT JOIN tracked_apps t ON t.id=(SELECT min(id) FROM tracked_apps WHERE package_name=s.package_name) \
          ORDER BY s.saved_at DESC,s.title,s.package_name",
     ).fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut preview_icon = None;
     let preview = if let Some(package) = shared.package {
         if !valid_bookmark(&package) { return Err(StatusCode::BAD_REQUEST); }
-        let known = apps.iter().find(|app| app.package_name == package).map(|app| app.title.clone())
+        let tracked = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT name,play_icon_url FROM tracked_apps WHERE package_name=? ORDER BY id LIMIT 1",
+        ).bind(&package).fetch_optional(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let known = tracked.map(|(name, icon)| {
+            preview_icon = icon;
+            name
+        }).or_else(|| apps.iter().find(|app| app.package_name == package).map(|app| app.title.clone()))
             .or_else(|| play::parent_picks("", "").into_iter().find(|a| a.package_name == package).map(|a| a.title));
         let title = match known {
             Some(title) => title,
@@ -385,7 +448,12 @@ pub async fn saved_apps(
         .fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let store_devices = sqlx::query_as("SELECT id,name FROM store_devices WHERE state!='revoked' ORDER BY name")
         .fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    SavedAppsTemplate { title: "Saved apps", preview, apps, devices, store_devices }
+    let play_devices = sqlx::query_as(
+        "SELECT d.id,d.name FROM devices d JOIN device_policy p ON p.device_id=d.id
+         WHERE d.enrolled_at IS NOT NULL AND p.policy_state='active' AND p.google_play_compatibility=1
+         ORDER BY d.name",
+    ).fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    SavedAppsTemplate { title: "Saved apps", preview, preview_icon, apps, devices, play_devices, store_devices }
         .render().map(Html).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
@@ -505,8 +573,7 @@ pub async fn add_selected(
                 _ => return StatusCode::BAD_REQUEST.into_response(),
             });
         } else if let Some(package) = key.strip_prefix("app:") {
-            if play::parse_package(package).as_deref() != Some(package) || package.len() > 255
-                || matches!(package, "com.android.settings" | "com.kidslauncher.mdm")
+            if !valid_bookmark(package)
                 || value.trim().is_empty() || value.len() > 512 || apps.len() >= 30
             {
                 return (StatusCode::BAD_REQUEST, "Invalid app selection").into_response();
@@ -593,7 +660,10 @@ async fn add_family_play_app(
                 .execute(&mut *tx)
                 .await?;
         }
-        return Ok((id, false));
+        // An explicit server download supersedes a previous listing-only share.
+        let resumed = sqlx::query("UPDATE tracked_apps SET defer_acquisition=0 WHERE id=? AND enabled AND defer_acquisition=1")
+            .bind(id).execute(&mut *tx).await?;
+        return Ok((id, resumed.rows_affected() == 1));
     }
     let id = sqlx::query_scalar(
         "INSERT INTO tracked_apps (name, package_name, source_type, github_repo, hold_days) \

@@ -38,7 +38,7 @@ pub async fn connect(
 }
 async fn listen(mut socket: WebSocket, state: AppState, session: Session, account: i64) {
     let mut events = EVENTS.subscribe();
-    let Ok(latest) = sqlx::query_scalar::<_, i64>("SELECT coalesce(max(id),0) FROM parent_events")
+    let Ok(latest) = sqlx::query_scalar::<_, i64>("SELECT coalesce(max(id),0) FROM parent_notification_events")
         .fetch_one(&state.db)
         .await
     else {
@@ -76,7 +76,7 @@ async fn listen(mut socket: WebSocket, state: AppState, session: Session, accoun
             return;
         }
         let Ok(rows) = sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM parent_events WHERE id>? ORDER BY id LIMIT 64",
+            "SELECT id FROM parent_notification_events WHERE id>? ORDER BY id LIMIT 64",
         )
         .bind(after)
         .fetch_all(&state.db)

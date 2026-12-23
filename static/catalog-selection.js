@@ -34,6 +34,7 @@
             tray.append(remove);
         }
         apply.disabled = selected.size === 0;
+        tray.closest(".catalog-apply").hidden = selected.size === 0;
         apply.textContent = selected.size ? `Apply selected apps (${selected.size})` : "Select apps to continue";
     }
     list.addEventListener("change", event => {

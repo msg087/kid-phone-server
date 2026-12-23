@@ -75,7 +75,10 @@ class ConsoleActivity : Activity() {
             window.navigationBarColor = Color.TRANSPARENT
         }.onFailure { android.util.Log.w("ParentAppearance","System bar colors unavailable",it) }
         val home = "https://${BuildConfig.PARENT_HOST}/devices"
-        val signingInForShare = intent.getBooleanExtra("share_sign_in", false)
+        val listing = intent.getStringExtra("play_package")
+            ?.takeIf { it.length <= 255 && it.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")) }
+            ?.let { "https://${BuildConfig.PARENT_HOST}/apps/saved?package=${Uri.encode(it)}" }
+        var awaitingListing = listing != null
         val item = intent.getLongExtra("inbox_id",0)
         val inboxPath = if (item > 0) "/inbox/$item" else "/inbox"
         awaitingInbox = item > 0 || intent.getBooleanExtra("open_inbox", false)
@@ -145,10 +148,10 @@ class ConsoleActivity : Activity() {
                         signInToGooglePlay()
                         return
                     }
-                    if (signingInForShare && uri.path == "/devices") {
-                        setResult(RESULT_OK)
-                        finish()
-                    } else if (!signingInForShare) {
+                    if (awaitingListing && uri.path == "/apps/saved") awaitingListing = false
+                    if (awaitingListing && uri.path == "/devices" && listing != null) {
+                        view.loadUrl(listing)
+                    } else {
                         if (uri.path == inboxPath) awaitingInbox = false
                         if (awaitingInbox && uri.path == "/devices") view.loadUrl("https://${BuildConfig.PARENT_HOST}$inboxPath")
                         if (!checkedAlerts && uri.path in setOf("/devices", "/inbox",inboxPath)) {
@@ -203,7 +206,7 @@ class ConsoleActivity : Activity() {
             )
         }
         // Do not persist the WebView history: it can contain sensitive registration URLs.
-        web.loadUrl(if (awaitingInbox) "https://${BuildConfig.PARENT_HOST}$inboxPath" else home)
+        web.loadUrl(listing ?: if (awaitingInbox) "https://${BuildConfig.PARENT_HOST}$inboxPath" else home)
     }
 
     private fun configureAlerts() {

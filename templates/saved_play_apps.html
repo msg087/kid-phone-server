@@ -3,50 +3,87 @@
 <head>{% include "partials/head.html" %}<link rel="stylesheet" href="/static/store-product.css?v=2"></head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container storefront">
-    <header class="store-hero"><p class="store-kicker">Family app store</p><h1>Saved for later</h1><p class="store-lede">Keep possibilities here until you are ready to add them to a family library or a specific phone.</p><p><a href="/apps/play/new" class="button-small">Browse the store</a></p></header>
+<main class="container storefront saved-library">
+    <header class="page-header"><h1>{% if preview.is_some() %}Review app{% else %}Saved apps{% endif %}</h1><a href="/apps/play/new">Browse store</a></header>
+    <nav class="library-links" aria-label="Library">
+        <a href="/apps">All apps</a><a href="/apps/saved" aria-current="page">Saved</a><a href="/apps/requests">Requests</a>
+    </nav>
     {% if let Some(app) = preview %}
-    <section class="card">
-        <h2>Save this Play listing?</h2>
-        <p><code>{{ app.0 }}</code></p>
+    <section class="card review-listing">
+        <div class="review-title">
+            <span class="app-art" aria-hidden="true">{{ app.1.chars().next().unwrap_or('?') }}{% if let Some(icon) = preview_icon %}<img src="{{ icon }}" alt="" referrerpolicy="no-referrer">{% endif %}</span>
+            <div><h2>{% if app.0 == app.1 %}Shared Play listing{% else %}{{ app.1 }}{% endif %}</h2>
+            <p class="subtitle">{{ app.0 }}</p></div>
+        </div>
+        <a href="https://play.google.com/store/apps/details?id={{ app.0 }}">Check listing on Google Play ↗</a>
+        <details class="share-choice">
+        <summary>List in kids’ store<small>Kids can install it without asking.</small></summary>
+        <form method="post" action="/apps/play/list">
+            <input type="hidden" name="package_name" value="{{ app.0 }}">
+            <label>App name <input type="text" name="name" value="{{ app.1 }}" maxlength="120" required></label>
+            <p>The server prepares the APK. Review and publish the first release, then kids can tap Install on eligible devices.</p>
+            <button type="submit">Add to kids’ store</button>
+        </form>
+        </details>
+        <details class="share-choice">
+        <summary>Approve for one device<small>Confirm installation on Google Play.</small></summary>
+        {% if !play_devices.is_empty() %}
+        <form method="post" action="/apps/play/approve">
+            <input type="hidden" name="package_name" value="{{ app.0 }}">
+            {% if app.0 == app.1 %}
+            <label>App name in your library<input name="name" value="{{ app.1 }}" maxlength="120" required></label>
+            {% else %}<input type="hidden" name="name" value="{{ app.1 }}">{% endif %}
+            <label>Approve for
+                <select required name="device_id">
+                    <option value="">Choose a device</option>
+                    {% for device in play_devices %}<option value="{{ device.0 }}">{{ device.1 }}</option>{% endfor %}
+                </select>
+            </label>
+            <p>Choose the same device on Google Play to confirm installation. Track progress in <a href="/apps/requests">Requests</a>.</p>
+            <button type="submit">Approve &amp; open Google Play ↗</button>
+        </form>
+        {% else %}
+        <p>To approve through Play, enable Google Play compatibility under <a href="/devices">Device → Controls</a> on an enrolled device.</p>
+        {% endif %}
+        </details>
+        <details class="share-choice"><summary>Save for later<small>Keep a bookmark in the parent app.</small></summary>
         <form method="post" action="/apps/saved">
             <input type="hidden" name="package_name" value="{{ app.0 }}">
             <label>App name <input type="text" name="name" value="{{ app.1 }}" maxlength="120" required></label>
-            <button type="submit">Save to family list</button>
-            <a href="/apps/saved">Cancel</a>
+            <button type="submit">Save to my list</button>
         </form>
-        <p class="hint">Saving a listing does not approve or install the app.</p>
+        <p class="hint">Saving a listing does not approve or install the app.</p></details>
     </section>
-    {% endif %}
-    {% if apps.is_empty() %}
-    <p class="empty-state">No saved apps yet. In Google Play, choose Share → Kids MDM Parent: Download app. The server fetches the app; choose a device here later.</p>
     {% else %}
-    <p class="catalog-status">Select up to 30 apps, choose a destination, then apply once.</p>
+    {% if apps.is_empty() %}
+    <section class="card"><h2>No saved apps yet</h2><p>Share a listing from Google Play to Kids MDM Parent, then choose Save.</p></section>
+    {% else %}
+    <p class="subtitle">Review one app for Google Play, or check apps for server downloads.</p>
     <form method="post" action="/apps/play/selection">
-        <div class="catalog-results">
+        <div class="library-list">
         {% for app in apps %}
-            <div class="catalog-choice saved-choice">
+            <div class="saved-row">
                 <label>
-                    <span class="store-cover">{% if let Some(icon) = app.icon_url %}
-                    <img src="{{ icon }}" alt="" width="76" height="76" loading="lazy" referrerpolicy="no-referrer">
-                    {% else %}<span aria-hidden="true">▦</span>{% endif %}</span>
-                    <input type="checkbox" name="app:{{ app.package_name }}" value="{{ app.title }}"> <strong>{{ app.title }}</strong>
+                    <input type="checkbox" name="app:{{ app.package_name }}" value="{{ app.title }}">
+                    <span class="app-art" aria-hidden="true">{{ app.title.chars().next().unwrap_or('?') }}{% if let Some(icon) = app.icon_url %}<img src="{{ icon }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% endif %}</span>
+                    <strong>{{ app.title }}</strong>
                 </label>
-                {% if let Some(id) = app.track %}<p><a href="/apps/tracked/{{ id }}">{{ app.download_status }} · Details</a></p>
-                {% else %}<p class="hint">{{ app.download_status }}</p>{% endif %}
+                {% if let Some(id) = app.track %}<a href="/apps/tracked/{{ id }}">{{ app.download_status }} · Details</a>
+                {% else %}<small>{{ app.download_status }}</small>{% endif %}
+                <a class="button-small" href="/apps/saved?package={{ app.package_name }}">Review</a>
                 <button class="button-small button-secondary" form="remove-{{ loop.index }}" aria-label="Remove {{ app.title }} from saved apps">Remove</button>
             </div>
         {% endfor %}
         </div>
-        <div class="catalog-apply">
+        <div class="catalog-apply saved-apply">
             <label>Destination
                 <select name="device">
-                    <option value="">Family catalog only</option>
+                    <option value="">Parent library only</option>
                     {% for device in devices %}<option value="managed:{{ device.0 }}">Managed device: {{ device.1 }}</option>{% endfor %}
                     {% for device in store_devices %}<option value="store:{{ device.0 }}">Store library: {{ device.1 }}</option>{% endfor %}
                 </select>
             </label>
-            <button type="submit" data-busy="Applying…">Apply selected apps</button>
+            <button type="submit" data-busy="Applying…">Add selected apps</button>
         </div>
     </form>
     {% for app in apps %}
@@ -54,6 +91,7 @@
         <input type="hidden" name="package_name" value="{{ app.package_name }}">
     </form>
     {% endfor %}
+    {% endif %}
     {% endif %}
 </main>
 </body>

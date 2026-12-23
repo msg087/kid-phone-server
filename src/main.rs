@@ -363,6 +363,8 @@ async fn main() {
             "/devices/{id}/app-groups/{gid}/override",
             post(handlers::app_groups::set_group_override),
         )
+        .route("/devices/{id}/app-groups/{gid}/pass", post(handlers::app_groups::set_time_pass))
+        .route("/devices/{id}/app-groups/assign", post(handlers::app_groups::assign_one))
         .route(
             "/devices/{id}/regenerate-code",
             post(handlers::devices::regenerate_code),
@@ -544,6 +546,9 @@ async fn main() {
         )
         .route("/apps/play/selection", post(handlers::google_play::add_selected))
         .route("/apps/play/share", post(handlers::google_play::receive_share))
+        .route("/apps/play/approve", post(handlers::app_requests::approve_listing))
+        .route("/apps/play/list", post(handlers::google_play::list_for_install))
+        .route("/apps/tracked/{id}/unlist", post(handlers::google_play::unlist))
         .route("/apps/saved", get(handlers::google_play::saved_apps).post(handlers::google_play::save_bookmark))
         .route("/apps/saved/remove", post(handlers::google_play::remove_bookmark))
         .route(

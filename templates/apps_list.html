@@ -1,43 +1,50 @@
 <!DOCTYPE html>
 <html lang="en">
-<head>
-{% include "partials/head.html" %}
-<link rel="stylesheet" href="/static/store-product.css?v=2">
-</head>
+<head>{% include "partials/head.html" %}</head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container app-catalog">
-    <header class="store-hero">
+<main class="container library">
+    <header class="page-header">
         <h1>App library</h1>
-        <nav class="store-actions" aria-label="App library actions">
-            <a href="/apps/play/new" class="button-small">Browse store</a><a href="/apps/saved" class="button-small button-secondary">Saved apps</a><a href="/apps/tracked/new" class="button-small button-secondary">Add custom app</a><a href="/apps/requests" class="button-small button-secondary">Requests{% if let Some(count) = pending_requests %}{% if *count > 0 %} · {{ count }}{% endif %}{% endif %}</a>
-        </nav>
+        <a class="button" href="/apps/play/new">＋ Add app</a>
     </header>
-
-    {% if review_count > 0 %}
-    <div class="error">{{ review_count }} app{% if review_count > 1 %}s have releases{% else %} has a release{% endif %} waiting for your review.</div>
-    {% endif %}
-
+    <nav class="library-links" aria-label="Library">
+        <a href="/apps" aria-current="page">All apps <span>{{ tracked.len() }}</span></a>
+        <a href="/apps/saved">Saved</a>
+        <a href="/apps/requests">Requests {% if let Some(count) = pending_requests %}{% if *count > 0 %}<span>{{ count }}</span>{% endif %}{% endif %}</a>
+    </nav>
     {% if tracked.is_empty() %}
-    <p class="empty-state">Your catalog is empty. <a href="/apps/play/new">Explore apps by interest</a> to get started.</p>
+    <section class="card"><h2>Your library is empty</h2><a href="/apps/play/new">Browse apps</a></section>
     {% else %}
-    <div class="catalog-filterbar" aria-label="Filter your app library">
-        <input type="search" data-catalog-search placeholder="Search your apps" aria-label="Search your app library">
-        <select data-catalog-filter aria-label="Filter by app status"><option value="all">All states</option><option value="ready">Ready</option><option value="review">Needs review</option><option value="waiting">Update waiting</option><option value="paused">Paused</option><option value="preparing">Preparing</option></select>
+    <div class="library-search">
+        <input type="search" data-catalog-search placeholder="Search apps or devices" aria-label="Search by app, package or device">
+        <select data-catalog-filter aria-label="Filter by app status">
+            <option value="all">All statuses</option><option>Needs review</option><option>Update waiting</option>
+            <option>Check failed</option><option>Google Play</option><option>APK ready</option>
+            <option>On request</option><option>No server release</option><option>Paused</option>
+        </select>
     </div>
-    <p class="empty-state" data-catalog-empty hidden>No apps match that search or status.</p>
-    <div class="app-catalog-grid" data-catalog-grid>
+    <div class="library-tools">
+        <span role="status" data-catalog-count>{{ tracked.len() }} apps</span>
+        {% if review_count > 0 %}<button type="button" data-show-review>{{ review_count }} to review</button>{% endif %}
+        <a href="/apps/tracked/new">Add custom app</a>
+    </div>
+    <p class="empty-state" data-catalog-empty hidden>No matches. Try another app name or status.</p>
+    <div class="library-list" data-catalog-grid>
         {% for app in tracked %}
-        <a class="app-catalog-card" href="/apps/tracked/{{ app.id }}" data-catalog-card data-search="{{ app.name }} {% if let Some(tag) = app.latest_release_tag %}{{ tag }}{% endif %}" data-state="{% if app.needs_review() %}review{% else if app.has_pending() %}waiting{% else if !app.enabled %}paused{% else if app.latest_release_tag.is_some() %}ready{% else %}preparing{% endif %}">
-            <span class="catalog-art">{% if let Some(icon) = app.play_icon_url %}<img src="{{ icon }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% else %}▦{% endif %}</span>
-            <strong>{{ app.name }}</strong>
-            {% if app.needs_review() %}<span class="state-pill state-review">Review needed</span>{% else if app.has_pending() %}<span class="state-pill state-pending">Update waiting</span>{% else if !app.enabled %}<span class="state-pill state-off">Paused</span>{% else if app.latest_release_tag.is_some() %}<span class="state-pill state-live">Ready</span>{% else %}<span class="state-pill">Preparing</span>{% endif %}
-            <span class="card-meta">{% if app.is_launcher %}Launcher for every phone{% else if !app.family_catalog %}Approved devices only{% else %}Family catalog{% endif %}{% if let Some(tag) = app.latest_release_tag %} · {{ tag }}{% endif %}</span>
+        <a href="/apps/tracked/{{ app.id }}" class="library-row" data-catalog-card
+           data-search="{{ app.package_name }}" data-state="{{ self.status(app) }}">
+            <span class="app-art" aria-hidden="true">{{ app.name.chars().next().unwrap_or('?') }}{% if let Some(icon) = app.play_icon_url %}<img src="{{ icon }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% endif %}</span>
+            <span class="library-title"><strong>{{ app.name }}</strong>
+                <small>{% if app.is_launcher %}Device launcher{% else if app.family_catalog && app.enabled %}{% if app.self_selection_enabled %}Kids’ store · Preapproved{% else %}Parent library{% endif %}{% else %}Private listing{% endif %}{% if let Some(tag) = app.latest_release_tag %} · {{ tag }}{% endif %}</small>
+            </span>
+            <span class="library-device">{% if let Some(names) = reported_on.get(app.package_name.as_str()) %}Reported installed · {{ names|join(", ") }}{% else if !app.is_launcher %}No installation reported{% else %}Managed on all devices{% endif %}</span>
+            <span class="library-state">{{ self.status(app) }}</span>
         </a>
         {% endfor %}
     </div>
     {% endif %}
 </main>
-<script src="/static/catalog-product.js?v=2" defer></script>
+<script src="/static/catalog-product.js?v=3" defer></script>
 </body>
 </html>

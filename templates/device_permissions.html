@@ -4,14 +4,13 @@
 <body>
 {% include "partials/app_header.html" %}
 <main class="container permissions-page">
-    <div class="page-header">
-        <h1>App permissions</h1>
-        <a href="/devices/{{ device.id }}" class="button-small button-secondary">Back to {{ device.name }}</a>
-    </div>
-    <p class="subtitle">Choose what apps can use on {{ device.name }}. “Let Android decide” removes the rule for that permission. It won’t take away access the app already has.</p>
+    <a href="/devices/{{ device.id }}/permissions">‹ Permission sets</a>
+    <h1>Advanced permissions</h1>
+    <p class="subtitle">{{ device.name }}</p>
+    <nav class="library-links"><a href="#hardware">Device</a><a href="#defaults">Defaults</a><a href="#exceptions">App exceptions</a></nav>
 
-    <section id="profiles" class="card">
-        <h2>Permission profiles</h2>
+    <details id="profiles" class="card">
+        <summary>Permission profiles · {{ profiles.len() }}</summary>
         <p>Save a set of defaults to use again, on this phone or another. Applying a profile replaces the default for new requests and the defaults for each permission. Camera and microphone safety switches and app-specific rules stay as they are.</p>
         {% for profile in profiles %}
         <details class="permission-details">
@@ -35,9 +34,9 @@
             <input type="text" id="permission-profile-name" name="name" placeholder="For example, School" required maxlength="60">
             <button type="submit">Save new profile</button>
         </form>
-    </section>
+    </details>
 
-    <form method="post" action="/devices/{{ device.id }}/permissions/settings" class="card">
+    <form method="post" action="/devices/{{ device.id }}/permissions/settings" class="card" id="hardware">
         <h2>Device-wide safety controls</h2>
         <label for="default_state">When an app asks for a permission with no rule of its own</label>
         <select id="default_state" name="default_state">
@@ -51,8 +50,9 @@
         <button type="submit">Save device defaults</button>
     </form>
 
-    <div class="card">
+    <div class="card" id="defaults">
         <h2>Defaults for each permission</h2>
+        <p class="subtitle">“Let Android decide” removes a rule without revoking existing access.</p>
         {% for category in named_categories %}
         <h3>{{ category.name }}</h3>
         {% for permission in category.permissions %}
@@ -75,8 +75,9 @@
         {% endfor %}
     </div>
 
-    <div class="card">
+    <div class="card" id="exceptions">
         <h2>App exceptions on this device</h2>
+        <input hidden type="search" data-rule-search placeholder="Search apps" aria-label="Filter permission exceptions">
         <div class="app-batch-toolbar" data-permission-toolbar="/devices/{{ device.id }}/permissions/apps/apply">
             <button type="button" disabled data-save>Apply permission changes</button>
             <button type="button" disabled data-discard>Discard</button>
@@ -84,8 +85,8 @@
         </div>
         <p class="subtitle">Each app shows which rule applies and what the phone last reported. The two can differ while the phone syncs or if Android refuses a change.</p>
         {% for app in apps %}
-        <section class="permission-app" id="package-{{ app.package }}">
-            <h3>{{ app.name }}{% if app.preinstalled %} · Preinstalled{% endif %}</h3>
+        <details class="permission-app" id="package-{{ app.package }}" data-rule="{{ app.name }} {{ app.package }}">
+            <summary>{{ app.name }}{% if app.preinstalled %} · Preinstalled{% endif %}</summary>
             <a href="/devices/{{ device.id }}/network#network-{{ app.package }}">Network access &amp; data usage</a>
             {% if app.needs_inventory %}<p class="subtitle">This phone hasn’t reported the app’s permissions yet. Sync with launcher 0.59.2 or newer.</p>
             {% else if app.manageable_categories.is_empty() %}<p class="subtitle">No supported runtime permissions reported for this app.</p>{% endif %}
@@ -135,7 +136,7 @@
                 {% endfor %}
             </details>
             {% endif %}
-        </section>
+        </details>
         {% endfor %}
     </div>
 

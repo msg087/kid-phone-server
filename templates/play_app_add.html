@@ -8,17 +8,17 @@
 {% include "partials/app_header.html" %}
 <main class="container storefront">
     <header class="store-hero"><h1>App store</h1>
-        <nav class="store-links" aria-label="Store library"><a href="/apps/saved">Saved apps</a><a href="/store/devices">Store devices</a></nav>
+        <nav class="store-links" aria-label="Store library"><a href="/apps/saved">Saved apps</a><a href="/apps/tracked/new">Custom app</a><a href="/store/devices">Store devices</a></nav>
     </header>
     <form method="get" action="/apps/play/new" class="store-search">
         <input type="search" name="q" value="{{ query }}" placeholder="Search apps or interests" aria-label="Search apps by interest or name" required>
         <button type="submit" class="button-small">Search</button>
     </form>
     {% if !signed_in %}
-    <div class="card">
-        <p>You can browse family picks now. Connect Google Play for live results and to add apps.</p>
+    <details class="store-suggestions"><summary>Want live search and server downloads?</summary>
+        <p class="subtitle">You can approve featured apps through Play without a server account.</p>
         <a href="/settings/google-play" class="button-small">Set up Google Play</a>
-    </div>
+    </details>
     {% endif %}
     <nav class="catalog-topics" aria-label="Browse collections">
         <a href="/apps/play/new" {% if collection.is_empty() && query.is_empty() %}aria-current="page"{% endif %}>Featured</a>
@@ -47,7 +47,8 @@
             {% else %}<span aria-hidden="true">{{ app.badge }}</span>{% endif %}
             </span>
             <span><strong>{{ app.title }}</strong><small>{{ app.description }}</small><small>{{ app.developer }}</small></span>
-            {% if signed_in %}<a href="/apps/play/new?q={{ app.package_name }}" class="catalog-detail-link">View details</a>{% endif %}
+            <div class="listing-links"><a href="/apps/saved?package={{ app.package_name }}">List or approve</a>
+            {% if signed_in %}<a href="/apps/play/new?q={{ app.package_name }}">Details</a>{% endif %}</div>
             {% if signed_in %}<input type="checkbox" name="app:{{ app.package_name }}" value="{{ app.title }}" aria-label="Select {{ app.title }}">{% endif %}
         </label>
         {% endfor %}
@@ -56,7 +57,7 @@
             <div id="selected-apps"></div>
             <label>Destination
                 <select name="device">
-                    <option value="">Family catalog only</option>
+                    <option value="">Parent library only</option>
                     {% for device in devices %}<option value="managed:{{ device.0 }}">Managed device: {{ device.1 }}</option>{% endfor %}
                     {% for device in store_devices %}<option value="store:{{ device.0 }}">Store library: {{ device.1 }}</option>{% endfor %}
                 </select>
@@ -83,6 +84,7 @@
             </div>
         </div>
         <p class="subtitle">Version {{ app.version_name }}{% if !size_label.is_empty() %} · about {{ size_label }}{% endif %}</p>
+        <a class="button-small" href="/apps/saved?package={{ app.package_name }}">List or approve</a>
         {% if let Some(existing) = existing %}
         {% if existing.1 %}
         <p>Already in your catalog.</p>
@@ -91,7 +93,7 @@
         <form method="post" action="/apps/play/new">
             <input type="hidden" name="package_name" value="{{ app.package_name }}">
             <input type="hidden" name="name" value="{{ app.title }}">
-            <button type="submit">Add to family catalog</button>
+            <button type="submit">Save to parent library</button>
         </form>
         {% endif %}
         <a href="/apps/tracked/{{ existing.0 }}" class="button-small">Open it</a>
@@ -107,6 +109,6 @@
     </div>
     {% endif %}
 </main>
-<script src="/static/catalog-selection.js" defer></script>
+<script src="/static/catalog-selection.js?v=2" defer></script>
 </body>
 </html>

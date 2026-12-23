@@ -261,7 +261,7 @@ pub async fn notification_cursor(
     State(state): State<AppState>,
     Extension(CurrentAdmin(admin)): Extension<CurrentAdmin>,
 ) -> Response {
-    let latest: Result<i64, _> = sqlx::query_scalar("SELECT coalesce(max(id),0) FROM parent_events")
+    let latest: Result<i64, _> = sqlx::query_scalar("SELECT coalesce(max(id),0) FROM parent_notification_events")
         .fetch_one(&state.db).await;
     match latest {
         Ok(id) => (
@@ -602,6 +602,7 @@ async fn claim_due_job(state: &AppState) -> Option<i64> {
         "SELECT id FROM parent_push_outbox
          WHERE state IN ('pending', 'retry') AND available_at <= datetime('now')
            AND expires_at > datetime('now')
+           AND EXISTS (SELECT 1 FROM parent_notification_events n WHERE n.id = event_row_id)
          ORDER BY id LIMIT 1",
     )
     .fetch_optional(&mut *tx)
@@ -1097,8 +1098,10 @@ async fn queue_subscriber_jobs(
     sqlx::query(
         "INSERT OR IGNORE INTO parent_push_outbox (event_row_id, subscription_id, expires_at)
          SELECT ?, id, datetime('now', '+7 days')
-         FROM parent_push_subscriptions WHERE revoked_at IS NULL",
+         FROM parent_push_subscriptions WHERE revoked_at IS NULL
+           AND EXISTS (SELECT 1 FROM parent_notification_events WHERE id = ?)",
     )
+    .bind(event_row_id)
     .bind(event_row_id)
     .execute(&mut **tx)
     .await?;
@@ -1322,6 +1325,34 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn history_is_retained_but_only_actionable_events_queue_push() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Tablet')")
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO admin_users(id,username,password_hash) VALUES(1,'parent','hash')")
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO parent_push_subscriptions(admin_id,endpoint,p256dh,auth)
+                     VALUES(1,'https://push.example.test/subscription','key','auth')")
+            .execute(&mut *tx).await.unwrap();
+        for kind in ["dns_block_observed", "app_launch_denied", "parent_pin_failed"] {
+            persist_device_event(&mut tx, 1, &DeviceEvent {
+                event_id: kind.into(), event_type: kind.into(), payload: json!({}),
+                observed_at: None, policy_revision: None,
+            }).await.unwrap();
+        }
+        super::record_request_event(&mut tx, 1, 2, "app_request_decided", "org.example", "action_required").await.unwrap();
+        super::record_request_event(&mut tx, 1, 2, "app_request_installed", "org.example", "resolved").await.unwrap();
+        let queued: Vec<String> = sqlx::query_scalar(
+            "SELECT e.event_type FROM parent_push_outbox o JOIN parent_events e ON e.id=o.event_row_id ORDER BY e.id",
+        ).fetch_all(&mut *tx).await.unwrap();
+        assert_eq!(queued, ["parent_pin_failed", "app_request_decided"]);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM parent_events")
+            .fetch_one(&mut *tx).await.unwrap(), 5);
     }
 
     #[test]

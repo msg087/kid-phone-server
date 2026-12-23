@@ -93,6 +93,10 @@ fn router(state: AppState) -> Router {
         .route("/apps/saved", get(handlers::google_play::saved_apps).post(handlers::google_play::save_bookmark))
         .route("/apps/saved/remove", post(handlers::google_play::remove_bookmark))
         .route("/apps/play/selection", post(handlers::google_play::add_selected))
+        .route("/apps/play/approve", post(handlers::app_requests::approve_listing))
+        .route("/apps/play/list", post(handlers::google_play::list_for_install))
+        .route("/apps/requests/{id}", post(handlers::app_requests::decide))
+        .route("/apps/tracked/{id}/unlist", post(handlers::google_play::unlist))
         .route("/api/parent/dashboard", get(handlers::devices::parent_dashboard))
         .route("/api/parent/notification-cursor", get(handlers::parent_events::notification_cursor))
         .route("/api/parent/inbox-socket", get(handlers::inbox_socket::connect))
@@ -280,16 +284,18 @@ async fn two_native_listeners_receive_committed_events_and_resume() {
     };
     let mut first=open(0).await;
     let mut second=open(0).await;
-    sqlx::query("INSERT INTO parent_events(id,device_id,event_id,event_type,source,payload_json) VALUES(1,1,'test','app_request_created','server','{}')")
+    sqlx::query("INSERT INTO parent_events(id,device_id,event_id,event_type,source,payload_json) VALUES
+        (1,1,'dns','dns_block_observed','device','{}'),
+        (2,1,'test','app_request_created','server','{}')")
         .execute(&fixture.db).await.unwrap();
     handlers::inbox_socket::committed();
     for ws in [&mut first,&mut second] {
         let message=tokio::time::timeout(std::time::Duration::from_secs(2),ws.next()).await.unwrap().unwrap().unwrap();
-        assert_eq!(message.into_text().unwrap(),r#"{"id":1}"#);
+        assert_eq!(message.into_text().unwrap(),r#"{"id":2}"#);
     }
     drop(first);
     let mut resumed=open(0).await;
-    assert_eq!(resumed.next().await.unwrap().unwrap().into_text().unwrap(),r#"{"id":1}"#);
+    assert_eq!(resumed.next().await.unwrap().unwrap().into_text().unwrap(),r#"{"id":2}"#);
     drop(resumed);
     drop(second);
     server.abort();
@@ -360,7 +366,7 @@ async fn sharing_saves_a_family_bookmark_without_catalog_or_device_authority() {
     let preview = get("/apps/saved?package=org.khanacademy.android").await;
     assert_eq!(preview.status(), StatusCode::OK);
     let html = to_bytes(preview.into_body(), 100_000).await.unwrap();
-    assert!(std::str::from_utf8(&html).unwrap().contains("Save this Play listing?"));
+    assert!(std::str::from_utf8(&html).unwrap().contains("Add to kids’ store"));
     let count = |sql: &'static str| sqlx::query_scalar::<_,i64>(sql).fetch_one(&fixture.db);
     assert_eq!(count("SELECT count(*) FROM saved_play_apps").await.unwrap(), 0);
     for _ in 0..2 {
@@ -370,6 +376,19 @@ async fn sharing_saves_a_family_bookmark_without_catalog_or_device_authority() {
     assert_eq!(count("SELECT count(*) FROM saved_play_apps").await.unwrap(), 1);
     assert_eq!(count("SELECT count(*) FROM tracked_apps WHERE package_name='org.khanacademy.android'").await.unwrap(), 0);
     assert_eq!(count("SELECT count(*) FROM device_tracked_apps").await.unwrap(), 0);
+    for _ in 0..2 {
+        let listed = post("/apps/play/list","package_name=org.example.art&name=Art").await;
+        assert_eq!(listed.status(), StatusCode::SEE_OTHER);
+    }
+    assert_eq!(count("SELECT count(*) FROM tracked_apps WHERE package_name='org.example.art'
+        AND family_catalog AND self_selection_enabled AND NOT defer_acquisition").await.unwrap(), 1);
+    assert_eq!(count("SELECT count(*) FROM device_tracked_apps").await.unwrap(), 0);
+    assert_eq!(count("SELECT count(*) FROM app_requests").await.unwrap(), 0);
+    assert_eq!(count("SELECT count(*) FROM child_catalog_releases WHERE package_name='org.example.art'").await.unwrap(), 0);
+    let art = count("SELECT id FROM tracked_apps WHERE package_name='org.example.art'").await.unwrap();
+    assert_eq!(post(&format!("/apps/tracked/{art}/unlist"), "").await.status(), StatusCode::SEE_OTHER);
+    assert_eq!(count("SELECT family_catalog FROM tracked_apps WHERE package_name='org.example.art'").await.unwrap(), 0);
+    assert_eq!(post("/apps/play/list","package_name=com.android.vending&name=Store").await.status(), StatusCode::BAD_REQUEST);
     assert_eq!(post("/apps/saved","package_name=com.android.settings&name=Settings").await.status(), StatusCode::BAD_REQUEST);
     let list = get("/apps/saved").await;
     let body = to_bytes(list.into_body(), 100_000).await.unwrap();
@@ -384,6 +403,37 @@ async fn sharing_saves_a_family_bookmark_without_catalog_or_device_authority() {
     assert_eq!(post("/apps/saved/remove","package_name=org.khanacademy.android").await.status(), StatusCode::SEE_OTHER);
     assert_eq!(count("SELECT count(*) FROM saved_play_apps").await.unwrap(), 0);
     assert_eq!(count("SELECT count(*) FROM device_tracked_apps WHERE device_id=1").await.unwrap(), 1);
+    let approval = "package_name=org.example.paint&device_id=1&name=Paint";
+    assert_eq!(post("/apps/play/approve", approval).await.status(), StatusCode::CONFLICT);
+    sqlx::query("UPDATE devices SET enrolled_at=datetime('now') WHERE id=1")
+        .execute(&fixture.db).await.unwrap();
+    sqlx::query("UPDATE device_policy SET google_play_compatibility=1 WHERE device_id=1")
+        .execute(&fixture.db).await.unwrap();
+    assert_eq!(post("/apps/play/approve", "package_name=com.android.vending&device_id=1&name=Store").await.status(), StatusCode::BAD_REQUEST);
+    for _ in 0..2 {
+        let response = post("/apps/play/approve", approval).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "https://play.google.com/store/apps/details?id=org.example.paint");
+    }
+    assert_eq!(count("SELECT count(*) FROM app_requests WHERE device_id=1 AND package_name='org.example.paint'
+        AND status='approved' AND installation_state='awaiting_google_play'").await.unwrap(), 1);
+    assert_eq!(count("SELECT count(*) FROM tracked_apps t JOIN device_installation_sources o ON t.id=o.tracked_app_id
+        WHERE t.package_name='org.example.paint' AND o.device_id=1 AND o.installation_source='google_play'
+        AND NOT t.family_catalog AND NOT t.self_selection_enabled AND t.latest_release_id IS NULL").await.unwrap(), 1);
+
+    // Relist, then exercise the launcher's real catalog and request handlers.
+    use axum::{Extension, Json, extract::{Query, State}};
+    let device = || async {
+        Extension(security::AuthedDevice(sqlx::query_as("SELECT * FROM devices WHERE id=1")
+            .fetch_one(&fixture.db).await.unwrap()))
+    };
+    assert_eq!(post("/apps/play/list","package_name=org.example.art&name=Art").await.status(), StatusCode::SEE_OTHER);
+    let response = handlers::discover::search(State(fixture.state.clone()), device().await,
+        Query(serde_json::from_value(serde_json::json!({"q":"org.example.art"})).unwrap())).await;
+    assert_eq!(to_bytes(response.into_body(),8192).await.unwrap(),"[]");
+    let request = serde_json::from_value(serde_json::json!({"package_name":"org.example.art"})).unwrap();
+    assert_eq!(handlers::discover::select(State(fixture.state.clone()), device().await, Json(request)).await.status(),StatusCode::FORBIDDEN);
+    assert_eq!(count("SELECT count(*) FROM app_requests WHERE package_name='org.example.art'").await.unwrap(),0);
     fixture.close().await;
 }
 

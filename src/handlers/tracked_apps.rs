@@ -584,7 +584,7 @@ async fn sync_one_app(state: &AppState, app: &TrackedApp) -> Result<(), String> 
 
 /// The check itself, for a caller already holding the app's [CheckGuard].
 async fn run_check(state: &AppState, app: &TrackedApp) -> Result<(), String> {
-    if !app.is_launcher && (app.installation_source=="google_play" || !app.family_catalog) {
+    if !app.is_launcher && (app.installation_source=="google_play" || !app.family_catalog || app.defer_acquisition) {
         let mdm_override:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_tracked_apps d JOIN tracked_apps t ON t.id=d.tracked_app_id LEFT JOIN device_installation_sources o ON o.device_id=d.device_id AND o.tracked_app_id=d.tracked_app_id WHERE d.tracked_app_id=? AND COALESCE(o.installation_source,t.installation_source)='mdm_server')")
             .bind(app.id).fetch_one(&state.db).await.map_err(|e|e.to_string())?;
         if !mdm_override { return Ok(()); }
@@ -1189,18 +1189,52 @@ struct AppsListTemplate {
     pending_requests: Option<i64>,
     review_count: usize,
     tracked: Vec<TrackedApp>,
+    reported_on: HashMap<String, Vec<String>>,
+    play_only: std::collections::HashSet<i64>,
+}
+
+impl AppsListTemplate {
+    fn status(&self, app: &TrackedApp) -> &'static str {
+        if app.enabled && !app.has_pending() && self.play_only.contains(&app.id) {
+            "Google Play"
+        } else {
+            app.library_status()
+        }
+    }
 }
 
 /// The Apps tab - one card per tracked app, whatever its source (including
 /// the launcher itself, which is just another GitHub-sourced row here).
 pub async fn list_apps(State(state): State<AppState>) -> impl IntoResponse {
-    let tracked = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps ORDER BY name")
+    let tracked = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps ORDER BY name COLLATE NOCASE")
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
 
+    // Read each device's last inventory once. Assignment or an available release
+    // alone is never evidence that the app is installed.
+    let inventories = sqlx::query_as::<_, (String, String)>(
+        "SELECT d.name,s.installed_apps_json FROM devices d JOIN device_status s ON s.id=(
+           SELECT id FROM device_status WHERE device_id=d.id AND installed_apps_json IS NOT NULL
+           ORDER BY reported_at DESC,id DESC LIMIT 1) ORDER BY d.name COLLATE NOCASE",
+    ).fetch_all(&state.db).await.unwrap_or_default();
+    let mut reported_on = HashMap::<String, Vec<String>>::new();
+    for (device, json) in inventories {
+        if let Ok(apps) = serde_json::from_str::<Vec<crate::models::InstalledApp>>(&json) {
+            for app in apps.into_iter().filter(|app| app.installed) {
+                reported_on.entry(app.package_name).or_default().push(device.clone());
+            }
+        }
+    }
+    let play_only = sqlx::query_scalar::<_, i64>(
+        "SELECT d.tracked_app_id FROM device_tracked_apps d JOIN tracked_apps t ON d.tracked_app_id=t.id
+         LEFT JOIN device_installation_sources o ON o.device_id=d.device_id AND o.tracked_app_id=t.id
+         GROUP BY d.tracked_app_id HAVING min(COALESCE(o.installation_source,t.installation_source)='google_play')=1",
+    ).fetch_all(&state.db).await.unwrap_or_default().into_iter().collect();
     Html(
         AppsListTemplate {
+            play_only,
+            reported_on,
             title: "Apps".to_string(),
             pending_requests: sqlx::query_scalar(
                 "SELECT count(*) FROM app_requests WHERE status = 'pending'",
@@ -1315,6 +1349,7 @@ pub async fn create_tracked_app(
 struct TrackedAppDetailTemplate {
     title: String,
     app: TrackedApp,
+    assignments: Vec<(i64, String, String)>,
     error: Option<String>,
     /// A running update check - the page shows it and refreshes itself until it ends.
     progress: Option<CheckProgress>,
@@ -1343,8 +1378,15 @@ async fn render_detail(
         return (axum::http::StatusCode::NOT_FOUND, "App not found").into_response();
     };
 
+    let assignments = sqlx::query_as(
+        "SELECT d.id,d.name,COALESCE(o.installation_source,t.installation_source)
+         FROM device_tracked_apps a JOIN devices d ON d.id=a.device_id JOIN tracked_apps t ON t.id=a.tracked_app_id
+         LEFT JOIN device_installation_sources o ON o.device_id=d.id AND o.tracked_app_id=t.id
+         WHERE t.id=? ORDER BY d.name COLLATE NOCASE",
+    ).bind(id).fetch_all(&state.db).await.unwrap_or_default();
     Html(
         TrackedAppDetailTemplate {
+            assignments,
             title: app.name.clone(),
             progress: check_progress(app.id),
             app,

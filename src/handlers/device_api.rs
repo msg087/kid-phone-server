@@ -654,8 +654,8 @@ pub async fn status(
     // asking the device to do. See migrations/0014_device_pending_uninstalls.sql's doc comment for
     // why this table exists instead of reusing the device_commands queue.
     if let Some(installed) = &report.installed_apps {
-        if let Err(error)=super::app_requests::reconcile_play_inventory(&state,device.id,installed).await {
-            tracing::error!("Play inventory reconciliation: {error}");
+        if let Err(error)=super::app_requests::reconcile_install_inventory(&state,device.id,installed).await {
+            tracing::error!("Installation inventory reconciliation: {error}");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         let removable: Vec<_> = installed

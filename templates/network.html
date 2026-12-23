@@ -1,32 +1,39 @@
 <!doctype html><html lang="en"><head>{% include "partials/head.html" %}</head><body>
 {% include "partials/app_header.html" %}
-<main class="container"><a href="/devices/{{ id }}">Back to device</a><h1>{{ title }}</h1>
-<section class="card"><h2>Network activity</h2>
+<main class="container network-settings"><a href="/devices/{{ id }}#device-section-applications">‹ Device apps</a><h1>{{ title }}</h1>
+<nav class="library-links"><a href="#network-rules">App access</a><a href="#network-usage">Data usage</a></nav>
+<section class="card" id="network-usage"><h2>Network activity</h2>
 {% if let Some(report) = usage %}
 <p>Device since boot: <strong>{{ self::mb(report.boot_up) }} up · {{ self::mb(report.boot_down) }} down</strong></p>
-<p>Last report {{ received }} UTC · {{ report.state }}. App totals cover the last 24 hours of Android Wi-Fi and mobile accounting. Shared UIDs are counted once.</p>
+<p class="subtitle">Last report <time data-request-time>{{ received }} UTC</time> · {{ report.state }}</p>
 <p>Network policy: {{ report.enforcement }}</p>
-<table><thead><tr><th>App / UID</th><th>Upload</th><th>Download</th></tr></thead><tbody>
+<details><summary>Usage by app · last 24 hours</summary><p class="subtitle">Wi-Fi and mobile data combined. Shared UIDs are counted once.</p><table><thead><tr><th>App / UID</th><th>Upload</th><th>Download</th></tr></thead><tbody>
 {% for row in report.apps %}<tr><td style="overflow-wrap:anywhere">{{ row.name }}</td><td>{{ self::mb(row.up) }}</td><td>{{ self::mb(row.down) }}</td></tr>{% endfor %}
-</tbody></table>
+</tbody></table></details>
 {% else %}<p>Waiting for a network report from an updated launcher.</p>{% endif %}</section>
-<section class="card"><h2>Per-app network access</h2>
-<p>Network restrictions automatically activate VPN lockdown. Apps without a restriction retain normal connectivity. Set rules to Allow or Inherit from an unrestricted default to restore access.</p>
+<section class="card" id="network-rules"><h2>App access</h2>
+<details><summary>Device default · {% if default_minutes == -1 %}Allow{% else if default_minutes == 0 %}Block{% else %}{{ default_minutes }} min per launch{% endif %}</summary>
 <form method="post"><input type="hidden" name="package" value="*"><input type="hidden" name="scope" value="device-default">
-<p>Device default: {{ default_minutes }} (−1 allow, 0 block, positive minutes per launch). Applies to new apps too; app rules override it.</p>
-<select name="mode"><option value="allow">Allow</option><option value="block">Block ordinary networks</option><option value="timed">Launch window</option></select>
-<input type="number" name="minutes" min="1" max="1440" value="10" aria-label="Default window minutes"><button>Save device default</button></form>
-<p>Choose unrestricted, blocked, or a launch window. Opening the app again during the window does not extend it.</p>
-<p>Blocked apps are excluded from both the tunnel and lockdown exceptions; exclusion alone is not a block. Shared or protected system UIDs cannot be restricted independently. The compliance report distinguishes configuration readback from traffic qualification.</p>
-<details><summary>Change all currently installed, manageable apps</summary>
+<p class="subtitle">Applies to new and existing apps unless an app rule takes priority.</p>
+<select name="mode" aria-label="Default access"><option value="allow">Allow</option><option value="block" {% if default_minutes == 0 %}selected{% endif %}>Block ordinary networks</option><option value="timed" {% if default_minutes > 0 %}selected{% endif %}>Launch window</option></select>
+<label>Launch window (minutes)<input type="number" name="minutes" min="1" max="1440" value="{% if default_minutes > 0 %}{{ default_minutes }}{% else %}10{% endif %}" aria-label="Default window minutes"></label><button>Save device default</button></form>
+</details>
+<details><summary>How access rules work</summary>
+<p>A device override takes priority over the global app rule, then the device default. Choose Inherit to remove an override.</p>
+<p>Network restrictions activate VPN lockdown. Shared or protected system UIDs cannot be restricted independently. Opening an app again during its launch window does not extend it.</p>
+<p>Rules below show your settings. See Network activity for the device report.</p></details>
+<details><summary>Change all installed apps</summary>
+<p class="subtitle">Applies to currently installed, manageable apps only.</p>
 <form method="post" action="/devices/{{ id }}/network"><input type="hidden" name="package" value="*">
 <select name="mode" aria-label="Bulk network mode"><option value="allow">Unrestricted</option><option value="block">Blocked</option><option value="timed">Launch window</option></select>
 <label>Window (minutes) <input type="number" name="minutes" min="1" max="1440" value="10" required></label><button>Apply to all listed installed apps</button></form></details>
-{% for app in settings %}<form id="network-{{ app.0 }}" method="post" class="device-card" action="/devices/{{ id }}/network">
-<input type="hidden" name="package" value="{{ app.0 }}"><strong>{{ app.1 }}</strong><small>{{ app.0 }}</small>
-<p>Requested effective policy: {{ app.3 }}. Actual routing status is in the last device report above.</p>
-<label>Scope <select name="scope"><option value="">This device/app override</option><option value="global">Global app rule (all devices)</option></select></label>
-<a href="/devices/{{ id }}/permissions#package-{{ app.0 }}">Manage app permissions</a>
+<input hidden type="search" data-rule-search placeholder="Search apps" aria-label="Filter network rules">
+{% for app in settings %}<details id="network-{{ app.0 }}" data-rule="{{ app.1 }} {{ app.0 }}">
+<summary>{{ app.1 }} <small>{{ app.3 }}</small></summary>
+<form method="post" action="/devices/{{ id }}/network">
+<input type="hidden" name="package" value="{{ app.0 }}"><small>{{ app.0 }}</small>
+<label>Apply to <select name="scope"><option value="">This device only</option><option value="global">All devices · global app rule</option></select></label>
 <select name="mode" aria-label="Network access for {{ app.1 }}"><option value="inherit"{% if app.2 == -2 %} selected{% endif %}>Inherit</option><option value="allow"{% if app.2 == -1 %} selected{% endif %}>Allow</option><option value="block"{% if app.2 == 0 %} selected{% endif %}>Block ordinary networks</option><option value="timed"{% if app.2 > 0 %} selected{% endif %}>Launch window</option></select>
-<label>Window (minutes) <input type="number" min="1" max="1440" name="minutes" value="{% if app.2 > 0 %}{{ app.2 }}{% else %}10{% endif %}" required></label><button>Apply</button></form>{% endfor %}
+<label>Window (minutes) <input type="number" min="1" max="1440" name="minutes" value="{% if app.2 > 0 %}{{ app.2 }}{% else %}10{% endif %}" required></label><button>Save access</button></form>
+<a href="/devices/{{ id }}/permissions#package-{{ app.0 }}">Manage app permissions</a></details>{% endfor %}
 </section></main></body></html>
