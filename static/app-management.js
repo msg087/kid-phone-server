@@ -8,11 +8,11 @@
     const message = document.querySelector("[data-app-message]");
     let saving = false;
 
-    function stage(row, checked, explicitBlock = false) {
-        if (explicitBlock || checked !== row.elements.selected.defaultChecked) changes.set(row, checked);
+    function stage(row, checked, explicitBlock = false, uninstallOnly = false) {
+        if (explicitBlock || uninstallOnly || checked !== row.elements.selected.defaultChecked) changes.set(row, {checked, uninstallOnly});
         else changes.delete(row);
         const preview = row.querySelector("[data-app-preview]");
-        preview.textContent = !changes.has(row) ? "" : checked ? "Will allow" :
+        preview.textContent = !changes.has(row) ? "" : uninstallOnly ? "Will uninstall without blocking" : checked ? "Will allow" :
             row.dataset.preinstalled === "true" ? "Will block (preinstalled)" :
             row.dataset.onPhone === "true" ? "Will uninstall and block" : "Will block";
         updateControls();
@@ -21,9 +21,10 @@
     function updateControls() {
         apply.disabled = discard.disabled = saving || !changes.size;
         apply.textContent = changes.size ? `Apply ${changes.size} change${changes.size === 1 ? "" : "s"}` : "Apply changes";
-        const removals = Array.from(changes).filter(([row, checked]) =>
+        const removals = Array.from(changes).filter(([row, {checked}]) =>
             !checked && row.dataset.onPhone === "true" && row.dataset.preinstalled !== "true"
-        ).map(([row]) => row.querySelector("[data-app-name]").textContent);
+        ).map(([row, {uninstallOnly}]) => row.querySelector("[data-app-name]").textContent +
+            (uninstallOnly ? " (keep access)" : " (block)"));
         message.textContent = removals.length ? `Will uninstall: ${removals.join(", ")}` :
             changes.size ? "Not applied yet" : "";
     }
@@ -32,7 +33,11 @@
         if (e.target.name === "selected") stage(e.target.form, e.target.checked);
     });
     list.addEventListener("click", e => {
-        if (e.target.matches("[data-app-remove]")) {
+        if (e.target.matches("[data-app-uninstall]")) {
+            const row = e.target.form;
+            row.elements.selected.checked = row.elements.selected.defaultChecked;
+            stage(row, false, false, true);
+        } else if (e.target.matches("[data-app-remove]")) {
             e.target.form.elements.selected.checked = false;
             stage(e.target.form, false, true);
         }
@@ -57,17 +62,29 @@
         updateControls();
         message.textContent = "Applying…";
         try {
-            const body = Array.from(changes, ([row, checked]) => ({
+            const body = Array.from(changes, ([row, {checked, uninstallOnly}]) => ({
                 package_name: row.elements.package_name.value,
                 tracked_app_id: row.elements.tracked_app_id ? Number(row.elements.tracked_app_id.value) : null,
-                checked
+                checked, uninstall_only: uninstallOnly
             }));
             const response = await fetch(list.dataset.appApplyUrl, {
                 method: "POST", headers: {"Content-Type": "application/json"},
                 body: JSON.stringify(body), redirect: "error"
             });
             if (response.status !== 204) throw new Error("Not saved");
-            for (const [row, checked] of changes) {
+            for (const [row, {checked, uninstallOnly}] of changes) {
+                const uninstall = row.querySelector("[data-app-uninstall]");
+                if (uninstall) uninstall.hidden = !checked;
+                row.dataset.removing = String(!checked && row.dataset.onPhone === "true" && row.dataset.preinstalled !== "true");
+                if (uninstallOnly) {
+                    row.elements.selected.disabled = true;
+                    row.querySelector("[data-app-preview]").textContent = "";
+                    const status = row.querySelector(".app-status");
+                    status.dataset.awaiting = status.dataset.installing = status.dataset.failed = "false";
+                    status.textContent = "Uninstall requested · waiting for device report";
+                    continue;
+                }
+                row.elements.selected.disabled = false;
                 row.elements.selected.defaultChecked = checked;
                 row.elements.selected.checked = checked;
                 row.dataset.blocked = String(!checked);

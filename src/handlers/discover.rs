@@ -1,4 +1,4 @@
-//! Kids can install published family releases. Discovery never grants access
+//! Kids choose preapproved Play listings or published family releases. Discovery never grants access
 //! to a private track or creates a parent approval request.
 
 use axum::extract::{Query, State};
@@ -46,7 +46,7 @@ struct CatalogApp {
     icon_url: Option<String>,
     added_at: String,
     developer: Option<String>,
-    id: i64,
+    selected: bool,
     package_name: String,
     title: String,
 }
@@ -108,7 +108,12 @@ pub async fn search(
 async fn catalog_search(state: &AppState, device_id: i64, q: &str, recent: bool) -> Response {
     let like = format!("%{}%", escape_like(q));
     let apps = sqlx::query_as::<_, CatalogApp>(
-        "SELECT t.id, t.package_name, t.name AS title,
+        "SELECT t.package_name, t.name AS title,
+          CASE WHEN c.delivery='google_play' THEN EXISTS(
+              SELECT 1 FROM app_requests a WHERE a.device_id=c.device_id AND a.package_name=t.package_name
+                AND a.status='approved' AND a.installation_source='google_play')
+            ELSE EXISTS(SELECT 1 FROM device_tracked_apps d WHERE d.device_id=c.device_id AND d.tracked_app_id=t.id)
+          END AS selected,
           t.play_icon_url AS icon_url, t.play_developer AS developer, coalesce(t.family_added_at,t.created_at) AS added_at
          FROM tracked_apps t JOIN device_catalog_installs c ON c.id=t.id WHERE c.device_id=?
            AND (t.name LIKE ? ESCAPE '\\' OR t.package_name LIKE ? ESCAPE '\\')
@@ -125,15 +130,6 @@ async fn catalog_search(state: &AppState, device_id: i64, q: &str, recent: bool)
     let Ok(apps) = apps else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let selected: Result<Vec<i64>, _> =
-        sqlx::query_scalar("SELECT tracked_app_id FROM device_tracked_apps WHERE device_id = ?")
-            .bind(device_id)
-            .fetch_all(&state.db)
-            .await;
-    let Ok(selected) = selected else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-
     Json(
         apps.into_iter()
             .map(|app| DiscoverApp {
@@ -142,7 +138,7 @@ async fn catalog_search(state: &AppState, device_id: i64, q: &str, recent: bool)
                 developer: app.developer.unwrap_or_default(),
                 icon_url: app.icon_url,
                 added_at: Some(app.added_at),
-                action: if selected.contains(&app.id) {
+                action: if app.selected {
                     "installing"
                 } else {
                     "install"
@@ -184,18 +180,55 @@ async fn install(
     package: &str,
 ) -> Result<StatusCode, sqlx::Error> {
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let id = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM device_catalog_installs WHERE device_id=? AND package_name=?",
+    let choice = sqlx::query_as::<_, (i64, String)>(
+        "SELECT id,delivery FROM device_catalog_installs WHERE device_id=? AND package_name=?",
     )
     .bind(device_id)
     .bind(package)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(id) = id else {
+    let Some((id, delivery)) = choice else {
         return Ok(StatusCode::FORBIDDEN);
     };
+    if delivery == "google_play" {
+        if !super::google_play::valid_bookmark(package) {
+            return Ok(StatusCode::FORBIDDEN);
+        }
+        // Repeated taps must not reset confirmed inventory or send duplicate notifications.
+        let request = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO app_requests(device_id,package_name,title,developer,play_icon_url,status,installation_source,installation_state)
+             SELECT ?,package_name,name,COALESCE(play_developer,''),play_icon_url,'approved','google_play','awaiting_google_play'
+             FROM tracked_apps WHERE id=?
+             ON CONFLICT(device_id,package_name) DO UPDATE SET status='approved',installation_source='google_play',
+               installation_state='awaiting_google_play',title=excluded.title,developer=excluded.developer,
+               play_icon_url=excluded.play_icon_url,created_at=datetime('now')
+             WHERE app_requests.status='pending' OR (app_requests.status='approved' AND app_requests.installation_source!='google_play')
+             RETURNING id",
+        )
+        .bind(device_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(request) = request {
+            sqlx::query("UPDATE parent_events SET actionable_state='resolved' WHERE device_id=? AND event_id=?")
+                .bind(device_id).bind(format!("request-{request}-app_request_created"))
+                .execute(&mut *tx).await?;
+            super::parent_events::record_request_event(
+                &mut tx,
+                device_id,
+                request,
+                "app_request_decided",
+                package,
+                "action_required",
+            )
+            .await?;
+        }
+    }
     crate::handlers::devices::assign_tracked_app(&mut tx, device_id, id, package).await?;
     tx.commit().await?;
+    if delivery == "google_play" {
+        super::inbox_socket::committed();
+    }
     let _ = state.command_notify.send(device_id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -281,7 +314,9 @@ mod tests {
         };
 
         let initial = super::catalog_search(&state, 1, "safe", false).await;
-        let bytes = axum::body::to_bytes(initial.into_body(), 4096).await.unwrap();
+        let bytes = axum::body::to_bytes(initial.into_body(), 4096)
+            .await
+            .unwrap();
         let initial: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(initial[0]["action"], "install");
         let installed = select(

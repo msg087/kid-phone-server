@@ -138,7 +138,7 @@ async fn load_parent_dashboard(db: &sqlx::SqlitePool) -> Result<ParentDashboard,
     )
     .fetch_all(&mut *tx)
     .await?;
-    let pending_requests = sqlx::query_scalar("SELECT COUNT(*) FROM app_requests WHERE status='pending'")
+    let pending_requests = sqlx::query_scalar("SELECT COUNT(*) FROM actionable_app_requests")
         .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -180,8 +180,8 @@ pub async fn list_devices(State(state): State<AppState>) -> impl IntoResponse {
                 p.vpn_filter_enabled,
                 (SELECT SUM(g.used_minutes) FROM app_groups g
                  WHERE g.device_id=d.id AND g.usage_day=?) AS used_minutes,
-                (SELECT COUNT(*) FROM app_requests r
-                 WHERE r.device_id=d.id AND r.status='pending') AS pending_requests
+                (SELECT COUNT(*) FROM actionable_app_requests r
+                 WHERE r.device_id=d.id) AS pending_requests
          FROM devices d
          LEFT JOIN device_policy p ON p.device_id=d.id
          LEFT JOIN device_status s ON s.id=(
@@ -426,6 +426,7 @@ impl ControlFailureReport {
 #[derive(Template)]
 #[template(path = "device_detail.html")]
 struct DeviceDetailTemplate {
+    pending_uninstalls: HashSet<String>,
     volume_limits: [(String, String, i64); 3],
     title: String,
     device: Device,
@@ -775,7 +776,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
                 None => "Installed".to_string(),
             },
             is_update: app.installed,
-            catalog_blocked: removal_requested,
+            catalog_blocked: catalog_blocks.contains(&app.package_name),
             is_installing: updating.is_some(),
             install_failed: false,
             failure_text: String::new(),
@@ -798,6 +799,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             continue;
         }
         if !t.family_catalog
+            && !allowed.contains(&t.package_name)
             && !selected_app_ids.contains(&t.id)
             && !catalog_blocks.contains(&t.package_name)
             && !pending_uninstalls.contains(&t.package_name)
@@ -837,7 +839,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             icon_url: t.play_icon_url.clone(),
             preinstalled: false,
             status_label,
-            catalog_blocked: blocked,
+            catalog_blocked: catalog_blocks.contains(&t.package_name),
             is_installing,
             install_failed,
             failure_text,
@@ -853,7 +855,10 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     }
 
     // Keep an uninstall reversible even if the last inventory no longer lists the package.
-    for package in catalog_blocks.union(&pending_uninstalls) {
+    for package in catalog_blocks.union(&pending_uninstalls).chain(allowed.iter()) {
+        if package == super::device_api::PRODUCTION_LAUNCHER_PACKAGE {
+            continue;
+        }
         if apps.iter().any(|app| &app.package_name == package) {
             continue;
         }
@@ -861,7 +866,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             icon_url: None,
             preinstalled: false,
             status_label: "Not reported installed · no catalog installer".into(),
-            catalog_blocked: true,
+            catalog_blocked: catalog_blocks.contains(package),
             is_installing: false,
             install_failed: false,
             failure_text: String::new(),
@@ -996,6 +1001,15 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     let installation_sources:HashMap<i64,String>=source_rows.iter().map(|(id,source,_)|(*id,source.clone())).collect();
     let installation_overrides:HashMap<i64,String>=source_rows.into_iter().filter_map(|(id,_,source)|source.map(|s|(id,s))).collect();
     for row in &mut apps {
+        if pending_uninstalls.contains(&row.package_name) {
+            row.status_label = "Uninstall requested · waiting for device report".into();
+            continue;
+        }
+        if !row.is_update && !row.checked && allowed.contains(&row.package_name) && !row.catalog_blocked {
+            row.status_label = "Not installed · still allowed".into();
+            row.show_no_release_hint = false;
+            continue;
+        }
         if row.tracked_app_id.and_then(|id|installation_sources.get(&id)).is_some_and(|s|s=="google_play") {
             row.show_no_release_hint=false;row.is_installing=false;row.awaiting_install=false;
             row.install_failed=false;row.failure_text.clear();
@@ -1039,6 +1053,7 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     }).collect();
     Html(
         DeviceDetailTemplate {
+            pending_uninstalls,
             installation_sources,
             installation_overrides,
             app_evidence,
@@ -1145,6 +1160,7 @@ pub async fn toggle_app(
         State(state),
         Path(id),
         axum::Json(vec![AppChange {
+            uninstall_only: false,
             checked,
             tracked_app_id,
             package_name,
@@ -1159,6 +1175,8 @@ pub async fn toggle_app(
 
 #[derive(Deserialize)]
 pub struct AppChange {
+    #[serde(default)]
+    uninstall_only: bool,
     checked: bool,
     tracked_app_id: Option<i64>,
     package_name: String,
@@ -1209,6 +1227,8 @@ pub async fn apply_apps(
                     return Ok((StatusCode::CONFLICT,"The catalog entry changed; review your selections."));
                 }
             } else if phone_app.is_none()
+                && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM device_policy p,json_each(p.allowlist_json) j WHERE p.device_id=? AND j.value=?)")
+                    .bind(id).bind(pkg).fetch_one(&mut *tx).await?
                 && !(change.checked
                     && sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS(SELECT 1 FROM device_catalog_blocks WHERE device_id = ? AND package_name = ?) \
@@ -1223,10 +1243,33 @@ pub async fn apply_apps(
             {
                 return Ok((StatusCode::CONFLICT,"The app is no longer reported by the phone."));
             }
-            if canonical_launcher_id.is_some()
-                && pkg == crate::handlers::device_api::PRODUCTION_LAUNCHER_PACKAGE
-            {
+            if pkg == crate::handlers::device_api::PRODUCTION_LAUNCHER_PACKAGE {
                 return Ok((StatusCode::BAD_REQUEST,"The device launcher must remain installed."));
+            }
+            if change.uninstall_only {
+                if change.checked || pkg.is_empty() || !phone_app.is_some_and(|a| a.installed && !a.preinstalled)
+                    || matches!(pkg, "com.android.settings" | "com.android.vending" | "com.google.android.gms" | "com.google.android.gsf")
+                    || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM device_catalog_blocks WHERE device_id=? AND package_name=?)")
+                        .bind(id).bind(pkg).fetch_one(&mut *tx).await?
+                {
+                    return Ok((StatusCode::CONFLICT,"Refresh the device page. Only installed, unblocked user apps can be removed once."));
+                }
+                // Stop delivery without changing access, source overrides or catalog eligibility.
+                sqlx::query("DELETE FROM device_tracked_apps WHERE device_id=? AND tracked_app_id IN
+                             (SELECT id FROM tracked_apps WHERE package_name=?)")
+                    .bind(id).bind(pkg).execute(&mut *tx).await?;
+                // Retire the completed install cycle. A later Play tap needs a fresh
+                // request ID for notification deduplication; event history is retained.
+                let old = sqlx::query_scalar::<_,i64>("DELETE FROM app_requests WHERE device_id=? AND package_name=? AND status='approved' RETURNING id")
+                    .bind(id).bind(pkg).fetch_optional(&mut *tx).await?;
+                if let Some(request) = old {
+                    sqlx::query("UPDATE parent_events SET actionable_state='resolved' WHERE device_id=? AND event_id IN (?,?)")
+                        .bind(id).bind(format!("request-{request}-app_request_created"))
+                        .bind(format!("request-{request}-app_request_decided")).execute(&mut *tx).await?;
+                }
+                sqlx::query("INSERT OR IGNORE INTO device_pending_uninstalls(device_id,package_name) VALUES (?,?)")
+                    .bind(id).bind(pkg).execute(&mut *tx).await?;
+                continue;
             }
             save_app_selection(&mut tx,id,change.checked,change.tracked_app_id,pkg,
                 phone_app.is_some_and(|a| a.installed && !a.preinstalled)).await?;

@@ -84,10 +84,28 @@ document.addEventListener("submit", (event) => {
             list.querySelectorAll("[data-app-row]").forEach(row => {
                 const updated = fresh.get(key(row));
                 const label = row.querySelector(".app-status");
+                if (row.querySelector("[data-app-preview]").textContent || list.inert) return;
+                if (row.dataset.removing === "true" && !updated) {
+                    row.dataset.removing = row.dataset.onPhone = "false";
+                    row.querySelector(".app-options")?.remove();
+                    label.textContent = "No longer reported installed";
+                    return;
+                }
                 if (updated) {
                     // An older poll can finish after Apply. Keep the saved
                     // removal label until the snapshot reflects that choice.
                     if (updated.dataset.blocked !== row.dataset.blocked) return;
+                    if (row.dataset.removing === "true" && updated.dataset.onPhone === "true") return;
+                    if (row.dataset.onPhone !== updated.dataset.onPhone || row.dataset.removing !== updated.dataset.removing) {
+                        const expanded = row.querySelector(".app-options")?.open;
+                        row.replaceChildren(...updated.childNodes);
+                        const options = row.querySelector(".app-options");
+                        if (options) options.open = !!expanded;
+                        row.dataset.onPhone = updated.dataset.onPhone;
+                        row.dataset.preinstalled = updated.dataset.preinstalled;
+                        row.dataset.removing = updated.dataset.removing;
+                        return;
+                    }
                     const next = updated.querySelector(".app-status");
                     label.replaceWith(next.cloneNode(true));
                     row.dataset.onPhone = updated.dataset.onPhone;
@@ -95,9 +113,6 @@ document.addEventListener("submit", (event) => {
                     row.querySelector("[data-failure-detail]")?.remove();
                     const failure = updated.querySelector("[data-failure-detail]");
                     if (failure) row.append(failure.cloneNode(true));
-                } else if (row.dataset.blocked === "true" && row.dataset.onPhone === "true") {
-                    row.dataset.onPhone = "false";
-                    label.textContent = "No longer reported installed";
                 }
             });
             list.dispatchEvent(new Event("apps-updated"));
@@ -107,7 +122,7 @@ document.addEventListener("submit", (event) => {
     }
 
     function shouldPoll() {
-        return list.querySelector("[data-awaiting=true], [data-installing=true], [data-blocked=true][data-on-phone=true][data-preinstalled=false]") !== null;
+        return list.querySelector("[data-awaiting=true], [data-installing=true], [data-removing=true]") !== null;
     }
 
     async function tick() {
@@ -120,7 +135,7 @@ document.addEventListener("submit", (event) => {
             list.querySelectorAll(".app-status[data-tracked-app-id]").forEach((label) => {
                 const id = label.dataset.trackedAppId;
                 const row = label.closest("[data-app-row]");
-                if (!row || row.dataset.blocked === "true" || !row.elements.selected.defaultChecked) {
+                if (!row || row.dataset.removing === "true" || row.dataset.blocked === "true" || !row.elements.selected.defaultChecked) {
                     delete tracked[id];
                     delete firstSeen[id];
                     return;

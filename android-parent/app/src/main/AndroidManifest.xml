@@ -12,7 +12,7 @@
         android:allowBackup="false"
         android:dataExtractionRules="@xml/no_backup"
         android:usesCleartextTraffic="false">
-        <activity android:name=".ConsoleActivity" android:exported="false" />
+        <activity android:name=".ConsoleActivity" android:theme="@style/ConsoleTheme" android:exported="false" />
         <activity android:name=".GooglePlaySignInActivity" android:exported="false"
             android:process=":google_signin" android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize" />

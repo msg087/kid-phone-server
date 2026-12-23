@@ -18,7 +18,7 @@
     <a href="/apps/tracked/{{ id }}">{% if request.release_status == "Review required" %}Review APK{% else %}View server release{% endif %} ›</a>
     {% endif %}{% endif %}
     {% if request.installation_source == "google_play" && request.installation_state == "awaiting_google_play" %}
-    <form method="post" action="/apps/requests/{{ request.id }}/install"><button type="submit">Open Google Play ↗</button></form>
+    <form method="post" action="/apps/requests/{{ request.id }}/install"><p>Select {{ request.device_name }} in Google Play’s Install menu.</p><button type="submit">Open Google Play ↗</button></form>
     {% endif %}
     {% endif %}
     <p class="request-feedback" role="status" aria-live="polite" hidden></p>

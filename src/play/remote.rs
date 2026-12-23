@@ -6,16 +6,47 @@ use std::time::Duration;
 
 const URL: &str = "https://play.google.com/_/PlayStoreUi/data/batchexecute?rpcids=d5TsKd&source-path=%2Fstore%2Fapps%2Fdetails&hl=en&rt=c";
 const UNKNOWN: &str = "Unrecognized Google Play device lookup response. Access is unverified.";
-const AUTH: &str = "Google Play did not authenticate the device lookup (RPC 16). The download account may still work for APKs.";
+const AUTH: &str =
+    "Device lookup was not authenticated (RPC 16). Refreshing the Play session did not resolve it.";
 
-pub async fn probe(state: &AppState) -> Result<usize, String> {
+pub async fn probe(state: &AppState) -> Result<String, String> {
+    super::drop_session().await;
     let api = super::session(state)
         .await
-        .map_err(|_| "Could not establish a Play session. Run Test connection first.")?;
+        .map_err(|_| "Fresh Play login failed. Run Test connection first.")?;
+    // Keep the exact same client for both calls, even if another request
+    // replaces the shared session. Only request metadata, never delivery.
+    let catalog = api.clone();
+    let listing = super::run_gpapi(move || async move {
+        Ok(catalog
+            .details("com.adsk.sketchbook")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.item)
+            .is_some())
+    })
+    .await
+    .unwrap_or(false);
     let token = api
         .get_auth_token()
         .filter(|s| !s.is_empty())
         .ok_or("No active Play access token.")?;
+    report(listing, lookup(token).await)
+}
+
+fn report(listing: bool, lookup: Result<usize, String>) -> Result<String, String> {
+    let status = if listing { "found" } else { "unavailable" };
+    let prefix = format!("Fresh Play login succeeded. Sketchbook listing: {status}.");
+    match lookup {
+        Ok(count) => Ok(format!(
+            "{prefix} Device entries: {count}. Install permission is unverified."
+        )),
+        Err(error) => Err(format!("{prefix} {error}")),
+    }
+}
+
+async fn lookup(token: &str) -> Result<usize, String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
@@ -92,6 +123,39 @@ fn parse(body: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_catalog_access_does_not_imply_device_access() {
+        let error = report(true, Err(AUTH.into())).unwrap_err();
+        assert!(error.contains("listing: found") && error.contains("RPC 16"));
+    }
+
+    #[test]
+    fn browser_shaped_lookup_counts_devices_without_exposing_identifiers() {
+        let payload = serde_json::json!([[
+            ["private-id", "Tablet", "Model A"],
+            ["other-id", "Phone", "Model B"]
+        ]]);
+        let batch = serde_json::json!([
+            [
+                "wrb.fr",
+                "d5TsKd",
+                payload.to_string(),
+                null,
+                null,
+                null,
+                "generic"
+            ],
+            ["di", 104]
+        ]);
+        let body = format!(
+            ")]}}'\n\n{}\n{batch}\n25\n[[\"e\",4,null,null,750]]\n",
+            batch.to_string().len()
+        );
+        let message = report(false, parse(&body)).unwrap();
+        assert!(message.contains("listing: unavailable") && message.contains("Device entries: 2"));
+        assert!(!message.contains("private-id") && !message.contains("Tablet"));
+    }
 
     #[test]
     fn http_success_can_still_be_unauthenticated() {

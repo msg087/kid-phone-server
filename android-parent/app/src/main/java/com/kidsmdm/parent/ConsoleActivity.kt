@@ -63,6 +63,19 @@ class ConsoleActivity : Activity() {
         uri.host.equals(BuildConfig.PARENT_HOST, ignoreCase = true) &&
         uri.userInfo == null && (uri.port == -1 || uri.port == 443)
 
+    private fun syncSystemBars() {
+        if (isDestroyed) return
+        val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+            WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        window.insetsController?.setSystemBarsAppearance(if (night) 0 else mask, mask)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) syncSystemBars()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // This only establishes the system-default loading surface. The parent
@@ -108,11 +121,19 @@ class ConsoleActivity : Activity() {
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                    if (request.isForMainFrame && request.url.scheme=="https" &&
-                        request.url.host=="play.google.com" && request.url.path=="/store/apps/details" &&
-                        request.url.getQueryParameter("id")?.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+"))==true) {
-                        runCatching { startActivity(Intent(Intent.ACTION_VIEW,request.url)) }
-                            .onFailure { Toast.makeText(this@ConsoleActivity,"No app can open the Google Play listing.",Toast.LENGTH_LONG).show() }
+                    val playPackage = if (request.isForMainFrame && request.url.host == "play.google.com") {
+                        sharedPlayPackage(request.url.toString())
+                    } else null
+                    if (playPackage != null) {
+                        // Play owns device selection; only tablet inventory confirms delivery.
+                        val listingUri = Uri.parse("https://play.google.com/store/apps/details?id=$playPackage")
+                        val play = Intent(Intent.ACTION_VIEW, listingUri).setPackage("com.android.vending")
+                        runCatching { startActivity(play) }
+                            .onFailure {
+                                Toast.makeText(this@ConsoleActivity,
+                                    "Google Play is unavailable on this phone. Enable Play Store and try again.",
+                                    Toast.LENGTH_LONG).show()
+                            }
                         return true
                     }
                     if (request.isForMainFrame && isParentSite(request.url) &&
@@ -134,6 +155,14 @@ class ConsoleActivity : Activity() {
                         Toast.makeText(this@ConsoleActivity, "Use the browser for external links.", Toast.LENGTH_SHORT).show()
                     }
                     return true
+                }
+
+                override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                    syncSystemBars()
+                }
+
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    syncSystemBars()
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
@@ -192,14 +221,7 @@ class ConsoleActivity : Activity() {
         }
         setContentView(frame)
         frame.requestApplyInsets()
-        web.post {
-            runCatching {
-                if(!isDestroyed) window.insetsController?.setSystemBarsAppearance(
-                    if (darkSystem) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                )
-            }.onFailure { android.util.Log.w("ParentAppearance","System bar appearance unavailable",it) }
-        }
+        frame.post { syncSystemBars() }
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::navigateBack

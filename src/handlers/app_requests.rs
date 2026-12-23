@@ -146,7 +146,8 @@ pub(super) async fn request_cards(db:&sqlx::SqlitePool,pending_only:bool)->Resul
         FROM app_requests r JOIN devices d ON d.id=r.device_id
         LEFT JOIN tracked_apps track ON track.id=(SELECT MIN(id) FROM tracked_apps WHERE package_name=r.package_name)
         LEFT JOIN device_tracked_apps assignment ON assignment.device_id=r.device_id AND assignment.tracked_app_id=track.id
-        WHERE r.status='pending' OR (?=0 AND r.status='approved') ORDER BY r.id DESC LIMIT 100"
+        WHERE r.id IN (SELECT id FROM actionable_app_requests) OR (?=0 AND r.status='approved')
+        ORDER BY r.created_at DESC,r.id DESC LIMIT 100"
     ).bind(pending_only).fetch_all(db).await
 }
 #[derive(Template)]

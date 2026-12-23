@@ -277,7 +277,7 @@
         </nav>
         <details class="app-management-help"><summary>How approval and removal work</summary>
             <p class="subtitle">Checked means desired parent approval, not proof of enforcement. Unapproved apps are blocked by default. System services may remain running without permission to open their UI. Network access is independent; its page shows inherited rules and device overrides. <a href="#compliance">Advanced reports</a> show observed control failures and applied revision.</p>
-            <p class="subtitle">Removing an installed app requests an uninstall and blocks self-install. Preinstalled apps stay on the phone; removing access blocks their use instead. App groups pause usage without removing an app.</p>
+            <p class="subtitle">Choose Manage → Uninstall only to remove an app without changing access. Kids can reinstall listed apps after the device confirms removal. Unchecking an app blocks it and removes it if possible.</p>
         </details>
         {% if apps.is_empty() %}
         <p class="subtitle">Nothing to show yet - the phone hasn't reported its installed apps, and nothing's been added to the <a href="/apps">Apps</a> catalog either.</p>
@@ -310,20 +310,20 @@
             <details data-service-row><summary>{{ app.label }} · Protected service</summary>
             {% if let Some(evidence) = app_evidence.get(app.package_name.as_str()) %}<p class="subtitle">{{ evidence }}</p>{% endif %}</details>
             {% else %}
-            <form method="post" action="/devices/{{ device.id }}/apps/toggle" data-app-row data-preinstalled="{{ app.preinstalled }}" data-on-phone="{{ app.is_update }}" data-blocked="{{ app.catalog_blocked }}">
+            <form method="post" action="/devices/{{ device.id }}/apps/toggle" data-app-row data-preinstalled="{{ app.preinstalled }}" data-on-phone="{{ app.is_update }}" data-blocked="{{ app.catalog_blocked }}" data-removing="{{ pending_uninstalls.contains(app.package_name.as_str()) }}">
                 <input type="hidden" name="package_name" value="{{ app.package_name }}">
                 {% if let Some(tracked_app_id) = app.tracked_app_id %}
                 <input type="hidden" name="tracked_app_id" value="{{ tracked_app_id }}">
                 {% endif %}
                 <label class="checkbox-row">
-                    <input type="checkbox" name="selected" {% if app.checked %}checked{% endif %}>
+                    <input type="checkbox" name="selected" {% if app.checked %}checked{% endif %} {% if pending_uninstalls.contains(app.package_name.as_str()) && !app.catalog_blocked %}disabled{% endif %}>
                     {% if let Some(icon_url) = app.icon_url.as_deref() %}
                     <img class="app-row-icon" src="{{ icon_url }}" alt="" loading="lazy" referrerpolicy="no-referrer">
                     {% else %}
                     <span class="app-row-icon app-row-icon-fallback" aria-hidden="true">{{ app.label.chars().next().unwrap_or('?') }}</span>
                     {% endif %}
                     <span class="app-row-title" data-app-name>{{ app.label }}</span>
-                    <span class="app-access-label subtitle">{% if app.checked %}Approved{% else %}Not approved{% endif %}</span>
+                    <span class="app-access-label subtitle">{% if app.checked %}Approved{% else if !app.is_update && !app.catalog_blocked %}Not assigned{% else %}Not approved{% endif %}</span>
                     <strong data-block-label {% if !app.catalog_blocked %}hidden{% endif %}>Blocked on this phone</strong>
                     <span class="app-status" data-installing="{{ app.is_installing }}" data-failed="{{ app.install_failed }}" data-awaiting="{{ app.awaiting_install }}" data-update="{{ app.is_update }}"{% if let Some(tid) = app.tracked_app_id %} data-tracked-app-id="{{ tid }}"{% endif %}>{{ app.status_label }}</span>
                     {% if app.show_no_release_hint %} <span class="subtitle">(requires a verified release before installation)</span>{% endif %}
@@ -349,7 +349,10 @@
                     {% if app.is_update || app.tracked_app_id.is_some() %}<a href="/devices/{{ device.id }}/permissions#package-{{ app.package_name }}" class="button-small button-secondary">Permissions</a>{% endif %}
                     <a href="/devices/{{ device.id }}/network#network-{{ app.package_name }}" class="button-small button-secondary">Network rules</a>
                     {% if let Some(evidence) = app_evidence.get(app.package_name.as_str()) %}<details><summary>Advanced</summary><p>{{ evidence }}</p><code>{{ app.package_name }}</code></details>{% endif %}
-                    <button type="button" data-app-remove class="button-small button-danger" {% if app.catalog_blocked %}hidden{% endif %}>{% if app.preinstalled %}Block on this phone{% else if app.is_update %}Uninstall{% else %}Block installation{% endif %}</button>
+                    {% if app.is_update && !app.preinstalled && !pending_uninstalls.contains(app.package_name.as_str()) %}
+                    <button type="button" data-app-uninstall class="button-small button-secondary" {% if app.catalog_blocked %}hidden{% endif %}>Uninstall only</button>
+                    {% endif %}
+                    <button type="button" data-app-remove class="button-small button-danger" {% if app.catalog_blocked %}hidden{% endif %}>{% if app.preinstalled %}Block on this phone{% else if app.is_update %}Uninstall and block{% else %}Block installation{% endif %}</button>
                 </div>
                 </details>
                 {% endif %}

@@ -180,8 +180,9 @@
             var selected = row.elements.selected.checked;
             var status = row.querySelector(".app-status");
             if (value === "installed") return row.dataset.onPhone === "true";
-            if (value === "available") return row.dataset.onPhone !== "true" && row.dataset.blocked !== "true";
-            if (value === "blocked") return row.dataset.blocked === "true" || !selected;
+            if (value === "available") return row.dataset.onPhone !== "true" && row.dataset.blocked !== "true" && row.dataset.removing !== "true";
+            if (value === "blocked") return row.dataset.blocked === "true" ||
+                (row.dataset.onPhone === "true" && row.dataset.removing !== "true" && !selected);
             if (value === "installing") return status && (status.dataset.installing === "true" || status.dataset.awaiting === "true");
             return true;
         }

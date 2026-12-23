@@ -1,0 +1,8 @@
+<resources>
+    <style name="ConsoleTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#161522</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+    </style>
+</resources>

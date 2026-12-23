@@ -177,11 +177,7 @@ pub async fn test_connection(State(state): State<AppState>) -> impl IntoResponse
 
 pub async fn test_remote(State(state): State<AppState>) -> impl IntoResponse {
     match play::remote::probe(&state).await {
-        Ok(count) => render_settings(
-            &state,
-            format!("Google Play returned {count} possible device entries. Install permission and tablet identity are still unverified."),
-            String::new(),
-        ).await,
+        Ok(message) => render_settings(&state, message, String::new()).await,
         Err(error) => render_settings(&state, String::new(), error).await,
     }
 }
@@ -337,6 +333,7 @@ pub async fn add_form(
 pub struct AddPlayAppForm {
     package_name: String,
     name: String,
+    listing_source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -350,6 +347,7 @@ struct SavedAppsTemplate {
     title: &'static str,
     preview: Option<(String, String)>,
     preview_icon: Option<String>,
+    preview_source: Option<String>,
     apps: Vec<SavedListing>,
     devices: Vec<(i64, String)>,
     play_devices: Vec<(i64, String)>,
@@ -372,7 +370,7 @@ pub(super) fn valid_bookmark(package: &str) -> bool {
             "com.google.android.apps.work.clouddpc")
 }
 
-/// Explicit family preapproval. Only a verified, published release enters Discover.
+/// A family listing does not assign the app. Existing tracks keep their delivery policy.
 pub async fn list_for_install(
     State(state): State<AppState>, Form(app): Form<AddPlayAppForm>,
 ) -> Result<Redirect, (StatusCode, &'static str)> {
@@ -383,30 +381,36 @@ pub async fn list_for_install(
     {
         return Err((StatusCode::BAD_REQUEST, "Check the Play listing and app name."));
     }
+    let source = app.listing_source.as_deref().unwrap_or("mdm_server");
+    if !super::app_requests::valid_source(source) {
+        return Err((StatusCode::BAD_REQUEST, "Choose Google Play or MDM server."));
+    }
     let db_error = |_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not list this app.");
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
-    let matches = sqlx::query_as::<_, (i64, bool, bool, bool, String)>(
-        "SELECT id,enabled,is_launcher,self_selection_enabled,source_type
+    let matches = sqlx::query_as::<_, (i64, bool, bool, String, String)>(
+        "SELECT id,enabled,is_launcher,installation_source,source_type
          FROM tracked_apps WHERE package_name=? LIMIT 2",
     ).bind(&package).fetch_all(&mut *tx).await.map_err(db_error)?;
     let id: i64 = match matches.as_slice() {
         [] => sqlx::query_scalar(
             "INSERT INTO tracked_apps(name,package_name,github_repo,source_type,hold_days,
-               family_catalog,self_selection_enabled,defer_acquisition)
-             VALUES (?,?,'','play',0,1,1,0) RETURNING id",
-        ).bind(title).bind(&package).fetch_one(&mut *tx).await.map_err(db_error)?,
-        [(id, true, false, _, source)] if source == "play" => {
+               family_catalog,self_selection_enabled,defer_acquisition,installation_source)
+             VALUES (?,?,'','play',0,1,1,0,?) RETURNING id",
+        ).bind(title).bind(&package).bind(source).fetch_one(&mut *tx).await.map_err(db_error)?,
+        [(id, true, false, current, kind)] if kind == "play" => {
+            if app.listing_source.is_some() && current != source {
+                return Err((StatusCode::CONFLICT, "Delivery changed. Refresh the listing and check the installation method."));
+            }
             sqlx::query(
-                "UPDATE tracked_apps SET family_catalog=1,self_selection_enabled=1,defer_acquisition=0 WHERE id=? AND installation_source='mdm_server'",
+                "UPDATE tracked_apps SET family_catalog=1,self_selection_enabled=1,defer_acquisition=0 WHERE id=?",
             ).bind(id).execute(&mut *tx).await.map_err(db_error)?;
             *id
         }
         _ => return Err((StatusCode::CONFLICT,
             "Check this app in the library. Its current source or permissions prevent listing.")),
     };
-    let needs_check = sqlx::query_scalar::<_,bool>("SELECT latest_release_id IS NULL AND pending_release_tag IS NULL FROM tracked_apps WHERE id=? AND installation_source='mdm_server'")
-        .bind(id).fetch_optional(&mut *tx).await.map_err(db_error)?
-        .ok_or((StatusCode::CONFLICT,"Choose MDM server delivery before listing in the kids’ store."))?;
+    let needs_check = sqlx::query_scalar::<_,bool>("SELECT installation_source='mdm_server' AND latest_release_id IS NULL AND pending_release_tag IS NULL FROM tracked_apps WHERE id=?")
+        .bind(id).fetch_one(&mut *tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     if needs_check { super::tracked_apps::start_check(&state, id); }
     Ok(Redirect::to(&format!("/apps/tracked/{id}")))
@@ -437,13 +441,15 @@ pub async fn saved_apps(
          ORDER BY s.saved_at DESC,s.title,s.package_name",
     ).fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut preview_icon = None;
+    let mut preview_source = None;
     let preview = if let Some(package) = shared.package {
         if !valid_bookmark(&package) { return Err(StatusCode::BAD_REQUEST); }
-        let tracked = sqlx::query_as::<_, (String, Option<String>)>(
-            "SELECT name,play_icon_url FROM tracked_apps WHERE package_name=? ORDER BY id LIMIT 1",
+        let tracked = sqlx::query_as::<_, (String, Option<String>, String)>(
+            "SELECT name,play_icon_url,installation_source FROM tracked_apps WHERE package_name=? ORDER BY id LIMIT 1",
         ).bind(&package).fetch_optional(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let known = tracked.map(|(name, icon)| {
+        let known = tracked.map(|(name, icon, source)| {
             preview_icon = icon;
+            preview_source = Some(source);
             name
         }).or_else(|| apps.iter().find(|app| app.package_name == package).map(|app| app.title.clone()))
             .or_else(|| play::parent_picks("", "").into_iter().find(|a| a.package_name == package).map(|a| a.title));
@@ -464,7 +470,7 @@ pub async fn saved_apps(
          WHERE d.enrolled_at IS NOT NULL AND p.policy_state='active' AND p.google_play_compatibility=1
          ORDER BY d.name",
     ).fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    SavedAppsTemplate { title: "Saved apps", preview, preview_icon, apps, devices, play_devices, store_devices }
+    SavedAppsTemplate { title: "Saved apps", preview, preview_icon, preview_source, apps, devices, play_devices, store_devices }
         .render().map(Html).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 

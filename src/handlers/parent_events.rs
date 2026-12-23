@@ -67,6 +67,7 @@ impl InboxRow {
         "policy_apply_failed"=>"Device needs attention",
         "policy_apply_recovered"=>"Device protection restored",
         "app_request_created"=>"App requested",
+        "app_request_decided" if self.actionable_state=="action_required"=>"Finish Google Play installation",
         "app_request_decided"=>"App request reviewed",
         "offline_override_used"=>"Parent unlock code used",
         "parent_pin_failed"=>"Unsuccessful parent code attempt",

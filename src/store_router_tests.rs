@@ -96,6 +96,8 @@ fn router(state: AppState) -> Router {
         .route("/apps/play/approve", post(handlers::app_requests::approve_listing))
         .route("/apps/play/list", post(handlers::google_play::list_for_install))
         .route("/apps/requests/{id}", post(handlers::app_requests::decide))
+        .route("/apps/requests/{id}/install", post(handlers::app_requests::retry_install))
+        .route("/inbox", get(handlers::parent_events::inbox))
         .route("/apps/tracked/{id}/unlist", post(handlers::google_play::unlist))
         .route("/api/parent/dashboard", get(handlers::devices::parent_dashboard))
         .route("/api/parent/notification-cursor", get(handlers::parent_events::notification_cursor))
@@ -434,6 +436,83 @@ async fn sharing_saves_a_family_bookmark_without_catalog_or_device_authority() {
     let request = serde_json::from_value(serde_json::json!({"package_name":"org.example.art"})).unwrap();
     assert_eq!(handlers::discover::select(State(fixture.state.clone()), device().await, Json(request)).await.status(),StatusCode::FORBIDDEN);
     assert_eq!(count("SELECT count(*) FROM app_requests WHERE package_name='org.example.art'").await.unwrap(),0);
+    // Listing a Play title is not an install. The child chooses it, then the
+    // parent has exactly one Google handoff, even across retries.
+    let play = "package_name=org.example.race&name=Race&listing_source=google_play";
+    assert_eq!(post("/apps/play/list",play).await.status(), StatusCode::SEE_OTHER);
+    assert_eq!(post("/apps/play/list","package_name=org.example.race&name=Race").await.status(), StatusCode::SEE_OTHER);
+    assert_eq!(count("SELECT count(*) FROM tracked_apps WHERE package_name='org.example.race'
+        AND installation_source='google_play' AND latest_release_id IS NULL AND pending_release_tag IS NULL").await.unwrap(),1);
+    assert_eq!(count("SELECT count(*) FROM app_requests WHERE package_name='org.example.race'").await.unwrap(),0);
+    let catalog = || async {
+        let response = handlers::discover::search(State(fixture.state.clone()), device().await,
+            Query(serde_json::from_value(serde_json::json!({"q":"org.example.race"})).unwrap())).await;
+        serde_json::from_slice::<serde_json::Value>(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap()
+    };
+    let tap = || async {
+        let request = serde_json::from_value(serde_json::json!({"package_name":"org.example.race"})).unwrap();
+        handlers::discover::select(State(fixture.state.clone()),device().await,Json(request)).await.status()
+    };
+    assert_eq!(catalog().await[0]["action"],"install");
+    sqlx::query("UPDATE device_policy SET google_play_compatibility=0 WHERE device_id=1").execute(&fixture.db).await.unwrap();
+    assert_eq!(tap().await,StatusCode::FORBIDDEN);
+    sqlx::query("UPDATE device_policy SET google_play_compatibility=1 WHERE device_id=1").execute(&fixture.db).await.unwrap();
+    assert_eq!(tap().await,StatusCode::NO_CONTENT);
+    assert_eq!(tap().await,StatusCode::NO_CONTENT);
+    assert_eq!(catalog().await[0]["action"],"installing");
+    let id = count("SELECT id FROM app_requests WHERE package_name='org.example.race' AND status='approved'
+        AND installation_state='awaiting_google_play' AND installation_source='google_play'").await.unwrap();
+    assert_eq!(count("SELECT count(*) FROM parent_notification_events n JOIN parent_events e ON e.id=n.id
+        WHERE json_extract(e.payload_json,'$.package_name')='org.example.race'").await.unwrap(),1);
+    assert_eq!(post(&format!("/apps/requests/{id}/install"),"").await.headers()[header::LOCATION],
+        "https://play.google.com/store/apps/details?id=org.example.race");
+    let inbox = get("/inbox").await;
+    let body = to_bytes(inbox.into_body(), 200_000).await.unwrap();
+    assert!(std::str::from_utf8(&body).unwrap().contains(&format!("/apps/requests/{id}/install")));
+    let installed: Vec<crate::models::InstalledApp> = serde_json::from_value(serde_json::json!([
+        {"package_name":"org.example.race","label":"Race","installer_package":"com.android.vending"}
+    ])).unwrap();
+    handlers::app_requests::reconcile_install_inventory(&fixture.state,1,&installed).await.unwrap();
+    assert_eq!(count("SELECT count(*) FROM actionable_app_requests a JOIN app_requests r ON a.id=r.id
+        WHERE r.package_name='org.example.race'").await.unwrap(),0);
+    assert_eq!(count("SELECT count(*) FROM app_requests WHERE package_name='org.example.race' AND installation_state='installed'").await.unwrap(),1);
+    use axum::response::IntoResponse;
+    let present = serde_json::json!([{"package_name":"org.example.race","label":"Race","installer_package":"com.android.vending"}]);
+    let send_report = |apps| {
+        let state = fixture.state.clone();
+        async move {
+            let report = serde_json::from_value(serde_json::json!({
+                "lock_reason":"NONE", "kiosk_engaged":true, "installed_apps":apps
+            })).unwrap();
+            let response = handlers::device_api::status(State(state),device().await,Json(report)).await;
+            assert!(response.into_response().status().is_success());
+        }
+    };
+    let remove = |only| {
+        let state = fixture.state.clone();
+        async move {
+            let changes = serde_json::from_value(serde_json::json!([{
+                "package_name":"org.example.race","checked":false,"uninstall_only":only
+            }])).unwrap();
+            handlers::devices::apply_apps(State(state),axum::extract::Path(1),Json(changes)).await.status()
+        }
+    };
+    send_report(present.clone()).await;
+    assert_eq!(remove(true).await, StatusCode::NO_CONTENT);
+    assert_eq!(count("SELECT count(*) FROM device_catalog_blocks WHERE package_name='org.example.race'").await.unwrap(),0);
+    assert_eq!(count("SELECT count(*) FROM device_tracked_apps a JOIN tracked_apps t ON t.id=a.tracked_app_id WHERE package_name='org.example.race'").await.unwrap(),0);
+    assert_eq!(count("SELECT count(*) FROM device_policy p,json_each(p.allowlist_json) j WHERE p.device_id=1 AND j.value='org.example.race'").await.unwrap(),1);
+    send_report(present.clone()).await;
+    assert_eq!(tap().await,StatusCode::FORBIDDEN);
+    send_report(serde_json::json!([])).await;
+    assert_eq!(catalog().await[0]["action"],"install");
+    assert_eq!(tap().await,StatusCode::NO_CONTENT);
+    assert!(count("SELECT id FROM app_requests WHERE package_name='org.example.race'").await.unwrap()>id);
+    send_report(present).await;
+    assert_eq!(remove(false).await,StatusCode::NO_CONTENT);
+    assert_eq!(remove(true).await,StatusCode::CONFLICT);
+    send_report(serde_json::json!([])).await;
+    assert_eq!(tap().await,StatusCode::FORBIDDEN);
     fixture.close().await;
 }
 

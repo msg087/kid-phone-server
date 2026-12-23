@@ -17,11 +17,22 @@
         </div>
         <a href="https://play.google.com/store/apps/details?id={{ app.0 }}">Check listing on Google Play ↗</a>
         <details class="share-choice">
-        <summary>List in kids’ store<small>Kids can install it without asking.</small></summary>
+        <summary>List in kids’ store<small>Kids choose whether to install it.</small></summary>
         <form method="post" action="/apps/play/list">
             <input type="hidden" name="package_name" value="{{ app.0 }}">
             <label>App name <input type="text" name="name" value="{{ app.1 }}" maxlength="120" required></label>
-            <p>The server prepares the APK. Review and publish the first release, then kids can tap Install on eligible devices.</p>
+            {% if let Some(source) = preview_source %}
+            <input type="hidden" name="listing_source" value="{{ source }}">
+            <p>Default delivery: <strong>{% if source == "google_play" %}Google Play{% else %}MDM server{% endif %}</strong>. Change this in the app library.</p>
+            {% else %}
+            <label>Install with
+                <select name="listing_source">
+                    <option value="google_play">Google Play · parent finishes on phone</option>
+                    <option value="mdm_server">MDM server · automatic after APK review</option>
+                </select>
+            </label>
+            {% endif %}
+            <p>Listing preapproves the app but installs nothing. If a child taps Install for a Google Play app, you’ll get a link in your inbox to finish on Google Play.</p>
             <button type="submit">Add to kids’ store</button>
         </form>
         </details>

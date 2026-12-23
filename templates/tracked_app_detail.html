@@ -43,7 +43,7 @@
         <a class="button-small" href="/apps/saved?package={{ app.package_name }}">List or approve</a>
         {% if app.family_catalog && app.self_selection_enabled %}
         <details><summary>Kids’ store visibility</summary>
-            <p>Kids can install published releases without asking. Hiding the listing keeps existing approvals and installations.</p>
+            <p>Kids choose whether to install. Google Play installs need you to finish on your phone. Hiding the listing keeps existing approvals and installations.</p>
             <form action="/apps/tracked/{{ app.id }}/unlist" method="post">
                 <button class="button-secondary">Hide from family catalog</button>
             </form>
@@ -124,7 +124,7 @@
         <p class="subtitle">Comes as {{ split_count + 1 }} pieces (a main APK plus {{ split_count }} split APKs), installed together - phones need launcher v0.55.0 or newer for this app.</p>
         {% endif %}
         {% else %}
-        <p class="subtitle">{% if app.self_selection_enabled %}Hidden from kids until a verified APK is published.{% else %}No server APK. Google Play installation is independent.{% endif %}</p>
+        <p class="subtitle">{% if app.installation_source == "google_play" %}Google Play delivers this app. No server APK required.{% else if app.self_selection_enabled %}Hidden from kids until a verified APK is published.{% else %}No server APK. Google Play installation is independent.{% endif %}</p>
         {% endif %}
         {% if let Some(e) = app.last_check_error %}
         <div class="error">Last update check failed: {{ e }}</div>
