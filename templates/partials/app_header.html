@@ -16,7 +16,7 @@
 </header>
 
 <nav class="bottom-nav" aria-label="Main navigation">
-    <a href="/devices" class="bottom-nav-item" data-match="^/(devices|$)(?!/devices/locate)">
+    <a href="/devices" class="bottom-nav-item" data-match="^/(devices|schedules|dns|$)">
         <svg class="bottom-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="2"/><line x1="11" y1="18" x2="13" y2="18"/></svg>
         <span>Home</span>
     </a>
@@ -45,6 +45,7 @@
         var match = el.getAttribute("data-match");
         if (match && new RegExp(match).test(path)) {
             el.classList.add("active");
+            el.setAttribute("aria-current", "page");
         }
     });
 })();

@@ -29,7 +29,10 @@
         if (e.target.name === "selected") stage(e.target.form, e.target.checked);
     });
     list.addEventListener("click", e => {
-        if (e.target.matches("[data-app-remove]")) stage(e.target.form, false, true);
+        if (e.target.matches("[data-app-remove]")) {
+            e.target.form.elements.selected.checked = false;
+            stage(e.target.form, false, true);
+        }
     });
     list.addEventListener("submit", e => e.preventDefault());
     discard.addEventListener("click", () => {
@@ -71,6 +74,7 @@
                 row.elements.selected.defaultChecked = checked;
                 row.elements.selected.checked = checked;
                 row.dataset.blocked = String(!checked);
+                row.querySelector(".app-access-label").textContent = checked ? "Desired: approved" : "Desired: blocked";
                 row.querySelector("[data-block-label]").hidden = checked;
                 const remove = row.querySelector("[data-app-remove]");
                 if (remove) remove.hidden = true;

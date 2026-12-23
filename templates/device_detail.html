@@ -7,15 +7,15 @@
 {% include "partials/app_header.html" %}
 <main class="container device-detail">
     <div class="page-header">
-        <div><p class="eyebrow">Device</p><h1>{{ device.name }}</h1></div>
+        <div><a class="device-up" href="/devices">‹ My family</a><h1>{{ device.name }}</h1></div>
         <div class="page-actions"><a class="button-small button-secondary" href="/devices/{{ device.id }}/network">Network</a><a class="button-small button-secondary" href="/devices/{{ device.id }}/permissions">Permissions</a></div>
     </div>
     <nav class="device-section-nav" aria-label="Device settings sections">
         <button type="button" id="device-tab-overview" data-device-tab="overview" aria-controls="device-section-overview" aria-pressed="true">Overview</button>
-        <button type="button" id="device-tab-applications" data-device-tab="applications" aria-controls="device-section-applications" aria-pressed="false">Applications</button>
+        <button type="button" id="device-tab-applications" data-device-tab="applications" aria-controls="device-section-applications" aria-pressed="false">Apps</button>
         <button type="button" id="device-tab-controls" data-device-tab="controls" aria-controls="device-section-controls" aria-pressed="false">Controls</button>
         <button type="button" id="device-tab-activity" data-device-tab="activity" aria-controls="device-section-activity" aria-pressed="false">Activity</button>
-        <button type="button" id="device-tab-advanced" data-device-tab="advanced" aria-controls="device-section-advanced" aria-pressed="false">Advanced</button>
+        <button type="button" id="device-tab-advanced" data-device-tab="advanced" aria-controls="device-section-advanced" aria-pressed="false">More</button>
     </nav>
 
     {% if let Some(code) = device.enrollment_code %}
@@ -48,9 +48,9 @@
     <div class="card" data-device-section="overview">
         <h2>Status</h2>
         {% if let Some(status) = latest_status %}
-        <p>Lock state: <strong>{{ lock_state_label }}</strong></p>
-        <p class="subtitle">Last reported {{ status.reported_at }}</p>
-        <p class="subtitle">Use quick actions below for an immediate change, or review technical diagnostics in Advanced.</p>
+        <p><strong>{{ lock_state_label }}</strong></p>
+        <p class="subtitle">Last reported <time data-request-time>{{ status.reported_at }} UTC</time></p>
+        <a href="#compliance">View device reports</a>
         {% else %}
         <p class="subtitle">No status reported yet.</p>
         {% endif %}
@@ -58,7 +58,7 @@
 
     <section class="card quick-actions" data-device-section="overview">
         <h2>Quick actions</h2>
-        <p class="subtitle">Changes are sent when the phone is online.</p>
+        <p class="subtitle">Changes apply when the device is online.</p>
         <div class="inline-controls">
             <form method="post" action="/devices/{{ device.id }}/lock-override"><input type="hidden" name="duration_minutes" value="60"><button type="submit" name="action" value="lock" class="button-small">Lock for 1 hour</button></form>
             <form method="post" action="/devices/{{ device.id }}/lock-override"><input type="hidden" name="duration_minutes" value="60"><button type="submit" name="action" value="unlock" class="button-small button-secondary">Unlock for 1 hour</button></form>
@@ -232,7 +232,7 @@
     </div>
 
     <div class="card" data-device-section="applications">
-        <h2 id="apps">Apps</h2>
+        <div class="app-list-heading"><h2 id="apps">Apps</h2>{% if device.enrollment_code.is_none() %}<a href="#app-groups">Groups &amp; limits</a>{% endif %}</div>
         <p class="subtitle">Choose apps, then apply your changes together.</p>
         <details class="app-management-help"><summary>Approval, blocking and uninstalling</summary>
             <p class="subtitle">Checked means desired parent approval, not proof of enforcement. Unapproved apps are blocked by default. System services may remain running without permission to open their UI. Network access is independent; its page shows inherited rules and device overrides. <a href="#compliance">Advanced reports</a> show observed control failures and applied revision.</p>
@@ -288,6 +288,8 @@
                 </label>
                 {% if app.checked %}<p class="app-choice-hint subtitle">Turning off access {% if app.is_update %}requests an uninstall and blocks future installation{% else %}blocks this app on the phone{% endif %}.</p>{% endif %}
                 {% if !app.package_name.is_empty() %}
+                <details class="app-options">
+                <summary>Manage {{ app.label }}</summary>
                 <div class="routine-app-actions">
                     <a href="#app-groups" class="button-small button-secondary">Use &amp; time limits</a>
                     {% if app.is_update %}
@@ -299,6 +301,7 @@
                     {% if let Some(evidence) = app_evidence.get(app.package_name.as_str()) %}<details><summary>Advanced</summary><p>{{ evidence }}</p><code>{{ app.package_name }}</code></details>{% endif %}
                     <button type="button" data-app-remove class="button-small button-danger" {% if app.catalog_blocked %}hidden{% endif %}>{% if app.preinstalled %}Block on this phone{% else if app.is_update %}Uninstall{% else %}Block installation{% endif %}</button>
                 </div>
+                </details>
                 {% endif %}
                 <strong data-app-preview></strong>
                 <noscript><button type="submit">Apply this app</button></noscript>

@@ -8,10 +8,9 @@
 {% include "partials/app_header.html" %}
 <main class="container app-catalog">
     <header class="store-hero">
-        <p class="store-kicker">Family library</p><h1>Apps your family has chosen</h1>
-        <p class="store-lede">Browse safe picks, check updates, and decide what is ready for each phone.</p>
+        <h1>App library</h1>
         <nav class="store-actions" aria-label="App library actions">
-            <a href="/apps/play/new" class="button-small">Browse app store</a><a href="/apps/saved" class="button-small button-secondary">Saved apps</a><a href="/apps/tracked/new" class="button-small button-secondary">Add custom app</a><a href="/apps/requests" class="button-small button-secondary">Requests{% if let Some(count) = pending_requests %}{% if *count > 0 %} · {{ count }} waiting{% endif %}{% endif %}</a>
+            <a href="/apps/play/new" class="button-small">Browse store</a><a href="/apps/saved" class="button-small button-secondary">Saved apps</a><a href="/apps/tracked/new" class="button-small button-secondary">Add custom app</a><a href="/apps/requests" class="button-small button-secondary">Requests{% if let Some(count) = pending_requests %}{% if *count > 0 %} · {{ count }}{% endif %}{% endif %}</a>
         </nav>
     </header>
 

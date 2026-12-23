@@ -1,10 +1,10 @@
 <!DOCTYPE html><html lang="en"><head>{% include "partials/head.html" %}</head><body>
 {% include "partials/app_header.html" %}
 <main class="container parent-decisions">
-<div class="page-header"><div><p class="eyebrow">Your family</p><h1>Inbox</h1></div><form method="post" action="/inbox/read"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="button-secondary">Mark all as read</button></form></div>
+<div class="page-header"><h1>Inbox</h1>{% if tab == "requests" %}<a href="/apps/requests">Install status</a>{% else %}<form method="post" action="/inbox/read"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="button-secondary">Mark all as read</button></form>{% endif %}</div>
 <nav class="inbox-tabs" aria-label="Inbox sections">
-<a href="/inbox" {% if tab == "requests" %}aria-current="page"{% endif %}>Requests · {{ requests.len() }}</a>
-<a href="/inbox?tab=alerts" {% if tab == "alerts" %}aria-current="page"{% endif %}>Important alerts · {{ unread_count }}</a>
+<a href="/inbox" {% if tab == "requests" %}aria-current="page"{% endif %}>Requests <span data-request-count>{{ requests.len() }}</span></a>
+<a href="/inbox?tab=alerts" {% if tab == "alerts" %}aria-current="page"{% endif %}>Alerts <span>{{ unread_count }}</span></a>
 <a href="/inbox?tab=history&amp;resolved=true" {% if tab == "history" %}aria-current="page"{% endif %}>History</a>
 </nav>
 {% if tab == "requests" %}

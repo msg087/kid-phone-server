@@ -36,6 +36,8 @@
    form.hidden=true;
    message.textContent=!approved?'Declined':source==='google_play'?'Approved · complete installation through Google Play.':'Approved · waiting for device. Installation is not confirmed yet.';
    card.dataset.decided='true';
+   const count=document.querySelector('[data-request-count]');
+   if(count) count.textContent=document.querySelectorAll('[data-request-card]:not([data-decided])').length;
   } catch {
    delete form.dataset.saving; form.querySelectorAll('button').forEach(b=>b.disabled=false);
    message.textContent='Could not confirm your decision. Try again.';

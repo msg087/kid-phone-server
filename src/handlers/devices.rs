@@ -170,7 +170,6 @@ struct DevicesListTemplate {
     online_count: usize,
     pending_requests: i64,
     unread_alerts: i64,
-    requests: Vec<super::app_requests::AppRequestRow>,
 }
 
 pub async fn list_devices(State(state): State<AppState>) -> impl IntoResponse {
@@ -197,8 +196,7 @@ pub async fn list_devices(State(state): State<AppState>) -> impl IntoResponse {
         tracing::error!("could not load family overview");
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not load your devices. Please try again.").into_response();
     };
-    let unread_alerts = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM parent_events WHERE read_at IS NULL")
-        .fetch_one(&state.db).await;
+    let unread_alerts = super::parent_events::unread_alert_count(&state.db).await;
     let Ok(unread_alerts) = unread_alerts else {
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not load family alerts. Please try again.").into_response();
     };
@@ -206,7 +204,6 @@ pub async fn list_devices(State(state): State<AppState>) -> impl IntoResponse {
     let rows: Vec<_> = devices.into_iter().map(|d| overview_row(d, now)).collect();
     let online_count = rows.iter().filter(|d| d.online).count();
     let pending_requests = rows.iter().map(|d| d.pending_requests).sum();
-    let requests = super::app_requests::request_cards(&state.db,true).await.unwrap_or_default();
 
     Html(
         DevicesListTemplate {
@@ -215,7 +212,6 @@ pub async fn list_devices(State(state): State<AppState>) -> impl IntoResponse {
             online_count,
             pending_requests,
             unread_alerts,
-            requests,
         }
         .render()
         .unwrap(),
@@ -1825,7 +1821,9 @@ mod overview_tests {
         assert!(html.contains("42 min in app groups today"));
         assert!(!html.contains("500 min"));
         assert!(!html.contains("<Alex>"));
-        assert!(html.contains("Battery"));
-        assert!(html.contains("Not reported"));
+        assert!(html.contains("App time not reported today"));
+        assert!(html.contains("1 of 2 devices online"));
+        assert!(html.contains("/devices/1/lock-override"));
+        assert!(html.contains("Changes take effect when the device reconnects."));
     }
 }

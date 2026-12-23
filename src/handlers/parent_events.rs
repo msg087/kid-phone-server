@@ -167,9 +167,18 @@ struct SubscriptionResponse {
     subscription_id: i64,
 }
 
-/// Parent inbox is authoritative even when a provider or OS never presents a
-/// notification. Reading is deliberately not mutated by GET; a future CSRF
-/// protected POST can mark individual records read.
+/// Home and Inbox both count only unread events visible in the default Alerts tab.
+pub(super) async fn unread_alert_count(db: &sqlx::SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM parent_events WHERE read_at IS NULL AND actionable_state != 'resolved'
+         AND event_type IN ('policy_apply_failed','parent_pin_failed','offline_override_used',
+                            'unauthorized_package_observed','management_state_changed')",
+    )
+    .fetch_one(db)
+    .await
+}
+
+/// Reading the inbox does not mark events as read.
 pub async fn inbox(
     State(state): State<AppState>,
     Extension(_admin): Extension<CurrentAdmin>,
@@ -184,8 +193,7 @@ pub async fn inbox(
     let page = query.page.max(0);
     let tab = match query.tab.as_str() {"alerts"=>"alerts","history"=>"history",_=>"requests"}.to_string();
     let requests = super::app_requests::request_cards(&state.db,true).await.unwrap_or_default();
-    let unread_count:i64=sqlx::query_scalar("SELECT count(*) FROM parent_events WHERE read_at IS NULL AND event_type IN ('policy_apply_failed','parent_pin_failed','offline_override_used','unauthorized_package_observed','management_state_changed')")
-        .fetch_one(&state.db).await.unwrap_or(0);
+    let unread_count = unread_alert_count(&state.db).await.unwrap_or(0);
     let rows = sqlx::query_as::<_, InboxRow>(
         "SELECT e.id, e.device_id, d.name AS device_name, e.event_type, e.source, e.observed_at,
                 e.received_at, e.actionable_state, e.read_at, e.payload_json,

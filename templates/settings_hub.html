@@ -1,70 +1,42 @@
 <!DOCTYPE html>
 <html lang="en">
-<head>
-{% include "partials/head.html" %}
-</head>
+<head>{% include "partials/head.html" %}</head>
 <body>
 {% include "partials/app_header.html" %}
-<main class="container">
-    <div class="page-header">
-        <h1>Settings</h1>
+{% macro setting(url, label, hint, icon) %}
+<a href="{{ url }}">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="{{ icon }}"/></svg>
+    <span><strong>{{ label }}</strong><small>{{ hint }}</small></span>
+</a>
+{% endmacro %}
+<main class="container parent-settings">
+    <div class="page-header"><h1>Settings</h1></div>
+    <label class="settings-search" hidden>Find a setting
+        <input type="search" placeholder="Search settings" autocomplete="off">
+    </label>
+    <div class="settings-groups">
+        <section>
+            <h2>Family controls</h2>
+            {% call setting("/schedules", "Schedules", "Daily routines and screen time", "M3 5h18v16H3zM7 3v4m10-4v4M3 10h18M8 15h4") %}{% endcall %}
+            {% call setting("/dns", "Content filters", "DNS blocklists and exceptions", "M12 2l9 4v5q0 7-9 11-9-4-9-11V6zM8 12l3 3 5-6") %}{% endcall %}
+            {% call setting("/inbox", "Parent inbox", "Requests, alerts and device history", "M3 5h18v14H3zM3 6l9 7 9-7") %}{% endcall %}
+            {% call setting("/devices/locate", "Find a device", "Locate, ring or lock a device", "M20 10q0 5-8 12Q4 15 4 10a8 8 0 1 1 16 0ZM15 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0") %}{% endcall %}
+        </section>
+        <section>
+            <h2>Accounts &amp; security</h2>
+            {% call setting("/account", "Account", "Password and two-factor login", "M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a8 5 0 0 1 16 0v2") %}{% endcall %}
+            {% call setting("/settings/google-play", "Google Play", "Server account for app downloads", "M5 3v18l15-9ZM5 3l11 11M5 21l11-11") %}{% endcall %}
+            {% call setting("/security", "Security", "Sign-ins, lockouts and banned IPs", "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 15v2") %}{% endcall %}
+        </section>
+        <section>
+            <h2>System</h2>
+            {% call setting("/updates", "Software updates", "Server, system and Tailscale", "M20 10a8 8 0 1 0-1 6M20 4v6h-6M12 8v8m-3-3 3 3 3-3") %}{% endcall %}
+            {% call setting("/backups", "Backups", "Create, schedule or restore a backup", "M3 4h18v5H3zM5 9v11h14V9M10 13h4") %}{% endcall %}
+            {% call setting("/settings/provisioning", "Device setup", "Provisioning QR code and Tailscale key", "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h4v4M14 20v1") %}{% endcall %}
+        </section>
     </div>
-
-    <div class="icon-list">
-        <a href="/inbox" class="icon-list-item">
-            <span class="icon-list-icon" aria-hidden="true">&#9993;</span>
-            <span class="icon-list-text">
-                <strong>Parent inbox</strong>
-                <span>Review app requests and device events, and configure browser alerts</span>
-            </span>
-        </a>
-        <a href="/backups" class="icon-list-item">
-            <span class="icon-list-icon" style="background:#16a34a;">&#128190;</span>
-            <span class="icon-list-text">
-                <strong>Backups</strong>
-                <span>Create, schedule, upload, and restore backups</span>
-            </span>
-        </a>
-        <a href="/updates" class="icon-list-item">
-            <span class="icon-list-icon" style="background:#7c3aed;">&#128260;</span>
-            <span class="icon-list-text">
-                <strong>Software updates</strong>
-                <span>This app, the Box's system, and Tailscale</span>
-            </span>
-        </a>
-        <a href="/security" class="icon-list-item">
-            <span class="icon-list-icon" style="background:#dc2626;">&#128274;</span>
-            <span class="icon-list-text">
-                <strong>Security</strong>
-                <span>Login activity, lockouts, and banned IPs</span>
-            </span>
-        </a>
-        <a href="/account" class="icon-list-item">
-            <span class="icon-list-icon" style="background:#2563eb;">&#128100;</span>
-            <span class="icon-list-text">
-                <strong>Account</strong>
-                <span>Change password, two-factor login</span>
-            </span>
-        </a>
-        <a href="/settings/google-play" class="icon-list-item">
-            <span class="icon-list-icon" style="background:#16a34a;">&#9654;</span>
-            <span class="icon-list-text">
-                <strong>Google Play</strong>
-                <span>Account the server uses to add and update Google Play apps</span>
-            </span>
-        </a>
-        <a href="/settings/provisioning" class="icon-list-item">
-            <span class="icon-list-icon" style="background:#0891b2;">&#128241;</span>
-            <span class="icon-list-text">
-                <strong>Provisioning</strong>
-                <span>Server URL and Tailscale key used in every device's setup QR code</span>
-            </span>
-        </a>
-    </div>
-
-    <form method="post" action="/logout" style="margin-top:24px;">
-        <button type="submit" class="button-secondary">Sign out</button>
-    </form>
+    <p role="status" hidden>No matching settings. Try a different search.</p>
+    <form method="post" action="/logout"><button type="submit" class="button-secondary">Sign out</button></form>
 </main>
 </body>
 </html>

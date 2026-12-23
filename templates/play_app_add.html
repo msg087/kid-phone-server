@@ -7,7 +7,13 @@
 <body>
 {% include "partials/app_header.html" %}
 <main class="container storefront">
-    <header class="store-hero"><p class="store-kicker">Family app store</p><h1>Find a great next app</h1><p class="store-lede">Explore by interest, then choose where an app belongs. Nothing goes to a phone without your decision.</p><nav class="store-links" aria-label="Store library"><a href="/apps/saved">Saved apps</a> <a href="/apps">My catalog</a> <a href="/apps/requests">App requests</a> <a href="/store/devices">Store devices</a></nav></header>
+    <header class="store-hero"><h1>App store</h1>
+        <nav class="store-links" aria-label="Store library"><a href="/apps/saved">Saved apps</a><a href="/store/devices">Store devices</a></nav>
+    </header>
+    <form method="get" action="/apps/play/new" class="store-search">
+        <input type="search" name="q" value="{{ query }}" placeholder="Search apps or interests" aria-label="Search apps by interest or name" required>
+        <button type="submit" class="button-small">Search</button>
+    </form>
     {% if !signed_in %}
     <div class="card">
         <p>You can browse family picks now. Connect Google Play for live results and to add apps.</p>
@@ -20,17 +26,13 @@
         {% for topic in topics %}<a href="/apps/play/new?collection={{ topic.0 }}" {% if collection == topic.0 && query.is_empty() %}aria-current="page"{% endif %}>{{ topic.1 }}</a>{% endfor %}
     </nav>
     {% if signed_in %}
-    <div class="catalog-interests">Explore an interest:
+    <details class="store-suggestions"><summary>Search ideas</summary><div class="catalog-interests">
         <a href="/apps/play/new?q=coding+for+kids">Coding</a>
         <a href="/apps/play/new?q=astronomy">Space</a>
         <a href="/apps/play/new?q=animal+games">Animals</a>
         <a href="/apps/play/new?q=language+learning">Languages</a>
-    </div>
+    </div></details>
     {% endif %}
-    <form method="get" action="/apps/play/new" class="store-search">
-        <input type="search" name="q" value="{{ query }}" placeholder="Try astronomy, drawing or logic puzzles…" aria-label="Search apps by interest or name" required>
-        <button type="submit" class="button-small">Search</button>
-    </form>
     <p id="browse-status" role="status" aria-live="polite"></p>
     {% if load_live %}<noscript><p><a href="/apps/play/new?live=true&amp;collection={{ collection }}">Show live Google Play listings</a></p></noscript>{% endif %}
     {% if found.is_none() %}

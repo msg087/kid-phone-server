@@ -12,6 +12,18 @@
     }
 
     function setupTheme() {
+        var menu = document.querySelector(".theme-menu");
+        if (menu) {
+            document.addEventListener("click", event => {
+                if (!menu.contains(event.target)) menu.open = false;
+            });
+            document.addEventListener("keydown", event => {
+                if (event.key === "Escape" && menu.open) {
+                    menu.open = false;
+                    menu.querySelector("summary").focus();
+                }
+            });
+        }
         var saved;
         try { saved = localStorage.getItem("kids-mdm-theme"); } catch (_) {}
         applyTheme(saved === "light" || saved === "dark" ? saved : "system");
@@ -57,10 +69,14 @@
         controls.after(panelGroup);
         Array.prototype.slice.call(page.children).forEach(function (node) {
             var group = node.dataset && node.dataset.deviceSection;
-            if (group && panels[group]) panels[group].appendChild(node);
+            if (group && panels[group]) {
+                if (node.querySelector("#apps")) panels[group].prepend(node);
+                else panels[group].appendChild(node);
+            }
         });
         function sectionForHash() {
-            var id = decodeURIComponent(location.hash.slice(1));
+            var id;
+            try { id = decodeURIComponent(location.hash.slice(1)); } catch (_) { return null; }
             if (!id) return null;
             var target = document.getElementById(id);
             var panel = target && target.closest("[data-device-panel]");
@@ -73,23 +89,53 @@
                 panels[item].hidden = !active;
                 controls.querySelector('[data-device-tab="' + item + '"]').setAttribute("aria-pressed", String(active));
             });
-            try { sessionStorage.setItem("kids-mdm-device-section", name); } catch (_) {}
+            var current = controls.querySelector('[aria-pressed="true"]');
+            if (controls.scrollWidth > controls.clientWidth) {
+                controls.scrollLeft = current.offsetLeft - controls.offsetLeft -
+                    (controls.clientWidth - current.offsetWidth) / 2;
+            }
             if (fromHash && location.hash) {
                 var target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
                 if (target) setTimeout(function () { target.scrollIntoView({ block: "start" }); }, 0);
             }
         }
         controls.querySelectorAll("[data-device-tab]").forEach(function (tab) {
-            tab.addEventListener("click", function () { select(tab.dataset.deviceTab, false); });
+            tab.addEventListener("click", function () {
+                var name = tab.dataset.deviceTab;
+                if (panels[name].hidden) history.pushState(null, "", "#" + panels[name].id);
+                select(name, false);
+                window.scrollTo(0, 0);
+            });
         });
         window.addEventListener("hashchange", function () {
             var section = sectionForHash();
-            if (section) select(section, true);
+            select(section || "overview", Boolean(section && !location.hash.startsWith("#device-section-")));
         });
-        var saved;
-        try { saved = sessionStorage.getItem("kids-mdm-device-section"); } catch (_) {}
         var deepSection = sectionForHash();
-        select(deepSection || saved || "overview", Boolean(deepSection));
+        select(deepSection || "overview", Boolean(deepSection && !location.hash.startsWith("#device-section-")));
+    }
+
+    function setupSettingsSearch() {
+        const field = document.querySelector(".settings-search");
+        if (!field) return;
+        field.hidden = false;
+        const input = field.querySelector("input");
+        const groups = document.querySelectorAll(".settings-groups section");
+        function filter() {
+            const query = input.value.trim().toLowerCase();
+            for (const group of groups) {
+                const heading = group.querySelector("h2").textContent;
+                for (const link of group.querySelectorAll("a")) {
+                    link.hidden = !(heading + " " + link.textContent).toLowerCase().includes(query);
+                }
+                group.hidden = !group.querySelector("a:not([hidden])");
+            }
+            document.querySelector(".parent-settings [role=status]").hidden =
+                !!document.querySelector(".settings-groups section:not([hidden])");
+        }
+        input.addEventListener("input", filter);
+        window.addEventListener("pageshow", filter);
+        filter();
     }
 
     function setupAppFilters() {
@@ -115,5 +161,11 @@
         apply();
     }
 
-    document.addEventListener("DOMContentLoaded", function () { setupTheme(); observeHeader(); setupDeviceSections(); setupAppFilters(); });
+    document.addEventListener("DOMContentLoaded", function () {
+        setupTheme();
+        observeHeader();
+        setupDeviceSections();
+        setupAppFilters();
+        setupSettingsSearch();
+    });
 }());
