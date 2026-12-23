@@ -568,8 +568,9 @@ pub async fn status(
         .and_then(|apps| serde_json::to_string(apps).ok());
 
     if let Some(usage) = &report.network_usage {
-        if !usage.valid() { return StatusCode::BAD_REQUEST.into_response(); }
-        if sqlx::query("INSERT INTO device_network_reports(device_id,report) VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET report=excluded.report,received_at=CURRENT_TIMESTAMP")
+        if !usage.valid() {
+            tracing::warn!(device_id = device.id, "ignored invalid network usage snapshot");
+        } else if sqlx::query("INSERT INTO device_network_reports(device_id,report) VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET report=excluded.report,received_at=CURRENT_TIMESTAMP")
             .bind(device.id).bind(serde_json::to_string(usage).unwrap_or_default()).execute(&state.db).await.is_err() {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
@@ -644,6 +645,7 @@ pub async fn status(
         .await
         .ok();
     if let Err(status) = store_compliance(&state, device.id, &report).await {
+        tracing::warn!(device_id = device.id, %status, "could not save device compliance");
         return status.into_response();
     }
 
@@ -752,22 +754,13 @@ async fn store_compliance(
                 .ok_or(StatusCode::BAD_REQUEST)
         })
         .transpose()?;
-    let failures = report
-        .control_failures
-        .as_ref()
-        .map(|items| {
-            (items.len() <= 64
-                && items.iter().all(|f| {
-                    f.control.len() <= 80
-                        && f.reason.len() <= 500
-                        && !f.control.chars().any(char::is_control)
-                        && !f.reason.chars().any(char::is_control)
-                }))
-            .then(|| serde_json::to_string(items).ok())
-            .flatten()
-            .ok_or(StatusCode::BAD_REQUEST)
-        })
-        .transpose()?;
+    let failures = report.control_failures.as_deref().map(|items| {
+        let rows = bounded_control_failures(items);
+        if rows.len() != items.len() || rows.last().is_some_and(|r| r.control == "incomplete_diagnostics") {
+            tracing::warn!(device_id, received = items.len(), "incomplete control diagnostics");
+        }
+        serde_json::to_string(&rows).expect("control strings serialize")
+    });
     let result = sqlx::query("INSERT INTO device_capabilities(device_id, launcher_policy_v2, durable_commands_v1, online_wipe_v1, sdk_int, abi_json, build_fingerprint, capabilities_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, datetime('now')) ON CONFLICT(device_id) DO UPDATE SET launcher_policy_v2=excluded.launcher_policy_v2, durable_commands_v1=excluded.durable_commands_v1, online_wipe_v1=excluded.online_wipe_v1, sdk_int=excluded.sdk_int, abi_json=excluded.abi_json, build_fingerprint=excluded.build_fingerprint, updated_at=excluded.updated_at")
         .bind(device_id).bind(report.launcher_policy_v2).bind(report.durable_commands_v1).bind(report.online_wipe_v1).bind(sdk).bind(abis).bind(build).execute(&state.db).await;
     if result.is_err() {
@@ -789,6 +782,25 @@ async fn store_compliance(
 }
 
 pub const MAX_PERMISSION_RESULTS: usize = 200;
+
+// Launcher reports up to 100 controls plus permission failures and lock-task state.
+// Keys can include both a package and a permission. Reasons are 500 Kotlin chars,
+// not 500 UTF-8 bytes. Invalid diagnostics must never turn into a clean report.
+fn bounded_control_failures(items: &[crate::models::ControlFailureReport]) -> Vec<crate::models::ControlFailureReport> {
+    const LIMIT: usize = MAX_PERMISSION_RESULTS + 101;
+    let mut rows: Vec<_> = items.iter().take(LIMIT)
+        .filter(|f| is_bounded_report_text(&f.control, 1024, false)
+            && is_bounded_report_text(&f.reason, 2000, true))
+        .cloned()
+        .collect();
+    if rows.len() < items.len() {
+        rows.push(crate::models::ControlFailureReport {
+            control: "incomplete_diagnostics".into(),
+            reason: format!("{} additional results could not be displayed.", items.len() - rows.len()),
+        });
+    }
+    rows
+}
 
 /// Keeps status payloads bounded before they are persisted. An explicitly empty
 /// array is a legitimate current snapshot; a non-empty array with no valid rows
@@ -844,6 +856,20 @@ fn is_bounded_report_text(value: &str, max_len: usize, allow_empty: bool) -> boo
 mod permission_result_tests {
     use super::validated_permission_results;
     use crate::models::PermissionResultReport;
+
+    #[test]
+    fn large_or_malformed_diagnostics_stay_bounded_and_never_look_clean() {
+        let mut item = crate::models::ControlFailureReport {
+            control: "package_hidden".into(),
+            reason: "測".repeat(500),
+        };
+        assert_eq!(super::bounded_control_failures(&vec![item.clone(); 100]).len(), 100);
+        let rows = super::bounded_control_failures(&vec![item.clone(); 500]);
+        assert_eq!(rows.len(), 302);
+        assert_eq!(rows.last().unwrap().control, "incomplete_diagnostics");
+        item.reason = "broken\nrecord".into();
+        assert_eq!(super::bounded_control_failures(&[item])[0].control, "incomplete_diagnostics");
+    }
 
     #[test]
     fn omitted_permission_results_do_not_request_a_snapshot_replacement() {

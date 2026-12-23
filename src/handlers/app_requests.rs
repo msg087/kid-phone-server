@@ -511,7 +511,18 @@ mod tests {
         let state_value:String=sqlx::query_scalar("SELECT installation_state FROM app_requests WHERE id=1").fetch_one(&db).await.unwrap();
         assert_eq!(state_value,"installed_other_source");
         inventory[0].installer_package=Some("com.android.vending".into());
-        reconcile_play_inventory(&state,1,&inventory).await.unwrap();
+        // A hidden game's package-qualified diagnostic must not break the whole heartbeat.
+        let device = sqlx::query_as("SELECT * FROM devices WHERE id=1").fetch_one(&db).await.unwrap();
+        let control = "package_access:com.iz.coloring.games.kids.drawing.color.book.painting.learning.baby.toddlers";
+        let report = serde_json::from_value(serde_json::json!({
+            "lock_reason":"NONE", "kiosk_engaged":true, "installed_apps":inventory,
+            "control_failures":[{"control":control,"reason":"suspension readback unavailable"}]
+        })).unwrap();
+        let response = crate::handlers::device_api::status(
+            State(state.clone()), Extension(crate::security::AuthedDevice(device)), axum::Json(report)
+        ).await.into_response();
+        assert_eq!(response.status(),StatusCode::NO_CONTENT);
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT json_extract(control_failures_json,'$[0].control') FROM device_compliance WHERE device_id=1").fetch_one(&db).await.unwrap(),control);
         assert_eq!(sqlx::query_scalar::<_,String>("SELECT installation_state FROM app_requests WHERE id=1").fetch_one(&db).await.unwrap(),"installed");
         sqlx::query("INSERT INTO device_catalog_blocks(device_id,package_name) VALUES(1,'com.lego.supermario')").execute(&db).await.unwrap();
         assert_eq!(retry_install(State(state.clone()),Path(1),Extension(CurrentAdmin(admin))).await.status(),StatusCode::CONFLICT);

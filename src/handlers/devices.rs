@@ -377,6 +377,30 @@ struct ComplianceReport {
 }
 
 impl ComplianceReport {
+    fn older_than(&self, status: &Option<DeviceStatus>) -> bool {
+        status.as_ref().is_some_and(|s| s.reported_at > self.reported_at)
+    }
+
+    fn issue_groups(&self) -> std::collections::BTreeMap<&str, Vec<&ControlFailureReport>> {
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for failure in self.failures().unwrap_or_default() {
+            if failure.unmanaged_grant().is_some() {
+                continue;
+            }
+            let label = match failure.control.as_str() {
+                "package_hidden" | "package_suspension" => "App visibility and suspension",
+                key if key.starts_with("package_access:") => "App visibility and suspension",
+                "uninstall_block" => "Uninstall protection",
+                "play_foreground_containment" => "Google Play containment",
+                "incomplete_diagnostics" => "Incomplete report",
+                key if key.contains(":android.permission.") => "Permission rules",
+                key => key,
+            };
+            groups.entry(label).or_default().push(failure);
+        }
+        groups
+    }
+
     fn unmanaged_grants(&self) -> std::collections::BTreeMap<&str, Vec<&str>> {
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
         for failure in self.failures().unwrap_or_default() {
@@ -1686,9 +1710,18 @@ mod compliance_tests {
             .bind(r#"[{"control":"com.android.settings:android.permission.CAMERA","reason":"grant_state=0 granted=true"},{"control":"com.android.settings:android.permission.READ_CONTACTS","reason":"grant_state=0 granted=true"},{"control":"package_suspension","reason":"other failure"}]"#)
             .execute(&db).await.unwrap();
         let grouped = page(&state, 1).await;
+        assert!(grouped.contains("<details><summary>Older permission records"));
+        assert!(grouped.contains("<details><summary>App visibility and suspension · 1"));
         assert!(grouped.contains("Android Settings · 2 still granted"));
         assert!(grouped.contains("android.permission.CAMERA"));
         assert!(grouped.contains("other failure"));
+        sqlx::query("UPDATE device_compliance SET control_failures_json=? WHERE device_id=1")
+            .bind(r#"[{"control":"com.android.settings:android.permission.CAMERA","reason":"grant_state=0 granted=true"}]"#)
+            .execute(&db).await.unwrap();
+        let legacy = page(&state, 1).await;
+        assert!(legacy.contains("Older permission records"));
+        assert!(!legacy.contains("reported problems applying"));
+        assert!(!legacy.contains("No control failures were reported"));
         for (json, expected) in [
             (None, "did not include control failure details"),
             (Some("[]"), "No control failures were reported"),
