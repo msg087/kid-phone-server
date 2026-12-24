@@ -16,8 +16,8 @@
             <p class="subtitle">{{ app.0 }}</p></div>
         </div>
         <a href="https://play.google.com/store/apps/details?id={{ app.0 }}">Check listing on Google Play ↗</a>
-        <details class="share-choice">
-        <summary>List in kids’ store<small>Kids choose whether to install it.</small></summary>
+        <section class="family-share">
+        <h2>Add to kids’ store · Whole family</h2>
         <form method="post" action="/apps/play/list">
             <input type="hidden" name="package_name" value="{{ app.0 }}">
             <label>App name <input type="text" name="name" value="{{ app.1 }}" maxlength="120" required></label>
@@ -32,30 +32,12 @@
                 </select>
             </label>
             {% endif %}
-            <p>Listing preapproves the app but installs nothing. If a child taps Install for a Google Play app, you’ll get a link in your inbox to finish on Google Play.</p>
-            <button type="submit">Add to kids’ store</button>
+            <p>Preapprove for all eligible tablets, including future ones. Kids choose when to install. Device blocks still apply.</p>
+            <button type="submit">Add to kids’ store for everyone</button>
         </form>
-        </details>
-        <details class="share-choice">
-        <summary>Approve for one device<small>Confirm installation on Google Play.</small></summary>
-        {% if !play_devices.is_empty() %}
-        <form method="post" action="/apps/play/approve">
-            <input type="hidden" name="package_name" value="{{ app.0 }}">
-            {% if app.0 == app.1 %}
-            <label>App name in your library<input name="name" value="{{ app.1 }}" maxlength="120" required></label>
-            {% else %}<input type="hidden" name="name" value="{{ app.1 }}">{% endif %}
-            <label>Approve for
-                <select required name="device_id">
-                    <option value="">Choose a device</option>
-                    {% for device in play_devices %}<option value="{{ device.0 }}">{{ device.1 }}</option>{% endfor %}
-                </select>
-            </label>
-            <p>Choose the same device on Google Play to confirm installation. Track progress in <a href="/apps/requests">Requests</a>.</p>
-            <button type="submit">Approve &amp; open Google Play ↗</button>
-        </form>
-        {% else %}
-        <p>To approve through Play, enable Google Play compatibility under <a href="/devices">Device → Controls</a> on an enrolled device.</p>
-        {% endif %}
+        </section>
+        <details class="share-choice"><summary>Install on one device instead</summary>
+        {% include "partials/catalog_install.html" %}
         </details>
         <details class="share-choice"><summary>Save for later<small>Keep a bookmark in the parent app.</small></summary>
         <form method="post" action="/apps/saved">
@@ -81,8 +63,8 @@
                 </label>
                 {% if let Some(id) = app.track %}<a href="/apps/tracked/{{ id }}">{{ app.download_status }} · Details</a>
                 {% else %}<small>{{ app.download_status }}</small>{% endif %}
-                <a class="button-small" href="/apps/saved?package={{ app.package_name }}">Review</a>
-                <button class="button-small button-secondary" form="remove-{{ loop.index }}" aria-label="Remove {{ app.title }} from saved apps">Remove</button>
+                <a class="button-small" href="/apps/saved?package={{ app.package_name }}">Install or list</a>
+                <button class="button-small button-secondary saved-remove" form="remove-{{ loop.index }}" title="Remove from saved apps" aria-label="Remove {{ app.title }} from saved apps">×</button>
             </div>
         {% endfor %}
         </div>

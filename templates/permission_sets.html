@@ -2,26 +2,33 @@
 {% include "partials/app_header.html" %}
 <main class="container permissions-page">
 <a href="/devices/{{ id }}#device-section-applications">‹ Device apps</a><h1>{{ title }}</h1>
-<nav class="library-links"><a href="#assign-sets">Assign apps</a><a href="#edit-sets">Edit sets</a><a href="/devices/{{ id }}/permissions/advanced">Advanced</a></nav>
+<nav class="library-links"><a href="#assign-sets">Apps</a><a href="#edit-sets">Profiles</a><a href="/devices/{{ id }}/permissions/advanced">Advanced</a></nav>
 <form method="post" class="card">
-<h2>Permission sets {% if enabled %}· On{% else %}· Off{% endif %}</h2>
-<p class="subtitle">{% if enabled %}Sets replace advanced app rules. Unassigned apps, including new installs, default to <strong>Deny all</strong>.{% else %}Advanced rules are active. Prepare sets and assign apps before switching on.{% endif %}</p>
+<h2>Permission profiles {% if enabled %}· On{% else %}· Off{% endif %}</h2>
+<p class="subtitle">{% if enabled %}Profiles replace advanced app rules. Apps default to deny unless a profile or an individual exception allows access.{% else %}Advanced rules are active. Prepare profiles and exceptions before switching on.{% endif %}</p>
 <details><summary>{% if enabled %}Switch to advanced rules{% else %}Turn on permission sets{% endif %}</summary>
-<p>Sets allow only the permissions you select. Unassigned apps, including new installs, get no runtime permissions. Device camera and microphone blocks still apply.</p>
+<p>Individual exceptions take priority over profiles. Device camera and microphone blocks still apply.</p>
 {% if enabled %}<button name="action" value="disable">Switch back to advanced rules</button>
 {% else %}<button name="action" value="enable">Enable sets &amp; deny everything else</button>{% endif %}</details>
 </form>
-<section class="card" id="edit-sets"><h2>Edit sets</h2>
+<section class="card" id="edit-sets"><h2>Profiles</h2>
+{% if sets.len() < 64 %}
+<details class="permission-details"><summary>＋ Add profile</summary>
+<form method="post"><label>Profile name <input name="name" maxlength="60" required placeholder="e.g. Learning games"></label>
+<fieldset><legend>Allow these permissions</legend><input type="search" data-permission-search placeholder="Find a permission" aria-label="Find a permission">{% for p in permissions %}<label class="checkbox-row"><input type="checkbox" name="perm:{{ p.0 }}"> {{ p.1 }}</label>{% endfor %}</fieldset>
+<button name="action" value="create">Create profile</button></form></details>
+{% endif %}
 {% for set in sets %}<details class="permission-details"><summary>{{ set.name }} · {{ set.allowed.len() }} allowed</summary>
 <form method="post"><input type="hidden" name="slot" value="{{ set.slot }}"><label>Set name <input name="name" maxlength="60" required value="{{ set.name }}"></label>
-<fieldset><legend>Allow these permissions</legend>{% for p in permissions %}<label class="checkbox-row"><input type="checkbox" name="perm:{{ p.0 }}"{% if set.allowed.contains(p.0.as_str()) %} checked{% endif %}> {{ p.1 }}</label>{% endfor %}</fieldset><button name="action" value="set">Save set</button></form></details>{% endfor %}
+<fieldset><legend>Allow these permissions</legend><input type="search" data-permission-search placeholder="Find a permission" aria-label="Find a permission">{% for p in permissions %}<label class="checkbox-row"><input type="checkbox" name="perm:{{ p.0 }}"{% if set.allowed.contains(p.0.as_str()) %} checked{% endif %}> {{ p.1 }}</label>{% endfor %}</fieldset><button name="action" value="set">Save profile</button></form></details>{% endfor %}
 </section>
 <section class="card"><h2>Assign apps</h2>
 {% if apps.is_empty() %}<p>Waiting for an app inventory from this device.</p>{% else %}
 <form method="post" id="assign-sets"><label>Find apps <input type="search" id="set-search" placeholder="App name or package"></label>
-<div class="set-apps">{% for app in apps %}<label class="checkbox-row" data-app-row id="package-{{ app.package }}" title="{{ app.package }}"><input type="checkbox" name="app:{{ app.package }}"><span>{{ app.label }}</span><small>{{ app.set }}</small></label>{% endfor %}</div>
+<div class="set-apps">{% for app in apps %}<div class="profile-app" data-app-row id="package-{{ app.package }}" title="{{ app.package }}"><label class="checkbox-row"><input type="checkbox" name="app:{{ app.package }}"><span>{{ app.label }}<small>{{ app.set }}{% if app.exceptions > 0 %} · {{ app.exceptions }} exceptions{% endif %}</small></span></label>{% if app.installed %}<a href="/devices/{{ id }}/permissions/app/{{ app.package }}" aria-label="Edit permissions for {{ app.label }}">Edit</a>{% endif %}</div>{% endfor %}</div>
 <p id="set-count" role="status"></p>
-<label>Set for selected apps <select name="slot"><option value="0">Deny all</option>{% for set in sets %}<option value="{{ set.slot }}">{{ set.name }}</option>{% endfor %}</select></label>
+<label>Profile for selected apps <select name="slot" required><option value="">Choose a profile</option><option value="0">Deny all · clear exceptions</option>{% for set in sets %}<option value="{{ set.slot }}">{{ set.name }}</option>{% endfor %}</select></label>
+<label class="checkbox-row"><input type="checkbox" name="clear_exceptions">Clear individual exceptions when assigning a profile</label>
 <button name="action" value="assign">Save assignments</button></form>{% endif %}
 </section><a href="/devices/{{ id }}/permissions/advanced">Advanced rules, hardware switches &amp; phone results</a>
-</main><script src="/static/permission-sets.js" defer></script></body></html>
+</main><script src="/static/permission-sets.js?v=2" defer></script></body></html>

@@ -214,6 +214,12 @@ pub struct BannedIp {
 
 #[derive(sqlx::FromRow, Clone)]
 pub struct TrackedApp {
+    #[sqlx(default)]
+    pub mdm_result: String,
+    #[sqlx(default)]
+    pub play_result: String,
+    #[sqlx(default)]
+    pub compatibility_note: String,
     pub installation_source: String,
     pub id: i64,
     pub family_catalog: bool,
@@ -518,6 +524,7 @@ pub struct PolicyResponse {
     pub bedtime_end_minutes: Option<i64>,
     pub kiosk_desired: bool,
     pub lock_task_features: i64,
+    pub kiosk_pause_until_ms: i64,
     pub override_pin_hash: Option<String>,
     pub override_pin_salt: Option<String>,
     pub quick_controls_mask: i64,

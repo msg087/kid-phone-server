@@ -13,10 +13,18 @@
         const state = filter.value;
         let shown = 0;
         for (const card of cards) {
-            const visible = (state === 'all' || card.dataset.state === state) &&
+            const visible = (state === 'all' || card.dataset.state === state ||
+                state === 'MDM ' + card.dataset.mdm.toLowerCase() ||
+                state === 'Play ' + card.dataset.play.toLowerCase()) &&
                 index.get(card).includes(needle);
             card.hidden = !visible;
             if (visible) shown++;
+        }
+        for (const section of grid.querySelectorAll('.app-section')) {
+            const n = section.querySelectorAll('[data-catalog-card]:not([hidden])').length;
+            section.hidden = n === 0;
+            section.querySelector('[data-section-count]').textContent = n;
+            if (n && (needle || state !== 'all')) section.open = true;
         }
         empty.hidden = shown !== 0;
         count.textContent = `${shown} of ${cards.length} apps`;

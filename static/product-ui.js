@@ -180,6 +180,7 @@
             var selected = row.elements.selected.checked;
             var status = row.querySelector(".app-status");
             if (value === "installed") return row.dataset.onPhone === "true";
+            if (value === "paused") return !!row.querySelector("[data-pause-label]:not([hidden])");
             if (value === "available") return row.dataset.onPhone !== "true" && row.dataset.blocked !== "true" && row.dataset.removing !== "true";
             if (value === "blocked") return row.dataset.blocked === "true" ||
                 (row.dataset.onPhone === "true" && row.dataset.removing !== "true" && !selected);
@@ -188,7 +189,7 @@
         }
         const search = document.querySelector('[data-app-search]');
         const empty = document.querySelector('[data-app-empty]');
-        const rows = Array.from(list.children, row => {
+        const rows = Array.from(list.querySelectorAll('.device-app-cards > *'), row => {
             const editable = row.matches('[data-app-row]');
             const text = editable ? row.querySelector('[data-app-name]').textContent + ' ' +
                 row.elements.package_name.value : row.textContent;
@@ -202,6 +203,12 @@
                 if (!row.hidden) shown++;
             }
             empty.hidden = shown !== 0;
+            for (const section of list.querySelectorAll('.app-section')) {
+                const n = section.querySelectorAll('.device-app-cards > :not([hidden])').length;
+                section.hidden = n === 0;
+                section.querySelector('[data-section-count]').textContent = n;
+                if (n && (term || filter.value !== 'all')) section.open = true;
+            }
         }
         filter.addEventListener("change", apply);
         search.addEventListener('input', apply);

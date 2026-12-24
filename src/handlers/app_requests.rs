@@ -276,6 +276,66 @@ pub struct ListingApproval {
     package_name: String,
     device_id: i64,
     name: String,
+    installation_source: Option<String>,
+    tracked_app_id: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct InstallTarget {
+    pub id: i64,
+    pub name: String,
+    pub play: bool,
+    pub installed: bool,
+    pub restricted: bool,
+}
+
+pub(super) struct InstallOptions {
+    pub package: String,
+    pub title: String,
+    pub track: Option<i64>,
+    pub mdm: bool,
+    pub targets: Vec<InstallTarget>,
+}
+
+pub(super) async fn install_options(
+    db: &sqlx::SqlitePool, package: &str, title: &str,
+) -> Result<Option<InstallOptions>, sqlx::Error> {
+    if !super::google_play::valid_bookmark(package) { return Ok(None); }
+    let mut conn = db.acquire().await?;
+    let rows = sqlx::query_as::<_, (i64,bool,bool)>(
+        "SELECT id, enabled AND NOT is_launcher, source_type='play' OR latest_release_id IS NOT NULL
+         FROM tracked_apps WHERE package_name=? LIMIT 2",
+    ).bind(package).fetch_all(&mut *conn).await?;
+    let (track, mdm) = match rows.as_slice() {
+        [] => (None, true),
+        [(id, true, ready)] => (Some(*id), *ready),
+        _ => return Ok(None),
+    };
+    Ok(Some(InstallOptions {
+        package: package.into(), title: title.into(), track, mdm,
+        targets: install_targets(&mut conn, package, None).await?,
+    }))
+}
+
+// Read the same eligibility information for rendering and again under the approval lock.
+pub(super) async fn install_targets(
+    conn: &mut sqlx::SqliteConnection, package: &str, device: Option<i64>,
+) -> Result<Vec<InstallTarget>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id,d.name,p.google_play_compatibility AS play,
+            EXISTS(SELECT 1 FROM json_each((SELECT installed_apps_json FROM device_status
+                WHERE device_id=d.id AND installed_apps_json IS NOT NULL
+                ORDER BY reported_at DESC,id DESC LIMIT 1)) i
+                WHERE json_extract(i.value,'$.package_name')=?
+                AND COALESCE(json_extract(i.value,'$.installed'),1)) AS installed,
+            (EXISTS(SELECT 1 FROM device_catalog_blocks WHERE device_id=d.id AND package_name=?)
+             OR EXISTS(SELECT 1 FROM device_pending_uninstalls WHERE device_id=d.id AND package_name=?)
+             OR EXISTS(SELECT 1 FROM app_requests WHERE device_id=d.id AND package_name=? AND status='denied')) AS restricted
+         FROM devices d JOIN device_policy p ON p.device_id=d.id
+         WHERE d.enrolled_at IS NOT NULL AND p.policy_state='active' AND (? IS NULL OR d.id=?)
+         ORDER BY d.name COLLATE NOCASE,d.id",
+    ).bind(package).bind(package).bind(package).bind(package).bind(device).bind(device)
+        .fetch_all(conn).await
 }
 
 /// A parent may initiate the same private approval as a child request. The temporary
@@ -286,20 +346,27 @@ pub async fn approve_listing(
 ) -> axum::response::Response {
     let package = &listing.package_name;
     let name = listing.name.trim();
-    if !super::google_play::valid_bookmark(package) ||
+    let method = listing.installation_source.as_deref().unwrap_or("google_play");
+    if !valid_source(method) || !super::google_play::valid_bookmark(package) ||
         name.is_empty() || name.chars().count() > 255 || name.chars().any(char::is_control) {
         return (StatusCode::BAD_REQUEST, "Choose a valid Google Play app.").into_response();
     }
     let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let target = match install_targets(&mut tx, package, Some(listing.device_id)).await {
+        Ok(mut rows) => rows.pop(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    if !target.is_some_and(|t| !t.restricted && !t.installed && (method != "google_play" || t.play)) {
+        return (StatusCode::CONFLICT, "Check device access, existing installation and Google Play compatibility.").into_response();
+    }
     let eligible = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM device_policy p JOIN devices d ON d.id=p.device_id
-           WHERE p.device_id=? AND d.enrolled_at IS NOT NULL AND p.policy_state='active'
-             AND p.google_play_compatibility=1)
-         AND NOT EXISTS(SELECT 1 FROM tracked_apps WHERE package_name=? AND (is_launcher OR NOT enabled))
-         AND (SELECT count(*) FROM tracked_apps WHERE package_name=?) <= 1",
-    ).bind(listing.device_id).bind(package).bind(package).fetch_one(&mut *tx).await;
+        "SELECT count(*) <= 1 AND count(*) FILTER (WHERE is_launcher OR NOT enabled
+             OR (?='mdm_server' AND source_type!='play' AND latest_release_id IS NULL))=0
+             AND (? IS NULL OR max(id)=?)
+         FROM tracked_apps WHERE package_name=?",
+    ).bind(method).bind(listing.tracked_app_id).bind(listing.tracked_app_id).bind(package).fetch_one(&mut *tx).await;
     if !matches!(eligible, Ok(true)) {
         return (StatusCode::CONFLICT, "Check the device’s Google Play settings and the app’s library status.").into_response();
     }
@@ -309,15 +376,33 @@ pub async fn approve_listing(
          RETURNING id,status,installation_source",
     ).bind(listing.device_id).bind(package).bind(name).fetch_one(&mut *tx).await;
     let Ok((id, status, source)) = row else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    if status == "approved" && source == "google_play" {
+    if status == "approved" && source == method {
         drop(tx);
+        if method == "mdm_server" {
+            let _ = state.command_notify.send(listing.device_id);
+            return Redirect::to("/apps/requests").into_response();
+        }
         return retry_install(State(state), Path(id), Extension(admin)).await;
     }
-    if status != "pending" {
+    let id = if status == "approved" && listing.tracked_app_id.is_some() {
+        // An explicit change of delivery method starts a new notification cycle.
+        let replaced: Result<i64,sqlx::Error> = async {
+            sqlx::query("UPDATE parent_events SET actionable_state='resolved' WHERE device_id=? AND event_id IN (?,?)")
+                .bind(listing.device_id).bind(format!("request-{id}-app_request_created"))
+                .bind(format!("request-{id}-app_request_decided")).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM app_requests WHERE id=?").bind(id).execute(&mut *tx).await?;
+            sqlx::query_scalar("INSERT INTO app_requests(device_id,package_name,title,developer) VALUES(?,?,?,'') RETURNING id")
+                .bind(listing.device_id).bind(package).bind(name).fetch_one(&mut *tx).await
+        }.await;
+        let Ok(new_id) = replaced else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+        new_id
+    } else if status == "pending" {
+        id
+    } else {
         return (StatusCode::CONFLICT, "This app already has a decision. Manage its access from the device’s Apps tab.").into_response();
-    }
+    };
     apply_decision(state, tx, id, DecideForm {
-        decision: "approve".into(), installation_source: Some("google_play".into()), source_scope: None,
+        decision: "approve".into(), installation_source: Some(method.into()), source_scope: None,
     }, Decision::ApproveForPhone).await
 }
 

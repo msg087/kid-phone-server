@@ -1185,6 +1185,7 @@ fn random_label() -> String {
 #[derive(Template)]
 #[template(path = "apps_list.html")]
 struct AppsListTemplate {
+    preinstalled: std::collections::HashSet<String>,
     title: String,
     pending_requests: Option<i64>,
     review_count: usize,
@@ -1194,6 +1195,9 @@ struct AppsListTemplate {
 }
 
 impl AppsListTemplate {
+    fn category(&self, app: &TrackedApp) -> &'static str {
+        app_category(&app.package_name, app.is_launcher, self.preinstalled.contains(&app.package_name))
+    }
     fn status(&self, app: &TrackedApp) -> &'static str {
         if app.enabled && !app.has_pending() && self.play_only.contains(&app.id) {
             "Google Play"
@@ -1201,6 +1205,38 @@ impl AppsListTemplate {
             app.library_status()
         }
     }
+}
+
+pub(super) fn app_category(package: &str, launcher: bool, preinstalled: bool) -> &'static str {
+    if launcher || matches!(package, "com.kidslauncher.mdm" | "com.kidsmdm.browser" | "com.kidsmdm.parent" | "dev.privateappstore") {
+        "Family tools"
+    } else if preinstalled {
+        "Preinstalled"
+    } else {
+        "Other apps"
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct CompatibilityForm {
+    mdm_result: String,
+    play_result: String,
+    note: String,
+}
+
+pub async fn save_compatibility(
+    State(state): State<AppState>, Path(id): Path<i64>, Form(form): Form<CompatibilityForm>,
+) -> Result<Redirect, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    if [&form.mdm_result, &form.play_result].iter().any(|s| !matches!(s.as_str(), "Untested" | "Works" | "Failed"))
+        || form.note.chars().count() > 500 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let result = sqlx::query("UPDATE tracked_apps SET mdm_result=?,play_result=?,compatibility_note=? WHERE id=?")
+        .bind(form.mdm_result).bind(form.play_result).bind(form.note.trim()).bind(id)
+        .execute(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if result.rows_affected() == 0 { return Err(StatusCode::NOT_FOUND); }
+    Ok(Redirect::to(&format!("/apps/tracked/{id}#compatibility")))
 }
 
 /// The Apps tab - one card per tracked app, whatever its source (including
@@ -1219,10 +1255,12 @@ pub async fn list_apps(State(state): State<AppState>) -> impl IntoResponse {
            ORDER BY reported_at DESC,id DESC LIMIT 1) ORDER BY d.name COLLATE NOCASE",
     ).fetch_all(&state.db).await.unwrap_or_default();
     let mut reported_on = HashMap::<String, Vec<String>>::new();
+    let mut preinstalled = std::collections::HashSet::new();
     for (device, json) in inventories {
         if let Ok(apps) = serde_json::from_str::<Vec<crate::models::InstalledApp>>(&json) {
-            for app in apps.into_iter().filter(|app| app.installed) {
-                reported_on.entry(app.package_name).or_default().push(device.clone());
+            for app in apps {
+                if app.preinstalled { preinstalled.insert(app.package_name.clone()); }
+                if app.installed { reported_on.entry(app.package_name).or_default().push(device.clone()); }
             }
         }
     }
@@ -1233,6 +1271,7 @@ pub async fn list_apps(State(state): State<AppState>) -> impl IntoResponse {
     ).fetch_all(&state.db).await.unwrap_or_default().into_iter().collect();
     Html(
         AppsListTemplate {
+            preinstalled,
             play_only,
             reported_on,
             title: "Apps".to_string(),
@@ -1347,6 +1386,7 @@ pub async fn create_tracked_app(
 #[derive(Template)]
 #[template(path = "tracked_app_detail.html")]
 struct TrackedAppDetailTemplate {
+    install: Option<super::app_requests::InstallOptions>,
     title: String,
     app: TrackedApp,
     assignments: Vec<(i64, String, String)>,
@@ -1386,6 +1426,8 @@ async fn render_detail(
     ).bind(id).fetch_all(&state.db).await.unwrap_or_default();
     Html(
         TrackedAppDetailTemplate {
+            install: super::app_requests::install_options(&state.db, &app.package_name, &app.name)
+                .await.unwrap_or_default(),
             assignments,
             title: app.name.clone(),
             progress: check_progress(app.id),

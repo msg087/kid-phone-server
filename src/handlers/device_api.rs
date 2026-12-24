@@ -237,10 +237,13 @@ pub async fn policy(
             }
             app_groups.push(pause);
         }
+        let kiosk_pause_until_ms = sqlx::query_scalar("SELECT kiosk_pause_until_ms FROM device_policy WHERE device_id=?")
+            .bind(device.id).fetch_one(&mut *tx).await?;
         let dns_filter_version=compute_dns_filter_version_transaction(&state,&mut tx,device.id).await?;
         tx.commit().await?;
         let vpn_bypass_packages = policy.vpn_bypass_packages();
         Ok(PolicyResponse {
+            kiosk_pause_until_ms,
             network_firewall_enabled,
             network_rules,
             speaker_max: policy.speaker_max, wired_max: policy.wired_max, bluetooth_max: policy.bluetooth_max,
@@ -344,9 +347,13 @@ async fn permission_policy_for_device_transaction(
     if strict {
         let grants = sqlx::query_as::<_, (String,String)>("SELECT a.package_name,j.value FROM permission_set_assignments a JOIN resolved_permission_sets s USING(device_id,slot), json_each(s.allowed) j WHERE a.device_id=?")
             .bind(device_id).fetch_all(&mut **transaction).await?;
+        let exceptions = sqlx::query_as::<_, (String,String,String)>(
+            "SELECT package_name,permission,state FROM permission_set_exceptions WHERE device_id=?")
+            .bind(device_id).fetch_all(&mut **transaction).await?;
         let mut policy = permissions::compose_policy(PermissionState::Denied, camera_disabled, microphone_disabled,
-            permissions::RUNTIME_PERMISSIONS.iter().map(|p| (p.to_string(),PermissionState::Denied)), [],
-            grants.into_iter().map(|(pkg,p)| (pkg,p,PermissionState::Granted)));
+            permissions::RUNTIME_PERMISSIONS.iter().map(|p| (p.to_string(),PermissionState::Denied)),
+            grants.into_iter().map(|(pkg,p)| (pkg,p,PermissionState::Granted)),
+            exceptions.into_iter().filter_map(valid_app_permission_row));
         policy.deny_unlisted = true;
         return Ok(policy);
     }

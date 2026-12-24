@@ -1,0 +1,34 @@
+{% if let Some(options) = install %}
+<section id="install" class="catalog-install">
+    <h2>Install on a device</h2>
+    {% if options.targets.is_empty() %}
+    <p>No active enrolled devices. <a href="/devices">View devices</a></p>
+    {% else %}
+    <p class="subtitle">Choose a method to approve this app for that device only. For Google Play, select the same device again in Play. MDM delivery waits for a published APK.</p>
+    {% for target in options.targets %}
+    <form method="post" action="/apps/play/approve">
+        <input type="hidden" name="device_id" value="{{ target.id }}">
+        <input type="hidden" name="package_name" value="{{ options.package }}">
+        {% if let Some(id) = options.track %}<input type="hidden" name="tracked_app_id" value="{{ id }}">{% endif %}
+        <strong>{{ target.name }}</strong>
+        {% if target.restricted %}
+        <a href="/devices/{{ target.id }}#apps">Review access or removal</a>
+        {% else if target.installed %}
+        <a href="/devices/{{ target.id }}#apps">Installed · Manage</a>
+        {% else %}
+        {% if options.title == options.package && options.track.is_none() %}
+        <label>App name<input name="name" value="{{ options.title }}" maxlength="120" required></label>
+        {% else %}<input type="hidden" name="name" value="{{ options.title }}">{% endif %}
+        {% if options.mdm %}<button class="button-small" name="installation_source" value="mdm_server">Install via MDM</button>{% endif %}
+        {% if target.play %}
+        <button class="button-small button-secondary" name="installation_source" value="google_play">Open Google Play ↗</button>
+        {% else %}
+        <a href="/devices/{{ target.id }}#apps">Set up Google Play</a>
+        {% endif %}
+        {% endif %}
+    </form>
+    {% endfor %}
+    <p class="hint">Track installation in <a href="/apps/requests">Requests</a>. The tablet confirms when the app is installed.</p>
+    {% endif %}
+</section>
+{% endif %}

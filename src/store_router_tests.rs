@@ -92,6 +92,11 @@ fn router(state: AppState) -> Router {
         .route("/devices/{id}/apps/pause", post(handlers::app_groups::pause_app))
         .route("/devices/{id}/app-groups/learn-first", post(handlers::app_groups::learn_first))
         .route("/apps/play/new", get(handlers::google_play::add_form))
+        .route("/apps", get(handlers::tracked_apps::list_apps))
+        .route("/apps/tracked/{id}", get(handlers::tracked_apps::view_tracked_app))
+        .route("/apps/tracked/{id}/compatibility", post(handlers::tracked_apps::save_compatibility))
+        .route("/devices/{id}/permissions", get(handlers::permission_sets::page).post(handlers::permission_sets::save))
+        .route("/devices/{id}/permissions/app/{package}", get(handlers::permission_sets::edit_app))
         .route("/apps/saved", get(handlers::google_play::saved_apps).post(handlers::google_play::save_bookmark))
         .route("/apps/saved/remove", post(handlers::google_play::remove_bookmark))
         .route("/apps/play/selection", post(handlers::google_play::add_selected))
@@ -426,6 +431,108 @@ async fn device_learning_and_individual_pause_are_independent_of_approval() {
 }
 
 #[tokio::test]
+async fn profile_exceptions_are_device_scoped_and_deny_all_resets_them() {
+    use crate::permissions::PermissionState;
+    let fixture=Fixture::new().await;
+    let db=&fixture.db;
+    let app=router(fixture.state.clone());
+    let session=login(app.clone(),db).await;
+    sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Tablet'),(2,'Other')").execute(db).await.unwrap();
+    sqlx::query("INSERT INTO device_policy(device_id,permission_sets_enabled) VALUES(1,1),(2,1)").execute(db).await.unwrap();
+    sqlx::query(r#"INSERT INTO device_status(device_id,installed_apps_json) VALUES(1,
+        '[{"package_name":"org.example.paint","label":"Paint","runtime_permissions":["android.permission.CAMERA","android.permission.RECORD_AUDIO"]}]')"#)
+        .execute(db).await.unwrap();
+    let post=|device:i64,body:&'static str|{
+        let mut req=request("POST",format!("/devices/{device}/permissions"),body);
+        req.headers_mut().insert(header::COOKIE,session.parse().unwrap());
+        req.headers_mut().insert(header::ORIGIN,ORIGIN.parse().unwrap());
+        req.headers_mut().insert(header::CONTENT_TYPE,"application/x-www-form-urlencoded".parse().unwrap());
+        send(app.clone(),req)
+    };
+    assert_eq!(post(1,"action=create&name=Art&perm:android.permission.CAMERA=on").await.status(),StatusCode::SEE_OTHER);
+    let assign="action=assign&slot=5&app:org.example.paint=1";
+    assert_eq!(post(2,assign).await.status(),StatusCode::BAD_REQUEST);
+    assert_eq!(post(1,assign).await.status(),StatusCode::SEE_OTHER);
+    let before=handlers::device_api::permission_policy_for_device(&fixture.state,1).await.unwrap();
+    assert_eq!(before.apps["org.example.paint"]["android.permission.CAMERA"],PermissionState::Granted);
+    for path in ["/devices/1/permissions","/devices/1/permissions/app/org.example.paint"] {
+        let mut req=request("GET",path,Body::empty());
+        req.headers_mut().insert(header::COOKIE,session.parse().unwrap());
+        let response=send(app.clone(),req).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        let body=to_bytes(response.into_body(),500_000).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("Art"));
+    }
+    assert_eq!(post(1,"action=app&slot=5&app:org.example.paint=1&rule:android.permission.CAMERA=denied&rule:android.permission.RECORD_AUDIO=granted").await.status(),StatusCode::SEE_OTHER);
+    assert_eq!(post(1,"action=app&slot=5&app:org.example.paint=1&rule:android.permission.CONTACTS=granted").await.status(),StatusCode::BAD_REQUEST);
+    let after=handlers::device_api::permission_policy_for_device(&fixture.state,1).await.unwrap();
+    assert_eq!(after.apps["org.example.paint"]["android.permission.CAMERA"],PermissionState::Denied);
+    assert_eq!(after.apps["org.example.paint"]["android.permission.RECORD_AUDIO"],PermissionState::Granted);
+    assert_eq!(post(1,"action=assign&slot=0&app:org.example.paint=1").await.status(),StatusCode::SEE_OTHER);
+    let reset=handlers::device_api::permission_policy_for_device(&fixture.state,1).await.unwrap();
+    assert!(reset.deny_unlisted && reset.apps.is_empty());
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn catalog_install_targets_are_scoped_and_rechecked_before_delivery() {
+    let fixture = Fixture::new().await;
+    let db = &fixture.db;
+    let app = router(fixture.state.clone());
+    let session = login(app.clone(), db).await;
+    sqlx::query("INSERT INTO devices(id,name,enrolled_at) VALUES(1,'Lenovo',CURRENT_TIMESTAMP),(2,'Other',CURRENT_TIMESTAMP)")
+        .execute(db).await.unwrap();
+    sqlx::query("INSERT INTO device_policy(device_id,policy_state,google_play_compatibility)
+        VALUES(1,'active',1),(2,'active',0)").execute(db).await.unwrap();
+    sqlx::query("INSERT INTO tracked_apps(id,name,package_name,source_type,github_repo,pending_release_tag)
+        VALUES(42,'Paint','org.example.paint','play','','1.0')").execute(db).await.unwrap();
+    let get = |path: &str| {
+        let mut req = request("GET", path, Body::empty());
+        req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
+        send(app.clone(), req)
+    };
+    for path in ["/apps/tracked/42", "/apps/saved?package=org.example.paint"] {
+        let body = to_bytes(get(path).await.into_body(), 200_000).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert_eq!(html.matches("Install via MDM").count(), 2);
+        assert_eq!(html.matches("Open Google Play ↗").count(), 1);
+    }
+    let mut note=request("POST","/apps/tracked/42/compatibility","mdm_result=Failed&play_result=Works&note=Play+Pass");
+    note.headers_mut().insert(header::COOKIE,session.parse().unwrap());
+    note.headers_mut().insert(header::ORIGIN,ORIGIN.parse().unwrap());
+    note.headers_mut().insert(header::CONTENT_TYPE,"application/x-www-form-urlencoded".parse().unwrap());
+    assert_eq!(send(app.clone(),note).await.status(),StatusCode::SEE_OTHER);
+    let body=to_bytes(get("/apps").await.into_body(),200_000).await.unwrap();
+    let library=std::str::from_utf8(&body).unwrap();
+    assert!(library.contains("MDM Failed") && library.contains("Play Works") && library.contains("Play Pass"));
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM device_tracked_apps").fetch_one(db).await.unwrap(),0);
+    let post = |device: i64, method: &str| {
+        let mut req = request("POST", "/apps/play/approve", format!(
+            "tracked_app_id=42&package_name=org.example.paint&name=Paint&device_id={device}&installation_source={method}"));
+        req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
+        req.headers_mut().insert(header::ORIGIN, ORIGIN.parse().unwrap());
+        req.headers_mut().insert(header::CONTENT_TYPE, "application/x-www-form-urlencoded".parse().unwrap());
+        send(app.clone(), req)
+    };
+    assert_eq!(post(2,"google_play").await.status(), StatusCode::CONFLICT);
+    assert_eq!(post(2,"mdm_server").await.headers()[header::LOCATION], "/apps/requests");
+    assert_eq!(post(1,"mdm_server").await.status(), StatusCode::SEE_OTHER);
+    for _ in 0..2 {
+        assert_eq!(post(1,"google_play").await.headers()[header::LOCATION],
+            "https://play.google.com/store/apps/details?id=org.example.paint");
+    }
+    let rows = sqlx::query_as::<_,(i64,String)>("SELECT device_id,installation_state FROM app_requests ORDER BY device_id")
+        .fetch_all(db).await.unwrap();
+    assert_eq!(rows, vec![(1,"awaiting_google_play".into()), (2,"awaiting_mdm".into())]);
+    sqlx::query("INSERT INTO device_status(device_id,installed_apps_json) VALUES(1,
+        '[{\"package_name\":\"org.example.paint\",\"label\":\"Paint\",\"installer_package\":\"com.android.vending\"}]')")
+        .execute(db).await.unwrap();
+    assert_eq!(post(1,"mdm_server").await.status(), StatusCode::CONFLICT);
+    assert_eq!(handlers::app_requests::effective_source(db,1,42).await.unwrap(), "google_play");
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn sharing_saves_a_family_bookmark_without_catalog_or_device_authority() {
     let fixture = Fixture::new().await;
     let app = router(fixture.state.clone());
@@ -523,6 +630,13 @@ async fn sharing_saves_a_family_bookmark_without_catalog_or_device_authority() {
     assert_eq!(count("SELECT count(*) FROM tracked_apps WHERE package_name='org.example.race'
         AND installation_source='google_play' AND latest_release_id IS NULL AND pending_release_tag IS NULL").await.unwrap(),1);
     assert_eq!(count("SELECT count(*) FROM app_requests WHERE package_name='org.example.race'").await.unwrap(),0);
+    sqlx::query("INSERT INTO devices(id,name,enrolled_at) VALUES(99,'New tablet',CURRENT_TIMESTAMP)")
+        .execute(&fixture.db).await.unwrap();
+    sqlx::query("INSERT INTO device_policy(device_id,policy_state,google_play_compatibility) VALUES(99,'active',1)")
+        .execute(&fixture.db).await.unwrap();
+    assert_eq!(count("SELECT count(*) FROM device_catalog_installs WHERE package_name='org.example.race'
+        AND device_id IN (1,99) AND delivery='google_play'").await.unwrap(),2);
+    assert_eq!(count("SELECT count(*) FROM device_tracked_apps WHERE device_id=99").await.unwrap(),0);
     let catalog = || async {
         let response = handlers::discover::search(State(fixture.state.clone()), device().await,
             Query(serde_json::from_value(serde_json::json!({"q":"org.example.race"})).unwrap())).await;

@@ -22,29 +22,44 @@
             <option value="all">All statuses</option><option>Needs review</option><option>Update waiting</option>
             <option>Check failed</option><option>Google Play</option><option>APK ready</option>
             <option>On request</option><option>No server release</option><option>Paused</option>
+            <option>MDM failed</option><option>Play failed</option><option>Play works</option><option>MDM works</option>
         </select>
     </div>
     <div class="library-tools">
         <span role="status" data-catalog-count>{{ tracked.len() }} apps</span>
+        <label class="library-density"><input type="checkbox" data-library-details> Show details</label>
         {% if review_count > 0 %}<button type="button" data-show-review>{{ review_count }} to review</button>{% endif %}
         <a href="/apps/tracked/new">Add custom app</a>
     </div>
     <p class="empty-state" data-catalog-empty hidden>No matches. Try another app name or status.</p>
-    <div class="library-list" data-catalog-grid>
+    <div data-catalog-grid>
+        {% for category in ["Family tools","Preinstalled","Other apps"] %}
+        <details class="app-section" open><summary>{{ category }} <small data-section-count></small></summary>
+        <div class="library-list library-cards">
         {% for app in tracked %}
+        {% if self.category(app) == *category %}
         <a href="/apps/tracked/{{ app.id }}" class="library-row" data-catalog-card
-           data-search="{{ app.package_name }}" data-state="{{ self.status(app) }}">
+           data-search="{{ app.package_name }} {{ app.compatibility_note }}" data-state="{{ self.status(app) }}"
+           data-mdm="{{ app.mdm_result }}" data-play="{{ app.play_result }}">
             <span class="app-art" aria-hidden="true">{{ app.name.chars().next().unwrap_or('?') }}{% if let Some(icon) = app.play_icon_url %}<img src="{{ icon }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% endif %}</span>
             <span class="library-title"><strong>{{ app.name }}</strong>
                 <small>{% if app.is_launcher %}Device launcher{% else if app.family_catalog && app.enabled %}{% if app.self_selection_enabled %}Kids’ store · Preapproved{% else %}Parent library{% endif %}{% else %}Private listing{% endif %}{% if let Some(tag) = app.latest_release_tag %} · {{ tag }}{% endif %}</small>
             </span>
-            <span class="library-device">{% if let Some(names) = reported_on.get(app.package_name.as_str()) %}Reported installed · {{ names|join(", ") }}{% else if !app.is_launcher %}No installation reported{% else %}Managed on all devices{% endif %}</span>
+            <span class="library-device">{% if let Some(names) = reported_on.get(app.package_name.as_str()) %}Installed · {{ names|join(", ") }}{% else if !app.is_launcher %}No install reported{% else %}All devices{% endif %}</span>
             <span class="library-state">{{ self.status(app) }}</span>
+            {% if app.mdm_result != "Untested" || app.play_result != "Untested" %}
+            <span class="test-results">{% if app.mdm_result != "Untested" %}<span data-result="{{ app.mdm_result }}">MDM {{ app.mdm_result }}</span>{% endif %}{% if app.play_result != "Untested" %}<span data-result="{{ app.play_result }}">Play {{ app.play_result }}</span>{% endif %}</span>
+            {% endif %}
+            {% if !app.compatibility_note.is_empty() %}<small class="library-note">{{ app.compatibility_note }}</small>{% endif %}
+            {% if app.enabled && !app.is_launcher && !app.package_name.is_empty() %}<span class="install-label">Install / manage</span>{% endif %}
         </a>
+        {% endif %}
+        {% endfor %}
+        </div></details>
         {% endfor %}
     </div>
     {% endif %}
 </main>
-<script src="/static/catalog-product.js?v=3" defer></script>
+<script src="/static/catalog-product.js?v=4" defer></script>
 </body>
 </html>

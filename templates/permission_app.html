@@ -1,0 +1,25 @@
+<!doctype html><html lang="en"><head>{% include "partials/head.html" %}</head><body>
+{% include "partials/app_header.html" %}
+<main class="container permissions-page">
+<a href="/devices/{{ id }}/permissions#package-{{ package }}">‹ Permission profiles</a>
+<h1>{{ title }}</h1><p class="subtitle">{{ package }}</p>
+{% if !enabled %}<p class="error">Profiles are off. Save a draft here, then <a href="/devices/{{ id }}/permissions">turn profiles on</a> to apply it. <a href="/devices/{{ id }}/permissions/advanced">Advanced rules</a> are currently active.</p>{% endif %}
+<form class="card" method="post" action="/devices/{{ id }}/permissions" data-permission-editor>
+<input type="hidden" name="app:{{ package }}" value="1">
+<label>Base profile<select name="slot">
+<option value="0">Deny all by default</option>
+{% for set in sets %}<option value="{{ set.slot }}" {% if slot == set.slot %}selected{% endif %}>{{ set.name }}</option>{% endfor %}
+</select></label>
+<p class="subtitle">Exceptions apply only to this app. Device camera and microphone blocks still apply.</p>
+{% if rules.is_empty() %}<p>No runtime permissions reported.</p>{% else %}
+<button type="button" class="button-secondary button-small" data-reset-rules>Use profile for all</button>
+{% for rule in rules %}
+<label class="permission-exception"><span title="{{ rule.0 }}">{{ rule.1 }}</span>
+<select name="rule:{{ rule.0 }}" data-grants="{% for set in sets %}{% if set.allowed.contains(rule.0.as_str()) %}{{ set.slot }} {% endif %}{% endfor %}">
+<option value="inherit">Use profile</option>
+<option value="granted" {% if rule.2 == "granted" %}selected{% endif %}>Always allow</option>
+<option value="denied" {% if rule.2 == "denied" %}selected{% endif %}>Always deny</option>
+</select></label>
+{% endfor %}{% endif %}
+<button name="action" value="app">Save app permissions</button>
+</form></main><script src="/static/permission-sets.js?v=2" defer></script></body></html>

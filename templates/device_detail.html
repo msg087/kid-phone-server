@@ -58,6 +58,12 @@
         </div>
         <p class="subtitle">Changes apply when the device is online.</p>
         <a href="#screen-time">Choose a different duration ›</a>
+        <details {% if kiosk_minutes > 0 %}open{% endif %}><summary>Temporary kiosk pause{% if kiosk_minutes > 0 %} · {{ kiosk_minutes }} min requested{% endif %}</summary>
+        <p class="subtitle">Launcher 0.59.23+ required. Releases screen pinning only. Scheduled locks still apply. Changes start on sync.</p>
+        <form method="post" action="/devices/{{ device.id }}/kiosk-pause" class="inline-controls">
+        {% for n in [5,15,30] %}<button name="minutes" value="{{ n }}" class="button-secondary">Pause {{ n }} min</button>{% endfor %}
+        <button name="minutes" value="0">Resume kiosk</button>
+        </form></details>
     </section>
     <section class="card device-links" data-device-section="overview">
         <a href="#google-play">Google Play <small>{% if google_play_compatibility %}Enabled in policy{% else %}Off{% endif %}</small></a>
@@ -284,15 +290,20 @@
         <p class="subtitle">Nothing to show yet - the phone hasn't reported its installed apps, and nothing's been added to the <a href="/apps">Apps</a> catalog either.</p>
         {% else %}
         <div class="app-batch-toolbar" id="app-changes">
-            <label>Find an app <input type="search" data-app-search placeholder="Search apps"></label>
-            <label>Show <select data-device-app-filter aria-label="Filter applications"><option value="all">All apps</option><option value="installed">Installed</option><option value="available">Available</option><option value="blocked">Blocked</option><option value="installing">Installing</option></select></label>
+            <input type="search" data-app-search aria-label="Find an app" placeholder="Search apps">
+            <select data-device-app-filter aria-label="Filter applications"><option value="all">All apps</option><option value="installed">Installed</option><option value="available">Available</option><option value="paused">Paused</option><option value="blocked">Blocked</option><option value="installing">Installing</option></select>
             <button type="button" data-app-apply disabled>Apply changes</button>
             <button type="button" data-app-discard disabled>Discard</button>
             <span role="status" data-app-message></span>
         </div>
         <p hidden data-app-empty role="status">No matching apps. Try another name or filter.</p>
         <div class="app-checkbox-list" data-app-apply-url="/devices/{{ device.id }}/apps/apply" data-install-status-url="/devices/{{ device.id }}/install-status">
+            {% for category in ["Family tools","Preinstalled","Other apps"] %}
+            <details class="app-section" {% if *category != "Preinstalled" %}open{% endif %}>
+            <summary>{{ category }} <small data-section-count></small></summary>
+            <div class="device-app-cards">
             {% for app in apps %}
+            {% if self.category(app) == *category %}
             {% if app.is_launcher %}
             <label class="checkbox-row">
                 <input type="checkbox" checked disabled>
@@ -324,15 +335,23 @@
                     <span class="app-row-icon app-row-icon-fallback" aria-hidden="true">{{ app.label.chars().next().unwrap_or('?') }}</span>
                     {% endif %}
                     <span class="app-row-title" data-app-name>{{ app.label }}</span>
+                    <span class="app-row-meta">
                     <span class="app-access-label subtitle">{% if app.checked %}Approved{% else if !app.is_update && !app.catalog_blocked %}Not assigned{% else %}Not approved{% endif %}</span>
-                    <strong data-block-label {% if !app.catalog_blocked %}hidden{% endif %}>Blocked on this phone</strong>
+                    <strong data-block-label {% if !app.catalog_blocked %}hidden{% endif %}>Blocked</strong>
                     <strong data-pause-label {% if let Some(until) = app_pauses.get(app.package_name.as_str()) %}data-resume-until="{{ until }}"{% else %}hidden{% endif %}>{% if let Some(until) = app_pauses.get(app.package_name.as_str()) %}{% if **until > pause_now_ms %}Temporarily resumed{% else %}Paused{% endif %}{% endif %}</strong>
                     <span class="app-status" data-installing="{{ app.is_installing }}" data-failed="{{ app.install_failed }}" data-awaiting="{{ app.awaiting_install }}" data-update="{{ app.is_update }}"{% if let Some(tid) = app.tracked_app_id %} data-tracked-app-id="{{ tid }}"{% endif %}>{{ app.status_label }}</span>
-                    {% if app.show_no_release_hint %} <span class="subtitle">(requires a verified release before installation)</span>{% endif %}
+                    </span>
                 </label>
                 {% if !app.package_name.is_empty() %}
                 <details class="app-options" {% if let Some(tid) = app.tracked_app_id %}{% if self.uses_play(tid) %}data-play-delivery{% endif %}{% endif %}>
                 <summary aria-label="Manage {{ app.label }}">Manage</summary>
+                {% if app.is_update %}<a href="/devices/{{ device.id }}/permissions/app/{{ app.package_name }}">Edit app permissions</a>{% endif %}
+                {% if let Some(tid) = app.tracked_app_id %}
+                <a href="/apps/tracked/{{ tid }}#compatibility">Delivery notes</a>
+                {% if let Some(tests) = delivery_tests.get(tid) %}<p class="subtitle">{{ tests }}</p>{% endif %}
+                {% endif %}
+                {% if let Some(installer) = installer_labels.get(app.package_name.as_str()) %}<p class="subtitle">Reported installer: <strong>{{ installer }}</strong></p>{% endif %}
+                {% if app.show_no_release_hint %}<p class="subtitle">Requires a verified release before installation.</p>{% endif %}
                 {% if app.checked && app.is_update && !app.catalog_blocked && !pending_uninstalls.contains(app.package_name.as_str()) %}
                 <div data-pause-controls="/devices/{{ device.id }}/apps/pause">
                     <p class="subtitle">Pause keeps this app installed. Resuming still respects learning, hours and limits.</p>
@@ -378,6 +397,9 @@
                 {% endif %}
             </form>
             {% endif %}
+            {% endif %}
+            {% endfor %}
+            </div></details>
             {% endfor %}
         </div>
         {% endif %}

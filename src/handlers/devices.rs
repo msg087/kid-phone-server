@@ -426,6 +426,7 @@ impl ControlFailureReport {
 #[derive(Template)]
 #[template(path = "device_detail.html")]
 struct DeviceDetailTemplate {
+    kiosk_minutes: i64,
     app_pauses: HashMap<String, i64>,
     pause_now_ms: i64,
     pending_uninstalls: HashSet<String>,
@@ -434,6 +435,8 @@ struct DeviceDetailTemplate {
     device: Device,
     apps: Vec<UnifiedAppRow>,
     app_evidence: HashMap<String, String>,
+    installer_labels: HashMap<String, &'static str>,
+    delivery_tests: HashMap<i64, String>,
     installation_sources: HashMap<i64,String>,
     installation_overrides: HashMap<i64,String>,
     protected_apps: HashSet<String>,
@@ -464,6 +467,9 @@ struct DeviceDetailTemplate {
 }
 
 impl DeviceDetailTemplate {
+    fn category(&self, app: &UnifiedAppRow) -> &'static str {
+        super::tracked_apps::app_category(&app.package_name, app.is_launcher, app.preinstalled)
+    }
     fn uses_play(&self, id: &i64) -> bool {
         self.installation_sources.get(id).is_some_and(|source| source == "google_play")
     }
@@ -1030,6 +1036,18 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
             }.into();
         }
     }
+    let installer_labels = installed.iter().filter(|a| a.installed).filter_map(|a| {
+        let label = match a.installer_package.as_deref() {
+            Some("com.android.vending") => "Google Play",
+            Some("com.kidslauncher.mdm") => "MDM APK",
+            _ => return None,
+        };
+        Some((a.package_name.clone(),label))
+    }).collect();
+    let delivery_tests = all_tracked.iter()
+        .filter(|a| a.mdm_result != "Untested" || a.play_result != "Untested" || !a.compatibility_note.is_empty())
+        .map(|a| (a.id,format!("MDM: {} · Play: {} — {}",a.mdm_result,a.play_result,a.compatibility_note)))
+        .collect();
     let app_evidence: HashMap<String,String> = apps.iter().map(|row| {
         let evidence = installed.iter().find(|app| app.package_name == row.package_name)
             .map(|app| format!("{}Reported hidden: {} · suspended: {} · installer: {} · version: {} ({}) · restriction: {}",
@@ -1061,12 +1079,16 @@ pub async fn view_device(State(state): State<AppState>, Path(id): Path<i64>) -> 
     }).collect();
     Html(
         DeviceDetailTemplate {
+            kiosk_minutes: sqlx::query_scalar::<_,i64>("SELECT kiosk_pause_until_ms FROM device_policy WHERE device_id=?")
+                .bind(id).fetch_one(&state.db).await.map(|until| (until-now_epoch_ms()+59999).max(0)/60000).unwrap_or(0),
             app_pauses,
             pause_now_ms: now_ms,
             pending_uninstalls,
             installation_sources,
             installation_overrides,
             app_evidence,
+            installer_labels,
+            delivery_tests,
             protected_apps,
             volume_limits: [
                 ("speaker_max".into(), "Built-in speakers".into(), policy.speaker_max),
@@ -1448,6 +1470,21 @@ pub(crate) async fn add_to_allowlist(state: &AppState, device_id: i64, package_n
 /// needed the allowlist-reconciliation dance now gone from here entirely (see git history if that
 /// logic is ever needed for reference). `Form<HashMap<...>>` is safe to use directly again now
 /// that nothing here is a repeated-name checkbox group.
+pub async fn kiosk_pause(
+    State(state):State<AppState>, Path(id):Path<i64>, Form(fields):Form<HashMap<String,String>>,
+) -> Result<Redirect,axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let minutes=fields.get("minutes").and_then(|s|s.parse::<i64>().ok())
+        .filter(|n|matches!(n,0|5|15|30)).ok_or(StatusCode::BAD_REQUEST)?;
+    let until=if minutes==0 {0} else {now_epoch_ms()+minutes*60000};
+    let changed=sqlx::query("UPDATE device_policy SET kiosk_pause_until_ms=?,policy_revision=policy_revision+1,
+        updated_at=CURRENT_TIMESTAMP WHERE device_id=? AND ( ?=0 OR (policy_state='active' AND kiosk_desired=1))")
+        .bind(until).bind(id).bind(minutes).execute(&state.db).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed.rows_affected()!=1 {return Err(StatusCode::CONFLICT)}
+    let _=state.command_notify.send(id);
+    Ok(Redirect::to(&format!("/devices/{id}")))
+}
+
 pub async fn update_google_play(
     State(state):State<AppState>, Path(id):Path<i64>,
     Form(fields):Form<std::collections::HashMap<String,String>>,

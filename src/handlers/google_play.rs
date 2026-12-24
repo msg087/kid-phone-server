@@ -350,7 +350,7 @@ struct SavedAppsTemplate {
     preview_source: Option<String>,
     apps: Vec<SavedListing>,
     devices: Vec<(i64, String)>,
-    play_devices: Vec<(i64, String)>,
+    install: Option<super::app_requests::InstallOptions>,
     store_devices: Vec<(i64, String)>,
 }
 
@@ -459,18 +459,18 @@ pub async fn saved_apps(
                 .await.ok().and_then(Result::ok).map(|app| app.title)
                 .filter(|s| !s.trim().is_empty()).unwrap_or_else(|| package.clone()),
         };
-        Some((package, title.chars().take(120).collect()))
+        Some((package, title.chars().take(120).collect::<String>()))
     } else { None };
     let devices = sqlx::query_as("SELECT d.id,d.name FROM devices d JOIN device_policy p ON p.device_id=d.id ORDER BY d.name")
         .fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let store_devices = sqlx::query_as("SELECT id,name FROM store_devices WHERE state!='revoked' ORDER BY name")
         .fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let play_devices = sqlx::query_as(
-        "SELECT d.id,d.name FROM devices d JOIN device_policy p ON p.device_id=d.id
-         WHERE d.enrolled_at IS NOT NULL AND p.policy_state='active' AND p.google_play_compatibility=1
-         ORDER BY d.name",
-    ).fetch_all(&state.db).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    SavedAppsTemplate { title: "Saved apps", preview, preview_icon, preview_source, apps, devices, play_devices, store_devices }
+    let install = match &preview {
+        Some((package, title)) => super::app_requests::install_options(&state.db, package, title)
+            .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        None => None,
+    };
+    SavedAppsTemplate { title: "Saved apps", preview, preview_icon, preview_source, apps, devices, install, store_devices }
         .render().map(Html).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 

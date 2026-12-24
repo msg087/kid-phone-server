@@ -30,17 +30,38 @@
     </div>
     {% endif %}
 
+    <section class="card" id="compatibility">
+        <h2>Does it work?</h2>
+        <p class="subtitle">Your play tests, separate from installation status. Saving notes won’t change delivery.</p>
+        <form method="post" action="/apps/tracked/{{ app.id }}/compatibility">
+            <div class="test-methods">
+            <label>MDM APK<select name="mdm_result">{% for result in ["Untested","Works","Failed"] %}<option {% if app.mdm_result == *result %}selected{% endif %}>{{ result }}</option>{% endfor %}</select></label>
+            <label>Google Play<select name="play_result">{% for result in ["Untested","Works","Failed"] %}<option {% if app.play_result == *result %}selected{% endif %}>{{ result }}</option>{% endfor %}</select></label>
+            </div>
+            <label>Notes<textarea name="note" maxlength="500" rows="2" placeholder="Version, tablet, Play Pass, licensing or launch problems">{{ app.compatibility_note }}</textarea></label>
+            <button class="button-small">Save results</button>
+        </form>
+    </section>
     {% if app.is_launcher %}
     <p class="hint">This is the launcher app itself - it's always installed on every device and can't be removed from this list.</p>
     {% else %}
     <section class="card delivery">
+        {% include "partials/catalog_install.html" %}
         <h2>Assigned devices</h2>
         {% if assignments.is_empty() %}<p class="subtitle">No devices assigned.</p>{% endif %}
         {% for item in assignments %}
         <a class="delivery-row" href="/devices/{{ item.0 }}#device-section-applications"><strong>{{ item.1 }}</strong><span>{% if item.2 == "google_play" %}Google Play{% else %}MDM server{% endif %} ›</span></a>
         {% endfor %}
         {% if app.enabled && app.source_type == "play" && !app.package_name.is_empty() %}
-        <a class="button-small" href="/apps/saved?package={{ app.package_name }}">List or approve</a>
+        {% if !app.family_catalog || !app.self_selection_enabled %}
+        <form method="post" action="/apps/play/list">
+            <input type="hidden" name="package_name" value="{{ app.package_name }}">
+            <input type="hidden" name="name" value="{{ app.name }}">
+            <input type="hidden" name="listing_source" value="{{ app.installation_source }}">
+            <p class="subtitle">Offer to all eligible tablets via {% if app.installation_source == "google_play" %}Google Play{% else %}MDM server{% endif %}. Kids choose when to install.</p>
+            <button class="button-small">Add to family store</button>
+        </form>
+        {% endif %}
         {% if app.family_catalog && app.self_selection_enabled %}
         <details><summary>Kids’ store visibility</summary>
             <p>Kids choose whether to install. Google Play installs need you to finish on your phone. Hiding the listing keeps existing approvals and installations.</p>

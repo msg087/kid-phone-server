@@ -38,6 +38,7 @@
     {% if found.is_none() %}
     <form method="post" action="/apps/play/selection" data-load-live="{{ load_live }}">
         <h2>{{ heading }}</h2>
+        <label class="library-density"><input type="checkbox" data-show-descriptions> Show descriptions</label>
         <div class="catalog-results" aria-live="polite">
         {% for app in results %}
         <label class="catalog-choice">
@@ -46,9 +47,8 @@
             <img src="{{ icon }}" alt="" width="76" height="76" loading="lazy" referrerpolicy="no-referrer">
             {% else %}<span aria-hidden="true">{{ app.badge }}</span>{% endif %}
             </span>
-            <span><strong>{{ app.title }}</strong><small>{{ app.description }}</small><small>{{ app.developer }}</small></span>
-            <div class="listing-links"><a href="/apps/saved?package={{ app.package_name }}">List or approve</a>
-            {% if signed_in %}<a href="/apps/play/new?q={{ app.package_name }}">Details</a>{% endif %}</div>
+            <span><strong>{% if signed_in %}<a href="/apps/play/new?q={{ app.package_name }}">{{ app.title }}</a>{% else %}{{ app.title }}{% endif %}</strong><small class="listing-description">{{ app.description }}</small><small>{{ app.developer }}</small></span>
+            <span class="listing-links"><a href="/apps/saved?package={{ app.package_name }}">Install or list</a></span>
             {% if signed_in %}<input type="checkbox" name="app:{{ app.package_name }}" value="{{ app.title }}" aria-label="Select {{ app.title }}">{% endif %}
         </label>
         {% endfor %}
@@ -84,7 +84,7 @@
             </div>
         </div>
         <p class="subtitle">Version {{ app.version_name }}{% if !size_label.is_empty() %} · about {{ size_label }}{% endif %}</p>
-        <a class="button-small" href="/apps/saved?package={{ app.package_name }}">List or approve</a>
+        <a class="button-small" href="/apps/saved?package={{ app.package_name }}">Install or list</a>
         {% if let Some(existing) = existing %}
         {% if existing.1 %}
         <p>Already in your catalog.</p>

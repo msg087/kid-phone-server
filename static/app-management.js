@@ -46,6 +46,7 @@
             });
             renderPauses();
             result.textContent = "Saved. Takes effect on device sync.";
+            list.dispatchEvent(new Event("apps-updated"));
         } catch {
             result.textContent = "Could not confirm the change. Refresh and check this app.";
         } finally {
