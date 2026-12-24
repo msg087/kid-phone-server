@@ -416,6 +416,34 @@ pub async fn list_for_install(
     Ok(Redirect::to(&format!("/apps/tracked/{id}")))
 }
 
+#[derive(Deserialize)]
+pub struct BulkVisibility { action:String, ids:Vec<i64> }
+
+pub async fn bulk_visibility(
+    State(state):State<AppState>, axum::Json(form):axum::Json<BulkVisibility>,
+) -> Result<StatusCode,StatusCode> {
+    let list=match form.action.as_str() {"list"=>true,"hide"=>false,_=>return Err(StatusCode::BAD_REQUEST)};
+    if form.ids.is_empty() || form.ids.len()>512 {return Err(StatusCode::BAD_REQUEST)}
+    let failure=|_|StatusCode::INTERNAL_SERVER_ERROR;
+    let mut tx=state.db.begin_with("BEGIN IMMEDIATE").await.map_err(failure)?;
+    let mut checks=Vec::new();
+    for id in form.ids {
+        let (package,needs_check)=sqlx::query_as::<_,(String,bool)>(
+            "UPDATE tracked_apps SET family_catalog=?,self_selection_enabled=?,
+             defer_acquisition=CASE WHEN ? THEN 0 ELSE defer_acquisition END
+             WHERE id=? AND source_type='play' AND NOT is_launcher AND (enabled OR NOT ?)
+             AND (SELECT count(*) FROM tracked_apps t WHERE t.package_name=tracked_apps.package_name)=1
+             RETURNING package_name,installation_source='mdm_server' AND latest_release_id IS NULL AND pending_release_tag IS NULL")
+            .bind(list).bind(list).bind(list).bind(id).bind(list).fetch_optional(&mut *tx).await.map_err(failure)?
+            .ok_or(StatusCode::CONFLICT)?;
+        if !valid_bookmark(&package) {return Err(StatusCode::CONFLICT)}
+        if list && needs_check {checks.push(id)}
+    }
+    tx.commit().await.map_err(failure)?;
+    for id in checks {super::tracked_apps::start_check(&state,id);}
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn unlist(
     State(state): State<AppState>, axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> Result<Redirect, StatusCode> {

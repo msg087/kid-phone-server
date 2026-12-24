@@ -295,6 +295,7 @@
             <button type="button" data-app-apply disabled>Apply changes</button>
             <button type="button" data-app-discard disabled>Discard</button>
             <span role="status" data-app-message></span>
+            {% include "partials/bulk_apps.html" %}
         </div>
         <p hidden data-app-empty role="status">No matching apps. Try another name or filter.</p>
         <div class="app-checkbox-list" data-app-apply-url="/devices/{{ device.id }}/apps/apply" data-install-status-url="/devices/{{ device.id }}/install-status">

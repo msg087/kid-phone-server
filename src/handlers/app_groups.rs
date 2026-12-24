@@ -755,15 +755,41 @@ pub struct PauseAppForm {
     action: String,
 }
 
+#[derive(Deserialize)]
+pub struct BulkPause { action: String, packages: Vec<String> }
+
+pub async fn bulk_pause(
+    State(state): State<AppState>, Path(id): Path<i64>, axum::Json(form): axum::Json<BulkPause>,
+) -> Result<axum::http::StatusCode, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    if !matches!(form.action.as_str(), "pause"|"resume") || form.packages.is_empty() || form.packages.len()>512 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut tx=state.db.begin_with("BEGIN IMMEDIATE").await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+    for package in form.packages {
+        change_pause(&mut tx,id,&PauseAppForm{package,action:form.action.clone()}).await?;
+    }
+    commit_group_change(&state,tx,id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn pause_app(
     State(state): State<AppState>, Path(id): Path<i64>,
     Extension(_admin): Extension<CurrentAdmin>, Form(form): Form<PauseAppForm>,
 ) -> Result<axum::Json<Option<i64>>, axum::http::StatusCode> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await.map_err(|_|axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+    change_pause(&mut tx,id,&form).await?;
+    let until = sqlx::query_scalar("SELECT resume_until_ms FROM device_app_pauses WHERE device_id=? AND package_name=?")
+        .bind(id).bind(&form.package).fetch_optional(&mut *tx).await.map_err(|_|axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+    commit_group_change(&state, tx, id).await?;
+    Ok(axum::Json(until))
+}
+
+async fn change_pause(tx: &mut sqlx::SqliteConnection,id:i64,form:&PauseAppForm) -> Result<(),axum::http::StatusCode> {
     use axum::http::StatusCode;
     let db_error = |_| StatusCode::INTERNAL_SERVER_ERROR;
     let pkg = form.package.as_str();
     if !super::google_play::valid_bookmark(pkg) { return Err(StatusCode::BAD_REQUEST); }
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
     if form.action == "resume" {
         sqlx::query("DELETE FROM device_app_pauses WHERE device_id=? AND package_name=?")
             .bind(id).bind(pkg).execute(&mut *tx).await.map_err(db_error)?;
@@ -793,10 +819,7 @@ pub async fn pause_app(
             _ => return Err(StatusCode::BAD_REQUEST),
         }
     }
-    let until = sqlx::query_scalar("SELECT resume_until_ms FROM device_app_pauses WHERE device_id=? AND package_name=?")
-        .bind(id).bind(pkg).fetch_optional(&mut *tx).await.map_err(db_error)?;
-    commit_group_change(&state, tx, id).await?;
-    Ok(axum::Json(until))
+    Ok(())
 }
 
 #[derive(Deserialize)]

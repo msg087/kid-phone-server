@@ -90,6 +90,8 @@ fn router(state: AppState) -> Router {
         .route("/api/store/register", post(handlers::store::register));
     let admin = Router::new()
         .route("/devices/{id}/apps/pause", post(handlers::app_groups::pause_app))
+        .route("/devices/{id}/apps/bulk-pause", post(handlers::app_groups::bulk_pause))
+        .route("/apps/bulk-visibility", post(handlers::google_play::bulk_visibility))
         .route("/devices/{id}/app-groups/learn-first", post(handlers::app_groups::learn_first))
         .route("/apps/play/new", get(handlers::google_play::add_form))
         .route("/apps", get(handlers::tracked_apps::list_apps))
@@ -399,6 +401,24 @@ async fn device_learning_and_individual_pause_are_independent_of_approval() {
     };
     let learn = "/devices/1/app-groups/learn-first";
     let pause = "/devices/1/apps/pause";
+    let bulk = |path:&str,body:&'static str| {
+        let mut req=request("POST",path,body);
+        req.headers_mut().insert(header::COOKIE,session.parse().unwrap());
+        req.headers_mut().insert(header::ORIGIN,ORIGIN.parse().unwrap());
+        req.headers_mut().insert(header::CONTENT_TYPE,"application/json".parse().unwrap());
+        send(app.clone(),req)
+    };
+    let path="/devices/1/apps/bulk-pause";
+    assert_eq!(bulk(path,r#"{"action":"pause","packages":["org.example.game","org.example.other"]}"#).await.status(),StatusCode::CONFLICT);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM device_app_pauses").fetch_one(db).await.unwrap(),0);
+    assert_eq!(bulk(path,r#"{"action":"pause","packages":["org.example.game","org.example.math"]}"#).await.status(),StatusCode::NO_CONTENT);
+    assert_eq!(bulk(path,r#"{"action":"resume","packages":["org.example.game","org.example.math"]}"#).await.status(),StatusCode::NO_CONTENT);
+    sqlx::query("INSERT INTO tracked_apps(id,name,package_name,source_type,github_repo,installation_source) VALUES
+        (101,'A','org.example.a','play','','google_play'),(102,'B','org.example.b','play','','google_play')").execute(db).await.unwrap();
+    assert_eq!(bulk("/apps/bulk-visibility",r#"{"action":"list","ids":[101,102]}"#).await.status(),StatusCode::NO_CONTENT);
+    assert_eq!(bulk("/apps/bulk-visibility",r#"{"action":"hide","ids":[101,999]}"#).await.status(),StatusCode::CONFLICT);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM tracked_apps WHERE id IN (101,102) AND self_selection_enabled").fetch_one(db).await.unwrap(),2);
+    assert_eq!(bulk("/apps/bulk-visibility",r#"{"action":"hide","ids":[101,102]}"#).await.status(),StatusCode::NO_CONTENT);
     assert_eq!(post(learn,"action=start&schedule=manual&minutes=20&group_id=1").await.status(),StatusCode::SEE_OTHER);
     for body in ["action=save&schedule=daily&minutes=20&group_id=2","action=start&schedule=manual&minutes=20&group_id=3"] {
         assert!(post(learn,body).await.headers()[header::LOCATION].to_str().unwrap().contains("invalid"));

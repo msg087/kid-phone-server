@@ -318,6 +318,17 @@ form:has([data-show-descriptions]:not(:checked)) .catalog-choice .listing-descri
 }
 
 /* Keep lists dense while leaving a full-width workspace for expanded controls. */
+.bulk-apps { display:flex; grid-column:1/-1; flex-wrap:wrap; gap:5px; align-items:center; background:var(--color-surface); padding:5px 0; }
+.library > .bulk-apps { position:sticky; top:var(--app-header-height,64px); z-index:3; }
+.bulk-apps [role=status] { flex-basis:100%; max-height:6em; overflow:auto; font-size:.82rem; }
+.bulk-apps [role=status]:empty { display:none; }
+.container .bulk-apps :is(button,select) { width:auto; font-size:.82rem; padding:6px 9px; margin:0; }
+.bulk-mode :is([data-catalog-card],[data-app-row]) { position:relative; }
+.bulk-mode :is([data-catalog-card],[data-app-row]):not(:has(.bulk-pick)) { opacity:.48; }
+.container .bulk-mode .app-section :is([data-catalog-card],[data-app-row]):has(.bulk-pick) { padding-top:34px; cursor:pointer; }
+.container .bulk-mode .app-section :is([data-catalog-card],[data-app-row]):has(.bulk-pick:checked) { outline:2px solid var(--color-primary); background:var(--tonal); }
+.bulk-mode input.bulk-pick { position:absolute; top:6px; left:8px; width:22px; height:22px; margin:0; accent-color:var(--color-primary); }
+.bulk-mode .app-options,.bulk-mode input[name=selected] { display:none; }
 .app-section { margin: 0 0 10px; }
 .app-section > summary { padding: 12px 0; cursor: pointer; font-weight: 650; }
 .app-section > summary small { margin-left: 5px; font-weight: 500; color: var(--color-text-muted); }

@@ -32,6 +32,7 @@
         <a href="/apps/tracked/new">Add custom app</a>
     </div>
     <p class="empty-state" data-catalog-empty hidden>No matches. Try another app name or status.</p>
+    {% include "partials/bulk_apps.html" %}
     <div data-catalog-grid>
         {% for category in ["Family tools","Preinstalled","Other apps"] %}
         <details class="app-section" open><summary>{{ category }} <small data-section-count></small></summary>
@@ -39,6 +40,7 @@
         {% for app in tracked %}
         {% if self.category(app) == *category %}
         <a href="/apps/tracked/{{ app.id }}" class="library-row" data-catalog-card
+           {% if app.source_type == "play" && !app.is_launcher %}data-bulk-id="{{ app.id }}" data-enabled="{{ app.enabled }}" data-listed="{{ app.self_selection_enabled }}"{% endif %}
            data-search="{{ app.package_name }} {{ app.compatibility_note }}" data-state="{{ self.status(app) }}"
            data-mdm="{{ app.mdm_result }}" data-play="{{ app.play_result }}">
             <span class="app-art" aria-hidden="true">{{ app.name.chars().next().unwrap_or('?') }}{% if let Some(icon) = app.play_icon_url %}<img src="{{ icon }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% endif %}</span>

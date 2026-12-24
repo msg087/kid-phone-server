@@ -367,6 +367,8 @@ async fn main() {
         .route("/devices/{id}/app-groups/assign", post(handlers::app_groups::assign_one))
         .route("/devices/{id}/app-groups/learn-first", post(handlers::app_groups::learn_first))
         .route("/devices/{id}/apps/pause", post(handlers::app_groups::pause_app))
+        .route("/devices/{id}/apps/bulk-pause", post(handlers::app_groups::bulk_pause))
+        .route("/apps/bulk-visibility", post(handlers::google_play::bulk_visibility))
         .route(
             "/devices/{id}/regenerate-code",
             post(handlers::devices::regenerate_code),
