@@ -235,7 +235,7 @@
         <details>
             <summary class="button-danger" style="display:inline-block; cursor:pointer; list-style:none;">Remove this app&hellip;</summary>
             <form method="post" action="/apps/tracked/{{ app.id }}/delete" style="margin-top:12px;">
-                <div class="error">This stops tracking {{ app.name }} and deletes its cached APK. Devices already running it are unaffected.</div>
+                <div class="error">Remove {{ app.name }} from the library, kids’ store and delivery lists, and delete its cached releases. Installed copies stay on tablets. Saved bookmarks are separate.</div>
                 <button type="submit" class="button-danger">Yes, remove {{ app.name }}</button>
             </form>
         </details>

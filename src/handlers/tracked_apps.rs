@@ -1797,49 +1797,100 @@ pub async fn set_include_prereleases(
 pub async fn delete_tracked_app(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    let Some(guard) = begin_check(id) else {
+        return (StatusCode::CONFLICT, render_detail(&state, id,
+            Some("An update check is running. Try removing this app when it finishes.".into())).await).into_response();
+    };
+    let cache = format!("{TRACKED_APPS_DIR}/{id}");
+    let result = delete_catalog_entry(&state.db, id, &cache).await;
+    drop(guard);
+    match result {
+        Ok(Ok(cleanup)) => {
+            // The app ID is AUTOINCREMENT. Only remove this app's private cache directory,
+            // including older versions, split APKs and fingerprints, after a durable commit.
+            if cleanup && let Err(error) = tokio::fs::remove_dir_all(&cache).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, id, "App removed, but cache cleanup failed");
+                return (StatusCode::INTERNAL_SERVER_ERROR,
+                    "Removed the app from the library, but could not clear its server cache.").into_response();
+            }
+            Redirect::to("/apps").into_response()
+        }
+        Ok(Err(message)) => (StatusCode::CONFLICT,
+            render_detail(&state, id, Some(message.into())).await).into_response(),
+        Err(error) => {
+            tracing::error!(%error, id, "Could not remove tracked app");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Could not remove the app. Its cached files were kept.").into_response()
+        }
+    }
+}
+
+// The release manifests point to their owning app, and the app points back to its
+// current and pending releases. Break this cycle without disabling foreign keys.
+async fn delete_catalog_entry(
+    db: &sqlx::SqlitePool, id: i64, cache: &str,
+) -> Result<Result<bool, &'static str>, sqlx::Error> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let app = sqlx::query_as::<_, TrackedApp>("SELECT * FROM tracked_apps WHERE id = ?")
         .bind(id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
-
-    // Enforced here, not just hidden in tracked_app_detail.html - the launcher is the app that
-    // enforces every other restriction on the phone, so there's no safe way to let an admin
-    // remove it from the push list. The template already doesn't render a delete control for it;
-    // this is defense-in-depth against a direct POST.
-    let Some(app) = app else {
-        return Redirect::to("/apps");
-    };
-    let canonical = match app.latest_release_id.as_deref() {
-        Some(release_id) => {
-            crate::releases::load(&state, release_id)
-                .await
-                .is_some_and(|release| {
-                    crate::handlers::device_api::is_verified_production_launcher(&app, &release)
-                })
-        }
-        None => false,
-    };
-    if canonical {
-        return Redirect::to(&format!("/apps/tracked/{id}"));
+        .fetch_optional(&mut *tx).await?;
+    let Some(app) = app else { return Ok(Ok(false)) };
+    if app.is_launcher || app.package_name == super::device_api::PRODUCTION_LAUNCHER_PACKAGE ||
+        app.github_repo.eq_ignore_ascii_case(super::device_api::PRODUCTION_LAUNCHER_REPOSITORY) {
+        return Ok(Err("The device launcher must remain in the library."));
+    }
+    if sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT 1 FROM store_settings s JOIN tracked_app_releases r
+           ON r.release_id=s.bootstrap_release_id WHERE r.tracked_app_id=?)")
+        .bind(id).fetch_one(&mut *tx).await? {
+        return Ok(Err("This app provides the store setup APK. Select another setup release before removing it."));
+    }
+    if sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT 1 FROM device_install_progress WHERE tracked_app_id=? AND NOT failed
+           AND updated_at > datetime('now','-10 minutes'))")
+        .bind(id).fetch_one(&mut *tx).await? {
+        return Ok(Err("A tablet recently reported an installation in progress. Try again after it completes or the report expires (10 minutes)."));
+    }
+    if sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT 1 FROM tracked_apps t JOIN tracked_app_releases r
+           ON r.release_id IN (t.latest_release_id,t.pending_release_id)
+           WHERE r.tracked_app_id=? AND t.id!=?)")
+        .bind(id).bind(id).fetch_one(&mut *tx).await? {
+        return Ok(Err("Another library entry uses a release owned by this app. Remove that entry first."));
+    }
+    sqlx::query("DELETE FROM store_device_apps WHERE tracked_app_id=?")
+        .bind(id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE tracked_apps SET latest_release_id=NULL,pending_release_id=NULL WHERE id=?")
+        .bind(id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM tracked_app_releases WHERE tracked_app_id=?")
+        .bind(id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM tracked_apps WHERE id=?").bind(id).execute(&mut *tx).await?;
+    // Retire the installation cycle, not the tablet allowlist. Otherwise adding the same
+    // app later reuses an approved request whose delivery assignment no longer exists.
+    let retired = sqlx::query_as::<_,(i64,i64)>(
+        "DELETE FROM app_requests WHERE package_name=?1 AND status='approved'
+           AND NOT EXISTS(SELECT 1 FROM tracked_apps WHERE package_name=?1)
+         RETURNING device_id,id")
+        .bind(&app.package_name).fetch_all(&mut *tx).await?;
+    for (device, request) in retired {
+        sqlx::query("UPDATE parent_events SET actionable_state='resolved'
+                     WHERE device_id=? AND event_id IN (?,?)")
+            .bind(device).bind(format!("request-{request}-app_request_created"))
+            .bind(format!("request-{request}-app_request_decided")).execute(&mut *tx).await?;
     }
 
-    if let Some(path) = &app.latest_release_file_path {
-        remove_release_files(path, &app.latest_splits()).await;
-    }
-    if let Some(path) = &app.pending_release_file_path {
-        remove_release_files(path, &app.pending_splits()).await;
-    }
-
-    sqlx::query("DELETE FROM tracked_apps WHERE id = ?")
-        .bind(id)
-        .execute(&state.db)
-        .await
-        .ok();
-
-    Redirect::to("/apps")
+    // Shared paths can exist on migrated catalogs. Never discard another app's files.
+    let shared = sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT 1 FROM tracked_app_releases WHERE instr(files_json,?1)>0)
+         OR EXISTS(SELECT 1 FROM tracked_apps WHERE instr(latest_release_file_path,?1)>0
+             OR instr(pending_release_file_path,?1)>0 OR instr(latest_release_splits_json,?1)>0
+             OR instr(pending_release_splits_json,?1)>0)")
+        .bind(format!("{cache}/")).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Ok(!shared))
 }
 
 #[cfg(test)]

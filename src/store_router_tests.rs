@@ -96,6 +96,7 @@ fn router(state: AppState) -> Router {
         .route("/apps/play/new", get(handlers::google_play::add_form))
         .route("/apps", get(handlers::tracked_apps::list_apps))
         .route("/apps/tracked/{id}", get(handlers::tracked_apps::view_tracked_app))
+        .route("/apps/tracked/{id}/delete", post(handlers::tracked_apps::delete_tracked_app))
         .route("/apps/tracked/{id}/compatibility", post(handlers::tracked_apps::save_compatibility))
         .route("/devices/{id}/permissions", get(handlers::permission_sets::page).post(handlers::permission_sets::save))
         .route("/devices/{id}/permissions/app/{package}", get(handlers::permission_sets::edit_app))
@@ -782,6 +783,65 @@ async fn release(fixture: &Fixture, name: &str, version: i64) -> releases::Relea
         .await
         .unwrap();
     manifest
+}
+
+#[tokio::test]
+async fn removing_catalog_app_clears_releases_and_delivery_only_after_commit() {
+    let fixture = Fixture::new().await;
+    let db = &fixture.db;
+    let app = router(fixture.state.clone());
+    let session = login(app.clone(), db).await;
+    let id = 1_000_000_000 + i64::from(std::process::id());
+    let path = format!("/apps/tracked/{id}/delete");
+    let remove = || {
+        let mut req = request("POST", &path, Body::empty());
+        req.headers_mut().insert(header::COOKIE, session.parse().unwrap());
+        req.headers_mut().insert(header::ORIGIN, ORIGIN.parse().unwrap());
+        send(app.clone(), req)
+    };
+    let cache = PathBuf::from(format!("data/tracked_apps/{id}"));
+    tokio::fs::create_dir_all(cache.parent().unwrap()).await.unwrap();
+    tokio::fs::create_dir(&cache).await.unwrap();
+    let apk = cache.join("paint.apk");
+    tokio::fs::write(&apk,b"test bytes").await.unwrap();
+    sqlx::query("INSERT INTO tracked_apps(id,name,package_name,github_repo,latest_release_file_path)
+        VALUES(?,'Paint','org.example.paint','',?)")
+        .bind(id).bind(apk.to_str().unwrap()).execute(db).await.unwrap();
+    for release in ["old","published","pending"] {
+        sqlx::query("INSERT INTO tracked_app_releases(release_id,tracked_app_id,package_name,version_code,
+            signer_sha256,native_abis_json,files_json,source_type,source_tag)
+            VALUES(?,?,'org.example.paint',1,'cert','[]','[]','manual','test')")
+            .bind(release).bind(id).execute(db).await.unwrap();
+    }
+    sqlx::query("UPDATE tracked_apps SET latest_release_id='published',pending_release_id='pending' WHERE id=?")
+        .bind(id).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO devices(id,name) VALUES(1,'Tablet')").execute(db).await.unwrap();
+    sqlx::query(r#"INSERT INTO device_policy(device_id,allowlist_json) VALUES(1,'["org.example.paint"]')"#)
+        .execute(db).await.unwrap();
+    sqlx::query("INSERT INTO device_tracked_apps(device_id,tracked_app_id) VALUES(1,?)")
+        .bind(id).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO store_devices(id,name) VALUES(1,'Store')").execute(db).await.unwrap();
+    sqlx::query("INSERT INTO store_device_apps(device_id,tracked_app_id) VALUES(1,?)")
+        .bind(id).execute(db).await.unwrap();
+    sqlx::query("UPDATE store_settings SET bootstrap_release_id='published'").execute(db).await.unwrap();
+    assert_eq!(remove().await.status(), StatusCode::CONFLICT);
+    sqlx::query("UPDATE store_settings SET bootstrap_release_id=NULL").execute(db).await.unwrap();
+    sqlx::query("CREATE TRIGGER reject_delete BEFORE DELETE ON tracked_apps BEGIN SELECT RAISE(ABORT,'test'); END")
+        .execute(db).await.unwrap();
+    assert_eq!(remove().await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(tokio::fs::read(&apk).await.unwrap(),b"test bytes");
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM tracked_app_releases").fetch_one(db).await.unwrap(),3);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM store_device_apps").fetch_one(db).await.unwrap(),1);
+    sqlx::query("DROP TRIGGER reject_delete").execute(db).await.unwrap();
+    assert_eq!(remove().await.status(),StatusCode::SEE_OTHER);
+    assert!(!cache.exists());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM tracked_apps WHERE id=?").bind(id).fetch_one(db).await.unwrap(),0);
+    for table in ["tracked_app_releases","store_device_apps","device_tracked_apps","device_pending_uninstalls"] {
+        assert_eq!(sqlx::query_scalar::<_,i64>(&format!("SELECT count(*) FROM {table}")).fetch_one(db).await.unwrap(),0);
+    }
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT allowlist_json FROM device_policy WHERE device_id=1")
+        .fetch_one(db).await.unwrap(),r#"["org.example.paint"]"#);
+    fixture.close().await;
 }
 
 #[tokio::test]
